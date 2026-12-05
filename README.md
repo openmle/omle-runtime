@@ -17,7 +17,7 @@ pip install omle-runtime
 ```
 
 Wheels are self-contained: protobuf and Abseil are linked in statically, so
-there is nothing to install alongside. Published for CPython 3.10-3.14 on
+there is nothing to install alongside. Published for CPython 3.10-3.15 on
 linux-x86_64, linux-aarch64, macos-arm64 and windows-x86_64. An Intel Mac
 builds from source, which needs the native toolchain below.
 
