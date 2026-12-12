@@ -37,11 +37,12 @@ def _make_stump(feat, threshold, lv, rv):
     )
 
 
-def make_model_bytes(n_features, stumps):
+def make_model_bytes(n_features, stumps, output_role=None):
     """Build a TreeEnsemble proto model with given stumps.
 
     stumps: list of (feature_index, threshold, left_value, right_value)
     Uses a single matrix input named "X" with shape [-1, n_features].
+    output_role: optional omle.ir.enums.OutputRole for the "score" output.
     """
     from omle.ir.model import OMLEModel
     from omle.ir.interface import InputSpec, OutputSpec
@@ -68,7 +69,8 @@ def make_model_bytes(n_features, stumps):
     model = OMLEModel(
         inputs=[InputSpec(name="X", type=TensorType(dtype=DataType.FLOAT32,
                                                     shape=[-1, n_features]))],
-        outputs=[OutputSpec(name="score")],
+        outputs=[OutputSpec(name="score", **({"role": output_role}
+                                             if output_role is not None else {}))],
         nodes=[node],
     )
 

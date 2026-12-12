@@ -866,6 +866,23 @@ static bool tree_ensemble_is_f64(const P::TreeEnsemble& te,
   return false;
 }
 
+// True when every tree's split thresholds are stored as float32: the training
+// framework compared features in float32 (see
+// TreeEnsembleNode::set_round_features_to_f32).
+static bool thresholds_are_f32(const P::TensorValue& tv,
+                               const ConstantMap& raw) {
+  const P::Tensor* tp = unwrap_tv(tv, raw);
+  return tp && !tensor_is_f64(*tp);
+}
+
+static bool tree_ensemble_thresholds_f32(const P::TreeEnsemble& te,
+                                         const ConstantMap& raw) {
+  if (te.trees_size() == 0) return false;
+  for (const auto& t : te.trees())
+    if (!thresholds_are_f32(t.split_threshold(), raw)) return false;
+  return true;
+}
+
 // Wrap a standalone Tree as a single-tree sum ensemble (no post-transform,
 // base=0).
 static std::unique_ptr<GraphNode> convert_tree(const P::Node& node,
@@ -887,6 +904,8 @@ static std::unique_ptr<GraphNode> convert_tree(const P::Node& node,
   auto impl = f64 ? make_tree_ensemble_impl_f64(inp)
                   : make_tree_ensemble_impl(narrow_tree_ensemble_model(inp));
   auto gn = std::make_unique<TreeEnsembleNode>(std::move(impl));
+  gn->set_round_features_to_f32(
+      f64 && thresholds_are_f32(node.tree().split_threshold(), raw));
   for (const auto& i : node.inputs()) gn->in_names.push_back(i.name().value());
   for (const auto& o : node.outputs()) gn->out_names.push_back(o.name());
   gn->node_name = node.name();
@@ -959,6 +978,7 @@ static std::unique_ptr<GraphNode> convert_tree_ensemble(
   auto impl = f64 ? make_tree_ensemble_impl_f64(inp)
                   : make_tree_ensemble_impl(narrow_tree_ensemble_model(inp));
   auto gn = std::make_unique<TreeEnsembleNode>(std::move(impl));
+  gn->set_round_features_to_f32(f64 && tree_ensemble_thresholds_f32(te, raw));
   for (const auto& i : node.inputs()) gn->in_names.push_back(i.name().value());
   for (const auto& o : node.outputs()) gn->out_names.push_back(o.name());
   gn->node_name = node.name();
@@ -1446,6 +1466,77 @@ static std::unique_ptr<GraphNode> convert_anomaly_detection(
   return gn;
 }
 
+// ---------------------------------------------------------------------------
+// Category-table validation
+// ---------------------------------------------------------------------------
+
+// OneHotEncoder, OrdinalEncoder and TargetEncoder index their lookup tables by
+// bounds read from the model file: category_offsets says where each feature's
+// block of categories starts, encoded_values and default_values are read at
+// those positions, and in per-column mode every input is one feature. Nothing
+// at run time can tell a short table from a long one, so a table that disagrees
+// with itself or with the node's inputs is rejected here, at load, with the
+// node named — rather than read past its end on the first predict.
+//
+// A node with no categories attribute is an ordinal pass-through and has
+// nothing to index. Tables passed as input slots instead of attributes are not
+// checked: their size is only known at run time.
+static void validate_category_tables(const P::Node& node,
+                                     const AttributeMap& attrs,
+                                     const ConstantStore& cstore) {
+  auto find = [&](const char* key) -> const Tensor* {
+    const std::string& name = attr_tensor(attrs, key);
+    if (name.empty()) return nullptr;
+    auto it = cstore.find(name);
+    return it == cstore.end() ? nullptr : it->second.get();
+  };
+  const Tensor* cats = find("categories");
+  if (!cats) return;
+  auto fail = [&](const std::string& why) {
+    throw std::runtime_error(node.domain() + "/" + node.op() + " node '" +
+                             node.name() + "': " + why);
+  };
+  const long long n_cats = static_cast<long long>(cats->numel());
+
+  long long n_feat = -1;  // unknown without category_offsets
+  if (const Tensor* offs = find("category_offsets")) {
+    const long long n_offs = static_cast<long long>(offs->numel());
+    if (n_offs < 1) fail("category_offsets is empty");
+    n_feat = n_offs - 1;
+    long long prev = 0;
+    for (long long i = 0; i < n_offs; ++i) {
+      const long long v =
+          static_cast<long long>(offs->get(0, static_cast<int>(i)));
+      if (i == 0 && v != 0)
+        fail("category_offsets must start at 0, not " + std::to_string(v));
+      if (v < prev)
+        fail("category_offsets decreases at position " + std::to_string(i));
+      prev = v;
+    }
+    if (prev != n_cats)
+      fail("category_offsets ends at " + std::to_string(prev) +
+           " but categories has " + std::to_string(n_cats) + " entries");
+  }
+  if (const Tensor* vals = find("encoded_values")) {
+    if (static_cast<long long>(vals->numel()) != n_cats)
+      fail("encoded_values has " + std::to_string(vals->numel()) +
+           " entries but categories has " + std::to_string(n_cats));
+  }
+  if (const Tensor* defs = find("default_values"); defs && n_feat >= 0) {
+    if (static_cast<long long>(defs->numel()) != n_feat)
+      fail("default_values has " + std::to_string(defs->numel()) +
+           " entries but category_offsets describes " + std::to_string(n_feat) +
+           " features");
+  }
+  // More than one input means per-column mode: one input per feature, with
+  // the tables taken from attributes (as here).
+  const long long n_in = node.inputs_size();
+  if (n_in > 1 && n_feat >= 0 && n_in != n_feat)
+    fail("has " + std::to_string(n_in) +
+         " input columns but its tables cover " + std::to_string(n_feat) +
+         " features");
+}
+
 // Main per-node dispatch
 static std::unique_ptr<GraphNode> convert_node_impl(const P::Node& node,
                                                     const ConstantStore& cstore,
@@ -1478,6 +1569,7 @@ static std::unique_ptr<GraphNode> convert_node_impl(const P::Node& node,
       if (is_ohe) {
         AttributeMap attrs = convert_attributes(
             node.attributes(), const_cast<ConstantStore&>(cstore), node.name());
+        validate_category_tables(node, attrs, cstore);
         const std::string& cats_name = attr_tensor(attrs, "categories");
         auto cit = (!cats_name.empty()) ? cstore.find(cats_name) : cstore.end();
         if (cit != cstore.end() && cit->second->is_string()) {
@@ -1533,6 +1625,10 @@ static std::unique_ptr<GraphNode> convert_node_impl(const P::Node& node,
       gn->op = node.op();
       gn->attrs = convert_attributes(
           node.attributes(), const_cast<ConstantStore&>(cstore), node.name());
+      if (node.domain() == "omle.feature" &&
+          (node.op() == "OrdinalEncoder" || node.op() == "TargetEncoder" ||
+           node.op() == "OneHotEncoder" || node.op() == "OneHotEncode"))
+        validate_category_tables(node, gn->attrs, cstore);
       for (const auto& i : node.inputs())
         gn->in_names.push_back(i.name().value());
       for (const auto& o : node.outputs()) gn->out_names.push_back(o.name());

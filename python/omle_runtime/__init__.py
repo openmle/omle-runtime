@@ -557,6 +557,41 @@ class Model:
         """Set estimator parameters (no-op)."""
         return self
 
+    def __sklearn_is_fitted__(self) -> bool:
+        """Always fitted: the model was trained before it was exported."""
+        return True
+
+    def __sklearn_tags__(self):
+        """Estimator tags for scikit-learn >= 1.6.
+
+        Since 1.6, sklearn reads every estimator's tags through this method —
+        ``Pipeline`` does so on construction of its fit path — and an object
+        without it fails with "'Model' object has no attribute
+        '__sklearn_tags__'". The usual way to get it is inheriting from
+        ``BaseEstimator``; defining it here instead keeps scikit-learn an
+        optional dependency. It is imported only when sklearn itself asks, so
+        sklearn is necessarily installed by then. Older sklearn never calls it.
+        """
+        from sklearn.utils import ClassifierTags, InputTags, Tags, TargetTags
+
+        # A probability output identifies a classifier. A prediction output
+        # alone could be a regressor or a clusterer, so the type is left unset
+        # rather than guessed.
+        is_classifier = any(o.role == OutputRole.Probability for o in self._outputs)
+        return Tags(
+            estimator_type="classifier" if is_classifier else None,
+            # fit() is a no-op that ignores y.
+            target_tags=TargetTags(required=False),
+            classifier_tags=ClassifierTags() if is_classifier else None,
+            # Pre-trained: usable without calling fit().
+            requires_fit=False,
+            # predict() takes numpy arrays, scipy sparse matrices and pandas
+            # DataFrames with string (categorical) columns, and passes NaN to
+            # the model as a missing value rather than rejecting it.
+            input_tags=InputTags(sparse=True, categorical=True, string=True,
+                                 allow_nan=True),
+        )
+
     # ------------------------------------------------------------------
     # Inference
     # ------------------------------------------------------------------

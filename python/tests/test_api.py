@@ -345,6 +345,40 @@ class TestSklearnProtocol:
         assert out.shape == (3,)
         assert out.dtype == np.float32
 
+    # sklearn >= 1.6 reads every estimator's tags through __sklearn_tags__;
+    # without it Pipeline.fit above raised AttributeError. CI did not install
+    # sklearn, so test_pipeline skipped there and the failure went unnoticed.
+
+    def test_sklearn_tags(self, model):
+        pytest.importorskip("sklearn", minversion="1.6")
+        from sklearn.utils import get_tags
+
+        tags = get_tags(model)
+        assert tags.requires_fit is False
+        assert tags.target_tags.required is False
+        # No probability output: a prediction could be a regression or a
+        # cluster id, so the type is left unset rather than guessed.
+        assert tags.estimator_type is None
+        assert tags.input_tags.string and tags.input_tags.allow_nan
+
+    def test_sklearn_tags_classifier(self):
+        pytest.importorskip("sklearn", minversion="1.6")
+        from omle.ir.enums import OutputRole as IrRole
+        from sklearn.base import is_classifier
+        from sklearn.utils import get_tags
+
+        from conftest import make_model_bytes
+        m = omr.load_bytes(make_model_bytes(
+            2, [(0, 0.5, 0.2, 0.8)], output_role=IrRole.PROBABILITY))
+        assert get_tags(m).estimator_type == "classifier"
+        assert is_classifier(m)
+
+    def test_usable_without_fit(self, model):
+        pytest.importorskip("sklearn", minversion="1.6")
+        from sklearn.utils.validation import check_is_fitted
+
+        check_is_fitted(model)  # raises NotFittedError if sklearn disagrees
+
 
 # ===========================================================================
 # Session
@@ -537,3 +571,29 @@ class TestMixedDataFrame:
         np.testing.assert_allclose(mixed_model.predict(df), [0.0, 2.0, 1.0], rtol=1e-5)
         s = mixed_model.create_session()
         np.testing.assert_allclose(s.predict(df), [0.0, 2.0, 1.0], rtol=1e-5)
+
+
+# ===========================================================================
+# Zero-row batches
+# ===========================================================================
+# The native layer used to return no outputs for an empty batch, so predict
+# raised IndexError and a session reported "output not found".
+
+class TestZeroRows:
+    def test_predict(self, model):
+        out = model.predict(np.zeros((0, 2), dtype=np.float32))
+        assert out.shape == (0,)
+
+    def test_predict_proba(self, model):
+        out = model.predict_proba(np.zeros((0, 2), dtype=np.float32))
+        assert out.shape[0] == 0
+
+    def test_session(self, model):
+        out = model.create_session().predict(np.zeros((0, 2), dtype=np.float32))
+        assert out.shape == (0,)
+
+    def test_mixed_dataframe(self, mixed_model):
+        pd = pytest.importorskip("pandas")
+        X = pd.DataFrame({"category": pd.Series([], dtype=object),
+                          "age": pd.Series([], dtype="float32")})
+        assert mixed_model.predict(X).shape == (0,)

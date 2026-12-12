@@ -320,3 +320,63 @@ TEST_F(OpF64Test, ConcatOfMixedWidthsKeepsFloat64) {
 }
 
 }  // namespace
+
+// ── OrdinalEncoder: indexed lookup for large tables ──────────────────────────
+//
+// Blocks of at least 32 categories are looked up through a hash index instead
+// of a scan. The answers must not change: first occurrence of a duplicate wins,
+// unseen values get the feature's default, a NaN probe matches nothing, and
+// -0.0 finds the category 0.
+
+TEST_F(OpF64Test, OrdinalEncoderLargeStringTableMatchesScan) {
+  std::vector<std::string> cats;
+  std::vector<double> vals;
+  for (int i = 0; i < 100; ++i) {
+    cats.push_back("c" + std::to_string(i));
+    vals.push_back(10.0 + i);
+  }
+  cats[60] = "c7";  // duplicate: the first "c7" (position 7) must win
+  put_const_str("cats", cats);
+  put_const_f64("vals", 1, 100, vals);
+  put_const_f64("defs", 1, 1, {-5.0});
+  put_const("offs", 1, 2, {0.f, 100.f});
+  auto vs = make_vs();
+  vs.put("x", Tstr(4, 1, {"c0", "c99", "c7", "nope"}));
+  exec_n(vs, 4, "omle.feature", "OrdinalEncoder", {"x"}, {"y"},
+         {{"categories", atensor("cats")},
+          {"category_offsets", atensor("offs")},
+          {"encoded_values", atensor("vals")},
+          {"default_values", atensor("defs")}});
+  const Tensor& y = vs.get("y");
+  EXPECT_EQ(y.get(0, 0), 10.0);
+  EXPECT_EQ(y.get(1, 0), 109.0);
+  EXPECT_EQ(y.get(2, 0), 17.0);  // first "c7", not position 60
+  EXPECT_EQ(y.get(3, 0), -5.0);
+}
+
+TEST_F(OpF64Test, OrdinalEncoderLargeNumericTableMatchesScan) {
+  const int n = 64;
+  std::vector<double> cats, vals;
+  for (int i = 0; i < n; ++i) {
+    cats.push_back(i * 1000.0);  // 0, 1000, ..., 63000
+    vals.push_back(0.5 + i);
+  }
+  put_const_f64("cats", 1, n, cats);
+  put_const_f64("vals", 1, n, vals);
+  put_const_f64("defs", 1, 1, {-1.0});
+  put_const("offs", 1, 2, {0.f, static_cast<float>(n)});
+  auto vs = make_vs();
+  vs.put("x",
+         Td(4, 1,
+            {63000.0, -0.0, std::numeric_limits<double>::quiet_NaN(), 1234.0}));
+  exec_n(vs, 4, "omle.feature", "OrdinalEncoder", {"x"}, {"y"},
+         {{"categories", atensor("cats")},
+          {"category_offsets", atensor("offs")},
+          {"encoded_values", atensor("vals")},
+          {"default_values", atensor("defs")}});
+  const Tensor& y = vs.get("y");
+  EXPECT_EQ(y.get(0, 0), 63.5);
+  EXPECT_EQ(y.get(1, 0), 0.5);   // -0.0 == 0.0
+  EXPECT_EQ(y.get(2, 0), -1.0);  // NaN matches nothing
+  EXPECT_EQ(y.get(3, 0), -1.0);  // unseen
+}

@@ -137,8 +137,19 @@ class TreeEnsembleNode final : public GraphNode {
   omle::rt::Status execute(ValueStore& vs, int n_rows) const override;
   void set_thread_pool(ThreadPool* pool) override { impl_->set_pool(pool); }
 
+  // Round features to float32 before a float64 ensemble compares them.
+  //
+  // The ensemble's width follows its widest tensor, so float64 leaves alone
+  // make it run in double. Its thresholds may still be float32 because the
+  // framework that trained it compares in float32 (CatBoost, XGBoost): a
+  // float64 feature just above such a threshold rounds onto it in float32 and
+  // goes left there, but right in a double comparison. Set by the loader when
+  // every split threshold is float32.
+  void set_round_features_to_f32(bool v) { round_features_f32_ = v; }
+
  private:
   std::unique_ptr<Impl> impl_;
+  bool round_features_f32_ = false;
 };
 
 // -----------------------------------------------------------------------

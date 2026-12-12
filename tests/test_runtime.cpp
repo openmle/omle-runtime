@@ -902,3 +902,352 @@ TEST(FormatVersion,
   EXPECT_EQ(m.status().message().find("likely cause"), std::string::npos)
       << m.status().message();
 }
+
+// ---- Category tables: validated at load ---------------------------------
+//
+// OrdinalEncoder, TargetEncoder and OneHotEncoder index their lookup tables by
+// bounds the model file supplies. A table that disagrees with itself or with
+// the node's inputs used to be read past its end at predict time — omle-convert
+// once emitted a category_encoders node with three per-column inputs and
+// tables for two, and the runtime segfaulted. Such a model is now refused at
+// load, naming the node.
+
+namespace {
+
+struct EncoderTables {
+  std::vector<std::string> categories;
+  std::vector<int64_t> offsets;        // empty: no category_offsets
+  std::vector<double> encoded_values;  // empty: no encoded_values
+  std::vector<double> default_values;  // empty: no default_values
+};
+
+void add_string_entry(P::OMLEModel& proto, const std::string& id,
+                      const std::vector<std::string>& v) {
+  auto* t = proto.add_tensor_entries();
+  t->set_id(id);
+  auto* d = t->mutable_dense();
+  d->set_name(id);
+  d->mutable_type()->set_dtype(P::STRING);
+  d->mutable_type()->add_shape(static_cast<int64_t>(v.size()));
+  for (const auto& s : v) d->mutable_string_data()->add_values(s);
+}
+
+void add_int64_entry(P::OMLEModel& proto, const std::string& id,
+                     const std::vector<int64_t>& v) {
+  auto* t = proto.add_tensor_entries();
+  t->set_id(id);
+  auto* d = t->mutable_dense();
+  d->set_name(id);
+  d->mutable_type()->set_dtype(P::INT64);
+  d->mutable_type()->add_shape(static_cast<int64_t>(v.size()));
+  for (auto x : v) d->mutable_int64_data()->add_values(x);
+}
+
+void add_f64_vec_entry(P::OMLEModel& proto, const std::string& id,
+                       const std::vector<double>& v) {
+  auto* t = proto.add_tensor_entries();
+  t->set_id(id);
+  auto* d = t->mutable_dense();
+  d->set_name(id);
+  d->mutable_type()->set_dtype(P::FLOAT64);
+  d->mutable_type()->add_shape(static_cast<int64_t>(v.size()));
+  for (auto x : v) d->mutable_float64_data()->add_values(x);
+}
+
+void ref_attr(P::Node* node, const std::string& name, const std::string& id) {
+  auto* a = node->add_attributes();
+  a->set_name(name);
+  a->mutable_tensor_ref()->set_id(id);
+}
+
+// One per-column encoder node over inputs c0..c{n_inputs-1}, output "y".
+std::string encoder_model(const std::string& op, int n_inputs,
+                          const EncoderTables& t) {
+  P::OMLEModel proto;
+  std::vector<std::string> ins;
+  for (int i = 0; i < n_inputs; ++i) {
+    ins.push_back("c" + std::to_string(i));
+    proto.add_inputs()->set_name(ins.back());
+  }
+  proto.add_outputs()->set_name("y");
+  auto* node = add_op_node(proto, "omle.feature", op, ins, {"y"});
+  node->set_name("enc");
+  add_string_entry(proto, "cats", t.categories);
+  ref_attr(node, "categories", "cats");
+  if (!t.offsets.empty()) {
+    add_int64_entry(proto, "offs", t.offsets);
+    ref_attr(node, "category_offsets", "offs");
+  }
+  if (!t.encoded_values.empty()) {
+    add_f64_vec_entry(proto, "vals", t.encoded_values);
+    ref_attr(node, "encoded_values", "vals");
+  }
+  if (!t.default_values.empty()) {
+    add_f64_vec_entry(proto, "defs", t.default_values);
+    ref_attr(node, "default_values", "defs");
+  }
+  std::string bytes;
+  EXPECT_TRUE(proto.SerializeToString(&bytes));
+  return bytes;
+}
+
+// Two features: {a, b} and {x, y, z}, with a value per category.
+EncoderTables two_feature_tables() {
+  return {{"a", "b", "x", "y", "z"},
+          {0, 2, 5},
+          {1.0, 2.0, 10.0, 20.0, 30.0},
+          {-1.0, -2.0}};
+}
+
+void expect_load_error(const std::string& bytes, const std::string& fragment) {
+  auto m = Model::load(bytes.data(), bytes.size());
+  ASSERT_FALSE(m.ok()) << "expected the load to fail with: " << fragment;
+  EXPECT_NE(m.status().message().find("'enc'"), std::string::npos)
+      << m.status().message();
+  EXPECT_NE(m.status().message().find(fragment), std::string::npos)
+      << m.status().message();
+}
+
+}  // namespace
+
+TEST(CategoryTables, ConsistentPerColumnEncoderLoadsAndEncodes) {
+  for (const char* op : {"OrdinalEncoder", "TargetEncoder"}) {
+    SCOPED_TRACE(op);
+    auto bytes = encoder_model(op, 2, two_feature_tables());
+    auto m = Model::load(bytes.data(), bytes.size());
+    ASSERT_TRUE(m.ok()) << m.status().message();
+    auto res = m.value()->predict({{"c0", Tensor::strings(2, 1, {"b", "zz"})},
+                                   {"c1", Tensor::strings(2, 1, {"z", "x"})}});
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    const Tensor& y = res.value().begin()->second;
+    EXPECT_DOUBLE_EQ(y.get(0, 0), 2.0);   // b
+    EXPECT_DOUBLE_EQ(y.get(0, 1), 30.0);  // z
+    EXPECT_DOUBLE_EQ(y.get(1, 0), -1.0);  // unseen → feature 0 default
+    EXPECT_DOUBLE_EQ(y.get(1, 1), 10.0);  // x
+  }
+}
+
+TEST(CategoryTables, MoreInputsThanFeaturesIsRejected) {
+  // The omle-convert bug: every DataFrame column fed in, tables for two.
+  for (const char* op : {"OrdinalEncoder", "TargetEncoder", "OneHotEncoder"}) {
+    SCOPED_TRACE(op);
+    auto t = two_feature_tables();
+    if (std::string(op) == "OneHotEncoder")
+      t.encoded_values.clear(), t.default_values.clear();
+    expect_load_error(encoder_model(op, 3, t),
+                      "has 3 input columns but its tables cover 2 features");
+  }
+}
+
+TEST(CategoryTables, OffsetsMustCoverTheCategories) {
+  auto t = two_feature_tables();
+  t.offsets = {0, 2, 7};  // past the 5 categories
+  expect_load_error(encoder_model("OrdinalEncoder", 2, t),
+                    "category_offsets ends at 7 but categories has 5 entries");
+}
+
+TEST(CategoryTables, OffsetsMustStartAtZeroAndNotDecrease) {
+  auto t = two_feature_tables();
+  t.offsets = {1, 2, 5};
+  expect_load_error(encoder_model("TargetEncoder", 2, t),
+                    "category_offsets must start at 0");
+  t.offsets = {0, 4, 3, 5};
+  t.default_values = {0.0, 0.0, 0.0};
+  expect_load_error(encoder_model("OrdinalEncoder", 3, t),
+                    "category_offsets decreases at position 2");
+}
+
+TEST(CategoryTables, EncodedValuesNeedOneEntryPerCategory) {
+  auto t = two_feature_tables();
+  t.encoded_values.pop_back();
+  expect_load_error(encoder_model("TargetEncoder", 2, t),
+                    "encoded_values has 4 entries but categories has 5");
+}
+
+TEST(CategoryTables, DefaultValuesNeedOneEntryPerFeature) {
+  auto t = two_feature_tables();
+  t.default_values = {0.0};
+  expect_load_error(encoder_model("OrdinalEncoder", 2, t),
+                    "default_values has 1 entries but category_offsets "
+                    "describes 2 features");
+}
+
+TEST(CategoryTables, MixedStringAndNumericColumnsFailInsteadOfCrashing) {
+  // Tables are consistent, so the load succeeds; the second input is numeric
+  // while the first is a string. Each encoder used to call str_at() on it.
+  for (const char* op : {"OrdinalEncoder", "TargetEncoder"}) {
+    SCOPED_TRACE(op);
+    auto bytes = encoder_model(op, 2, two_feature_tables());
+    auto m = Model::load(bytes.data(), bytes.size());
+    ASSERT_TRUE(m.ok()) << m.status().message();
+    auto res = m.value()->predict({{"c0", Tensor::strings(1, 1, {"a"})},
+                                   {"c1", Tensor::from_floats(1, 1, {0.5f})}});
+    ASSERT_FALSE(res.ok());
+    EXPECT_NE(res.status().message().find("all be strings or all numeric"),
+              std::string::npos)
+        << res.status().message();
+  }
+}
+
+// ---- Missing values in batch prediction ----------------------------------
+//
+// The batch kernels for all-< / all-<= forests compare without a NaN check, so
+// a NaN fails every comparison and goes right. They were used whatever the
+// trees' default children said, so a model sending missing values left — as
+// XGBoost learns per split and CatBoost does under nan_mode=Min — predicted
+// correctly one row at a time and wrongly in a batch.
+
+namespace {
+
+std::string stump_model_default_left(P::Tree::SplitOp op, int n_out) {
+  P::OMLEModel proto;
+  proto.add_inputs()->set_name("x");
+  proto.add_outputs()->set_name("score");
+  auto* node = proto.add_nodes();
+  node->set_domain("omle.ml");
+  node->set_op("TreeEnsemble");
+  node->add_inputs()->mutable_name()->set_value("x");
+  node->add_outputs()->set_name("score");
+  auto* te = node->mutable_tree_ensemble();
+  te->set_aggregation(P::TreeEnsemble::SUM);
+  te->set_post_transform(P::IDENTITY);
+  for (int k = 0; k < 2 * n_out; ++k) {
+    P::Tree t = make_stump(0, 0.5f, 1.0f + k, -1.0f - k);
+    t.set_split_op(0, op);
+    t.set_default_child(0, 1);  // missing → left leaf
+    *te->add_trees() = t;
+    if (n_out > 1) te->add_tree_group(k % n_out);
+  }
+  std::string bytes;
+  EXPECT_TRUE(proto.SerializeToString(&bytes));
+  return bytes;
+}
+
+}  // namespace
+
+TEST(MissingValues, BatchFollowsDefaultChild) {
+  const float kNaNf = std::numeric_limits<float>::quiet_NaN();
+  for (auto op : {P::Tree::LESS_THAN, P::Tree::LESS_OR_EQUAL}) {
+    for (int n_out : {1, 2}) {
+      SCOPED_TRACE(std::string(op == P::Tree::LESS_THAN ? "<" : "<=") +
+                   " outputs=" + std::to_string(n_out));
+      auto bytes = stump_model_default_left(op, n_out);
+      auto m = Model::load(bytes.data(), bytes.size()).value();
+      // 20 rows: enough for the 8-wide block kernels, NaN every third row.
+      std::vector<float> x(20);
+      for (int i = 0; i < 20; ++i)
+        x[i] = (i % 3 == 0) ? kNaNf : (i % 2 ? 0.0f : 1.0f);
+      auto batch = m->predict({{"x", Tensor::from_floats(20, 1, x)}}).value();
+      const Tensor& b = batch.begin()->second;
+      for (int i = 0; i < 20; ++i) {
+        auto one =
+            m->predict({{"x", Tensor::from_floats(1, 1, {x[i]})}}).value();
+        const Tensor& o = one.begin()->second;
+        for (int c = 0; c < b.n_cols; ++c)
+          EXPECT_FLOAT_EQ(b.get(i, c), o.get(0, c))
+              << "row " << i << " col " << c;
+        if (std::isnan(x[i]))  // left leaf of every tree: positive scores
+          EXPECT_GT(b.get(i, 0), 0.0) << "row " << i;
+      }
+    }
+  }
+}
+
+// ---- Float32 thresholds with float64 leaves -------------------------------
+//
+// An ensemble runs at the width of its widest tensor, so float64 leaves make
+// it compare in double. Float32 thresholds mean the training framework
+// (CatBoost) compared features in float32: a float64 value just above the
+// threshold rounds onto it and must go left. Float64 thresholds (sklearn,
+// LightGBM, Spark) mean a double comparison, and the same value goes right.
+
+namespace {
+
+std::string stump_with_widths(bool f64_threshold) {
+  P::OMLEModel proto;
+  proto.add_inputs()->set_name("x");
+  proto.add_outputs()->set_name("score");
+  auto* node = proto.add_nodes();
+  node->set_domain("omle.ml");
+  node->set_op("TreeEnsemble");
+  node->add_inputs()->mutable_name()->set_value("x");
+  node->add_outputs()->set_name("score");
+  auto* te = node->mutable_tree_ensemble();
+  te->set_aggregation(P::TreeEnsemble::SUM);
+  te->set_post_transform(P::IDENTITY);
+  P::Tree t = make_stump(0, 0.1f, 1.0f, -1.0f);
+  t.set_split_op(0, P::Tree::LESS_OR_EQUAL);
+  auto* th = t.mutable_split_threshold()->mutable_tensor();
+  if (f64_threshold) {
+    th->clear_float32_data();
+    for (double v : {static_cast<double>(0.1f), 0.0, 0.0})
+      th->mutable_float64_data()->add_values(v);
+  }
+  auto* lv = t.mutable_leaf_value()->mutable_tensor();
+  lv->clear_float32_data();
+  for (double v : {0.0, 1.0, -1.0}) lv->mutable_float64_data()->add_values(v);
+  *te->add_trees() = t;
+  std::string bytes;
+  EXPECT_TRUE(proto.SerializeToString(&bytes));
+  return bytes;
+}
+
+}  // namespace
+
+TEST(FeaturePrecision, Float32ThresholdsRoundFloat64Features) {
+  const double thr = static_cast<double>(0.1f);
+  const double above =
+      thr + (static_cast<double>(std::nextafter(0.1f, 1.0f)) - thr) * 0.25;
+  ASSERT_GT(above, thr);
+  ASSERT_EQ(static_cast<float>(above), 0.1f);  // rounds onto the threshold
+
+  for (bool f64_threshold : {false, true}) {
+    SCOPED_TRACE(f64_threshold ? "float64 thresholds" : "float32 thresholds");
+    auto bytes = stump_with_widths(f64_threshold);
+    auto m = Model::load(bytes.data(), bytes.size()).value();
+    // A batch of two, so the batch kernels run too, plus a single row.
+    for (int rows : {1, 2}) {
+      Tensor x = Tensor::dense(DataType::Float64, rows, 1);
+      for (int r = 0; r < rows; ++r) x.f64_at(r, 0) = above;
+      auto res = m->predict({{"x", std::move(x)}});
+      ASSERT_TRUE(res.ok()) << res.status().message();
+      const Tensor& y = res.value().begin()->second;
+      for (int r = 0; r < rows; ++r)
+        EXPECT_EQ(y.get(r, 0), f64_threshold ? -1.0 : 1.0) << "rows=" << rows;
+    }
+  }
+}
+
+// ---- Zero-row batches ------------------------------------------------------
+//
+// A batch with no rows used to come back with no outputs at all, so callers
+// asking for one failed ("output not found", an IndexError in the Python
+// wrapper). It now returns every requested output with zero rows.
+
+TEST(ZeroRows, PredictAndSessionReturnEmptyOutputs) {
+  P::OMLEModel proto;
+  proto.add_inputs()->set_name("f0");
+  auto* out = proto.add_outputs();
+  out->set_name("score");
+  out->mutable_type()->set_dtype(P::FLOAT64);
+  out->mutable_type()->add_shape(-1);
+  out->mutable_type()->add_shape(1);
+  add_te_node(proto, {"f0"}, "score", {{0, 0.5f, 2.0f, -2.0f}});
+  std::string bytes;
+  ASSERT_TRUE(proto.SerializeToString(&bytes));
+  auto m = Model::load(bytes.data(), bytes.size()).value();
+
+  auto res = m->predict({{"f0", Tensor::from_floats(0, 1, {})}});
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  ASSERT_EQ(res.value().count("score"), 1u);
+  const Tensor& y = res.value().at("score");
+  EXPECT_EQ(y.n_rows, 0);
+  EXPECT_EQ(y.n_cols, 1);
+  EXPECT_EQ(y.dtype, DataType::Float64);
+
+  auto s = m->create_session();
+  ASSERT_TRUE(s->run_with_inputs({{"f0", Tensor::from_floats(0, 1, {})}}).ok());
+  auto got = s->get_output("score");
+  ASSERT_TRUE(got.ok()) << got.status().message();
+  EXPECT_EQ(got.value().n_rows, 0);
+}

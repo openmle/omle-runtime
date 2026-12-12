@@ -1,5 +1,6 @@
 #include "omle/runtime.h"
 
+#include <algorithm>
 #include <numeric>
 #include <stdexcept>
 
@@ -131,10 +132,43 @@ std::unique_ptr<Session> Model::create_session() const {
   return s;
 }
 
+// A batch with no rows executes nothing, so the executors return no outputs at
+// all, and a caller asking for one — the Python wrapper, a session reading its
+// results — failed with "output not found" or worse. Answer it instead the way
+// any other batch size is answered: every requested output, with its declared
+// dtype and width and zero rows.
+static bool batch_is_empty(const std::unordered_map<std::string, Tensor>& in) {
+  return !in.empty() && in.begin()->second.n_rows == 0;
+}
+
+static std::unordered_map<std::string, Tensor> empty_outputs(
+    const std::vector<OutputSpec>& specs,
+    const std::vector<std::string>& filter) {
+  std::unordered_map<std::string, Tensor> out;
+  for (const auto& spec : specs) {
+    if (!filter.empty() &&
+        std::find(filter.begin(), filter.end(), spec.name) == filter.end())
+      continue;
+    const int cols = (spec.shape.size() >= 2 && spec.shape[1] > 0)
+                         ? static_cast<int>(spec.shape[1])
+                         : 1;
+    if (spec.dtype == DataType::String)
+      out.emplace(spec.name, Tensor::strings(0, cols));
+    else
+      out.emplace(spec.name, Tensor::dense(spec.dtype == DataType::Unknown
+                                               ? DataType::Float32
+                                               : spec.dtype,
+                                           0, cols));
+  }
+  return out;
+}
+
 StatusOr<std::unordered_map<std::string, Tensor>> Model::predict(
     const std::unordered_map<std::string, Tensor>& inputs,
     const std::vector<std::string>& output_filter) const {
   try {
+    if (batch_is_empty(inputs))
+      return empty_outputs(impl_->outputs, output_filter);
     return impl_->executor->predict_named(inputs, output_filter);
   } catch (...) {
     return status_from_current_exception();
@@ -147,7 +181,9 @@ Status Model::predict(const std::unordered_map<std::string, Tensor>& inputs,
     std::vector<std::string> keys;
     keys.reserve(outputs.size());
     for (const auto& [k, _] : outputs) keys.push_back(k);
-    auto result = impl_->executor->predict_named(inputs, keys);
+    auto result = batch_is_empty(inputs)
+                      ? empty_outputs(impl_->outputs, keys)
+                      : impl_->executor->predict_named(inputs, keys);
     for (auto& [k, v] : result)
       outputs.insert_or_assign(std::move(k), std::move(v));
     return {};
@@ -183,8 +219,10 @@ Status Session::run() {
       filter.reserve(impl_->bound_outputs.size());
       for (const auto& [k, _] : impl_->bound_outputs) filter.push_back(k);
     }
-    auto fresh = impl_->model->executor->predict_named_serial(
-        impl_->bound_inputs, filter);
+    auto fresh = batch_is_empty(impl_->bound_inputs)
+                     ? empty_outputs(impl_->model->outputs, filter)
+                     : impl_->model->executor->predict_named_serial(
+                           impl_->bound_inputs, filter);
     impl_->last_results.clear();
     for (auto& [k, v] : fresh)
       impl_->last_results.insert_or_assign(std::move(k), std::move(v));
@@ -202,7 +240,10 @@ Status Session::run_with_inputs(
       filter.reserve(impl_->bound_outputs.size());
       for (const auto& [k, _] : impl_->bound_outputs) filter.push_back(k);
     }
-    auto fresh = impl_->model->executor->predict_named_serial(inputs, filter);
+    auto fresh =
+        batch_is_empty(inputs)
+            ? empty_outputs(impl_->model->outputs, filter)
+            : impl_->model->executor->predict_named_serial(inputs, filter);
     impl_->last_results.clear();
     for (auto& [k, v] : fresh)
       impl_->last_results.insert_or_assign(std::move(k), std::move(v));

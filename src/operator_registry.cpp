@@ -9,6 +9,7 @@
 #include <optional>
 #include <regex>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1953,6 +1954,29 @@ static omle::rt::Status op_one_hot_encoder(ValueStore& vs, int n_rows,
   return {};
 }
 
+// Per-column mode gives each feature its own tensor, and the string and numeric
+// branches of the category encoders read every feature the way in[0] is read.
+// A numeric column beside a string one would have str_at() called on it, which
+// dereferences string storage it does not have. OneHotEncoder handles mixed
+// columns per feature; these two do not, so they refuse the mix outright.
+static omle::rt::Status require_uniform_string_inputs(
+    const ValueStore& vs, const std::vector<std::string>& in, int nf,
+    const char* op) {
+  const bool first = vs.get(in[0]).is_string();
+  for (int f = 1; f < nf && f < static_cast<int>(in.size()); ++f)
+    if (vs.get(in[f]).is_string() != first)
+      return {omle::rt::ErrorCode::InvalidArgument,
+              std::string("omle.feature/") + op + ": input '" + in[f] +
+                  "' is " + (first ? "numeric" : "a string") + " but input '" +
+                  in[0] + "' is " + (first ? "a string" : "numeric") +
+                  "; per-column inputs must all be strings or all numeric"};
+  return {};
+}
+
+// Category blocks at least this long are looked up through a hash index built
+// once per call; shorter ones are scanned, which is faster at that size.
+static constexpr int kIndexedLookupMin = 32;
+
 static omle::rt::Status op_ordinal_encoder(ValueStore& vs, int n_rows,
                                            const std::vector<std::string>& in,
                                            const std::vector<std::string>& out,
@@ -2024,22 +2048,43 @@ static omle::rt::Status op_ordinal_encoder(ValueStore& vs, int n_rows,
     return kNaN;
   };
 
+  if (per_col) {
+    auto st = require_uniform_string_inputs(vs, in, nf, "OrdinalEncoder");
+    if (!st.ok()) return st;
+  }
   const bool is_str = vs.get(in[0]).is_string();
   if (is_str) {
     if (!cats_t || !cats_t->is_string()) {
       for (int r = 0; r < n_rows; ++r)
         for (int f = 0; f < nf; ++f) result.set(r, f, kNaN);
     } else {
+      // A linear scan per cell is O(rows x categories); for a large table
+      // (CatBoost combination CTRs reach tens of thousands of entries) index
+      // each feature's block once per call instead. emplace keeps the first
+      // occurrence, which is the category the scan would have stopped at.
+      std::vector<std::unordered_map<std::string_view, int>> index(nf);
+      for (int f = 0; f < nf; ++f) {
+        const int lo = feat_begin(f), hi = feat_end(f);
+        if (hi - lo < kIndexedLookupMin) continue;
+        index[f].reserve(static_cast<std::size_t>(hi - lo));
+        for (int k = lo; k < hi; ++k)
+          index[f].emplace(cats_t->str_at(0, k), k - lo);
+      }
       for (int r = 0; r < n_rows; ++r) {
         for (int f = 0; f < nf; ++f) {
           const std::string& x =
               per_col ? vs.get(in[f]).str_at(r, 0) : vs.get(in[0]).str_at(r, f);
           const int lo = feat_begin(f), hi = feat_end(f);
           double ord = unseen_val(f);
-          for (int k = lo; k < hi; ++k) {
-            if (cats_t->str_at(0, k) == x) {
-              ord = encode_val(f, k - lo);
-              break;
+          if (!index[f].empty()) {
+            auto it = index[f].find(x);
+            if (it != index[f].end()) ord = encode_val(f, it->second);
+          } else {
+            for (int k = lo; k < hi; ++k) {
+              if (cats_t->str_at(0, k) == x) {
+                ord = encode_val(f, k - lo);
+                break;
+              }
             }
           }
           result.set(r, f, ord);
@@ -2069,19 +2114,43 @@ static omle::rt::Status op_ordinal_encoder(ValueStore& vs, int n_rows,
       } else {
         for (int k = 0; k < n_total; ++k) cat_vals[k] = cats_t->get(0, k);
       }
+      // Indexed as in the string branch. The key is the value the scan
+      // compares against: an unparseable (NaN) category matches its own
+      // position. +0.0 and -0.0 compare equal, so both are keyed as +0.0; a
+      // NaN probe matches nothing, as in the scan.
+      auto key_of = [](double v) { return v == 0.0 ? 0.0 : v; };
+      std::vector<std::unordered_map<double, int>> index(nf);
+      for (int f = 0; f < nf; ++f) {
+        const int lo = feat_begin(f), hi = feat_end(f);
+        if (hi - lo < kIndexedLookupMin) continue;
+        index[f].reserve(static_cast<std::size_t>(hi - lo));
+        for (int k = lo; k < hi; ++k) {
+          const double cv = cat_vals[k];
+          index[f].emplace(
+              key_of(std::isnan(cv) ? static_cast<double>(k - lo) : cv),
+              k - lo);
+        }
+      }
       for (int r = 0; r < n_rows; ++r) {
         for (int f = 0; f < nf; ++f) {
           const double x =
               per_col ? vs.get(in[f]).get(r, 0) : vs.get(in[0]).get(r, f);
           const int lo = feat_begin(f), hi = feat_end(f);
           double ord = unseen_val(f);
-          for (int k = lo; k < hi; ++k) {
-            const double cv = cat_vals[k];
-            const double match =
-                std::isnan(cv) ? static_cast<double>(k - lo) : cv;
-            if (match == x) {
-              ord = encode_val(f, k - lo);
-              break;
+          if (!index[f].empty()) {
+            if (!std::isnan(x)) {
+              auto it = index[f].find(key_of(x));
+              if (it != index[f].end()) ord = encode_val(f, it->second);
+            }
+          } else {
+            for (int k = lo; k < hi; ++k) {
+              const double cv = cat_vals[k];
+              const double match =
+                  std::isnan(cv) ? static_cast<double>(k - lo) : cv;
+              if (match == x) {
+                ord = encode_val(f, k - lo);
+                break;
+              }
             }
           }
           result.set(r, f, ord);
@@ -2191,18 +2260,34 @@ static omle::rt::Status op_target_encoder(ValueStore& vs, int n_rows,
     return {};
   }
 
+  if (per_col) {
+    auto st = require_uniform_string_inputs(vs, in, nf, "TargetEncoder");
+    if (!st.ok()) return st;
+  }
+
   // Offset helpers: feat_begin/feat_end give the [lo, hi) index range in the
   // flat cats/enc arrays for feature f. Falls back to equal-split when no
   // category_offsets attribute is present (backward compat with old models).
+  //
+  // Both are clamped to the shorter of the two tables they index, as in
+  // OrdinalEncoder: the offsets come from the model file, and the loader only
+  // checks them when the tables are attributes.
+  const int n_cats =
+      static_cast<int>(std::min(cats_t->numel(), enc_t->numel()));
   auto feat_begin = [&](int f) -> int {
     if (offsets_t && offsets_t->numel() > static_cast<std::size_t>(f))
-      return static_cast<int>(offsets_t->get(0, f));
-    return f * (static_cast<int>(cats_t->numel()) / nf);
+      return std::clamp(static_cast<int>(offsets_t->get(0, f)), 0, n_cats);
+    return std::min(f * (n_cats / nf), n_cats);
   };
   auto feat_end = [&](int f) -> int {
     if (offsets_t && offsets_t->numel() > static_cast<std::size_t>(f + 1))
-      return static_cast<int>(offsets_t->get(0, f + 1));
-    return (f + 1) * (static_cast<int>(cats_t->numel()) / nf);
+      return std::clamp(static_cast<int>(offsets_t->get(0, f + 1)), 0, n_cats);
+    return std::min((f + 1) * (n_cats / nf), n_cats);
+  };
+  auto default_val = [&](int f) -> double {
+    if (default_t && default_t->numel() > static_cast<std::size_t>(f))
+      return default_t->get(0, f);
+    return 0.0;
   };
 
   // Target encodings are means: continuous, and typically float64 in the
@@ -2219,7 +2304,7 @@ static omle::rt::Status op_target_encoder(ValueStore& vs, int n_rows,
       for (int f = 0; f < nf; ++f) {
         const std::string& x =
             per_col ? vs.get(in[f]).str_at(r, 0) : vs.get(in[0]).str_at(r, f);
-        double y = default_t ? default_t->get(0, f) : 0.0;
+        double y = default_val(f);
         const int lo = feat_begin(f), hi = feat_end(f);
         for (int k = lo; k < hi; ++k) {
           if (cats_t->str_at(0, k) == x) {
@@ -2255,7 +2340,7 @@ static omle::rt::Status op_target_encoder(ValueStore& vs, int n_rows,
       for (int f = 0; f < nf; ++f) {
         const double x =
             per_col ? vs.get(in[f]).get(r, 0) : vs.get(in[0]).get(r, f);
-        double y = default_t ? default_t->get(0, f) : 0.0;
+        double y = default_val(f);
         const int lo = feat_begin(f), hi = feat_end(f);
         for (int k = lo; k < hi; ++k) {
           if (cat_vals[k] == x) {
