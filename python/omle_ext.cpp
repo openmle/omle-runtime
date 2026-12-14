@@ -34,6 +34,19 @@ static py::array read_tensor(const omle_tensor_t* t) {
     case OMLE_DTYPE_INT64:
       return py::array_t<int64_t>({rows, cols},
                                   static_cast<const int64_t*>(data));
+    case OMLE_DTYPE_STRING: {
+      // An object array of str. The tensor's storage is not a flat buffer of
+      // characters, so reading it as float (the default below) returned
+      // garbage numbers for every string output.
+      py::array out(py::dtype("O"), {rows, cols});
+      auto* cells = static_cast<PyObject**>(out.mutable_data());
+      for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < cols; ++c) {
+          const char* s = omle_tensor_string_at(t, r, c);
+          cells[r * cols + c] = py::str(s ? s : "").release().ptr();
+        }
+      return out;
+    }
     default:
       return py::array_t<float>({rows, cols}, static_cast<const float*>(data));
   }
@@ -127,6 +140,8 @@ PYBIND11_MODULE(omle_ext, m) {
   // ------------------------------------------------------------------
   // Errors
   // ------------------------------------------------------------------
+  m.def("format_version", []() -> std::string { return omle_format_version(); });
+
   m.def("last_error", []() -> std::string {
     const char* e = omle_last_error();
     return e ? std::string(e) : std::string();
@@ -244,8 +259,30 @@ PYBIND11_MODULE(omle_ext, m) {
           const bool is_f64 = py::isinstance<py::array>(val) &&
                               val.cast<py::array>().dtype().kind() == 'f' &&
                               val.cast<py::array>().dtype().itemsize() == 8;
+          const bool is_str = py::isinstance<py::array>(val) &&
+                              val.cast<py::array>().dtype().kind() == 'O';
           omle_tensor_t* t = nullptr;
-          if (is_f64) {
+          if (is_str) {
+            // An object array of str, 1-D or 2-D: a string tensor of the same
+            // shape. The column entry point takes 1-D string columns only, so
+            // this is the way in for a per-row list of tokens or items.
+            py::array arr = val.cast<py::array>();
+            if (arr.ndim() > 2)
+              throw std::runtime_error("string input must be 1-D or 2-D");
+            py::array c = py::array::ensure(
+                arr, py::array::c_style | py::array::forcecast);
+            const int nr = arr.ndim() >= 1 ? (int)arr.shape(0) : 1;
+            const int nc = arr.ndim() >= 2 ? (int)arr.shape(1) : 1;
+            auto* const* raw = reinterpret_cast<PyObject* const*>(c.data());
+            std::vector<const char*> ptrs((size_t)nr * nc);
+            for (size_t i = 0; i < ptrs.size(); ++i) {
+              PyObject* s = raw[i];
+              const char* p =
+                  (s == nullptr || s == Py_None) ? "" : PyUnicode_AsUTF8(s);
+              ptrs[i] = p ? p : "";
+            }
+            t = omle_tensor_create_strings(nr, nc, ptrs.data());
+          } else if (is_f64) {
             f64_arrs.push_back(val.cast<F64Array>());
             auto req = f64_arrs.back().request();
             int nr = (req.ndim >= 1) ? (int)req.shape[0] : 1;

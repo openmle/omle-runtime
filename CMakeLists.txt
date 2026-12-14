@@ -157,6 +157,26 @@ set(PROTO_FILE    "${PROTO_SRCDIR}/omle.proto")
 set(PROTO_GENDIR  "${CMAKE_CURRENT_BINARY_DIR}/proto_gen")
 file(MAKE_DIRECTORY "${PROTO_GENDIR}")
 
+# The format version this build reads is the one omle.proto states, once, in
+# its header ("// Format version: MAJOR.MINOR.PATCH"). It is read here rather
+# than written into the sources, so bumping the proto is the whole bump; the
+# configure step reruns whenever the proto changes.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PROTO_FILE}")
+file(STRINGS "${PROTO_FILE}" _omle_fv_line
+     REGEX "^// Format version: [0-9]+\\.[0-9]+\\.[0-9]+$" LIMIT_COUNT 2)
+list(LENGTH _omle_fv_line _omle_fv_count)
+if(NOT _omle_fv_count EQUAL 1)
+  message(FATAL_ERROR "${PROTO_FILE} must state its version once, in a header "
+                      "line '// Format version: MAJOR.MINOR.PATCH'")
+endif()
+string(REGEX MATCH "([0-9]+)\\.([0-9]+)\\.([0-9]+)$" OMLE_FORMAT_VERSION "${_omle_fv_line}")
+set(OMLE_FORMAT_VERSION_MAJOR ${CMAKE_MATCH_1})
+set(OMLE_FORMAT_VERSION_MINOR ${CMAKE_MATCH_2})
+set(OMLE_FORMAT_VERSION_PATCH ${CMAKE_MATCH_3})
+message(STATUS "OMLE format version (from omle.proto): ${OMLE_FORMAT_VERSION}")
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/omle_format_version.h.in"
+               "${PROTO_GENDIR}/omle_format_version.h" @ONLY)
+
 add_custom_command(
   OUTPUT
     "${PROTO_GENDIR}/omle.pb.cc"

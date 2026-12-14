@@ -21,12 +21,14 @@ namespace omle::rt::impl {
 struct NaiveBayesNode::Impl {
   virtual int n_features() const noexcept = 0;
   virtual int n_classes() const noexcept = 0;
-  // dtype() is the input feature dtype; outputs are always Float32.
+  // dtype() is the width the node computes in: the features it reads and the
+  // outputs it writes. (The outputs used to be float32 whatever the model's
+  // width, rounding a float64 model's probabilities to about 1e-7.)
   virtual omle::rt::DataType dtype() const noexcept = 0;
-  // features: [n_rows, n_features] of dtype(); pred_out: [n_rows, 1] float32;
-  // prob_out: [n_rows, n_classes] float32 (softmax probabilities).
-  virtual void compute(const void* features, int n_rows, float* pred_out,
-                       float* prob_out) const = 0;
+  // features: [n_rows, n_features], pred_out: [n_rows, 1], prob_out:
+  // [n_rows, n_classes] softmax probabilities, all of dtype().
+  virtual void compute(const void* features, int n_rows, void* pred_out,
+                       void* prob_out) const = 0;
   virtual ~Impl() = default;
 };
 
@@ -70,7 +72,9 @@ static void gaussian_log_likelihoods_t(const NaiveBayesModelT<T>& model,
                                        int n_rows,
                                        T* log_ll)  // [n_rows, n_classes]
 {
-  const T eps = static_cast<T>(model.variance_epsilon.value_or(1e-9));
+  // Absent means the variances are used as stored (the spec): scikit-learn
+  // and Spark smooth at fit time, so a default here smoothed them twice.
+  const T eps = static_cast<T>(model.variance_epsilon.value_or(0.0));
   const int nc = model.n_classes;
   const int nf = model.n_features;
 
@@ -165,9 +169,11 @@ struct NaiveBayesImplT final : NaiveBayesNode::Impl {
                                           : omle::rt::DataType::Float32;
   }
 
-  void compute(const void* features_raw, int n_rows, float* pred_out,
-               float* prob_out) const override {
+  void compute(const void* features_raw, int n_rows, void* pred_raw,
+               void* prob_raw) const override {
     const T* X = static_cast<const T*>(features_raw);
+    T* pred_out = static_cast<T*>(pred_raw);
+    T* prob_out = static_cast<T*>(prob_raw);
     const int nc = model.n_classes;
     const int nf = model.n_features;
 
@@ -198,19 +204,17 @@ struct NaiveBayesImplT final : NaiveBayesNode::Impl {
       for (int c = 0; c < nc; ++c)
         log_ll[r * nc + c] += model.class_log_priors[c];
 
-    // Prediction = argmax(log posterior); downcast result to float32.
+    // Prediction = argmax(log posterior).
     for (int r = 0; r < n_rows; ++r) {
       const T* row = log_ll.data() + r * nc;
       int best = 0;
       for (int c = 1; c < nc; ++c)
         if (row[c] > row[best]) best = c;
-      pred_out[r] = static_cast<float>(best);
+      pred_out[r] = static_cast<T>(best);
     }
 
-    // Probability = softmax(log_posterior); downcast to float32.
-    for (int r = 0; r < n_rows; ++r)
-      for (int c = 0; c < nc; ++c)
-        prob_out[r * nc + c] = static_cast<float>(log_ll[r * nc + c]);
+    // Probability = softmax(log_posterior), in T.
+    std::copy(log_ll.begin(), log_ll.end(), prob_out);
     apply_post_transform(prob_out, n_rows, nc, PostTransform::Softmax);
   }
 };
@@ -321,15 +325,14 @@ omle::rt::Status NaiveBayesNode::execute(ValueStore& vs, int n_rows) const {
 
   const int nc = impl_->n_classes();
 
-  // Both outputs are Float32.
-  Tensor pred(n_rows, 1);
-  Tensor prob =
-      omle::rt::Tensor::dense(omle::rt::DataType::Float32, n_rows, nc);
+  // Both outputs at the width the node computes in.
+  Tensor pred = omle::rt::Tensor::dense(dt, n_rows, 1);
+  Tensor prob = omle::rt::Tensor::dense(dt, n_rows, nc);
 
   with_width(dt == omle::rt::DataType::Float64, [&](auto tag) {
     using T = decltype(tag);
-    impl_->compute((const void*)data_w<T>(features), n_rows, pred.f32_ptr(),
-                   prob.f32_ptr());
+    impl_->compute((const void*)data_w<T>(features), n_rows,
+                   (void*)data_w<T>(pred), (void*)data_w<T>(prob));
   });
 
   if (!out_names.empty()) vs.put(out_names[0], std::move(pred));

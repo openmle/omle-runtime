@@ -266,8 +266,14 @@ TEST_F(OperatorTest, Discretize) {
   OperatorNode node;
   node.domain = "omle.feature";
   node.op = "Discretize";
-  node.in_names = {"x", "bin_left", "bin_right", "bin_vals"};
+  node.in_names = {"x"};
   node.out_names = {"y"};
+  for (const char* k : {"bin_left", "bin_right", "bin_vals"}) {
+    AttrVal t;
+    t.kind = AttrVal::Kind::Tensor;
+    t.tensor_name = k;
+    node.attrs[std::string(k) == "bin_vals" ? "bin_values" : k] = t;
+  }
   AttrVal lc, rc;
   lc.kind = AttrVal::Kind::Ints;
   lc.ints = {0, 0, 0};  // left_closed: all false
@@ -296,8 +302,15 @@ TEST_F(OperatorTest, Discretize_DefaultValue) {
   OperatorNode node;
   node.domain = "omle.feature";
   node.op = "Discretize";
-  node.in_names = {"x", "bl", "br", "bv"};
+  node.in_names = {"x"};
   node.out_names = {"y"};
+  for (auto [attr, name] : {std::pair{"bin_left", "bl"}, std::pair{"bin_right", "br"},
+                            std::pair{"bin_values", "bv"}}) {
+    AttrVal t;
+    t.kind = AttrVal::Kind::Tensor;
+    t.tensor_name = name;
+    node.attrs[attr] = t;
+  }
   AttrVal lc, rc, def;
   lc.kind = AttrVal::Kind::Ints;
   lc.ints = {1};

@@ -116,10 +116,9 @@ public final class Session implements AutoCloseable {
         String outputName = model.outputSpec(0).name();
         PointerByReference ref = new PointerByReference();
         Check.ok(lib.omle_session_get_output(ptr, outputName, ref));
-        Pointer outPtr = ref.getValue();
-        int rows = lib.omle_tensor_n_rows(outPtr);
-        int cols = lib.omle_tensor_n_cols(outPtr);
-        return lib.omle_tensor_data(outPtr).getFloatArray(0, rows * cols);
+        // By the output's dtype: reading its storage as float32 garbled
+        // float64, integer and string outputs.
+        return Model.readOutput(outputName, ref.getValue()).data();
     }
 
     private Tensor runSessionTensor(Tensor input) {

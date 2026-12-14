@@ -1,3 +1,4 @@
+#include "omle_format_version.h"
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -6,6 +7,7 @@
 #include <vector>
 
 #include "omle.pb.h"
+#include "omle/c_api.h"
 #include "omle/runtime.h"
 
 namespace P = omle;        // proto types
@@ -819,10 +821,44 @@ omle::rt::StatusOr<std::unique_ptr<Model>> load_proto(
 
 }  // namespace
 
+// Versions relative to the one this build reads (from omle.proto's header), so
+// a format bump needs no edit here. This MAJOR at the same or an older MINOR
+// is read; a newer MINOR or another MAJOR warns.
+static std::string fmt_version(int major, int minor, int patch) {
+  return std::to_string(major) + "." + std::to_string(minor) + "." +
+         std::to_string(patch);
+}
+static const std::string kCurrent = OMLE_FORMAT_VERSION;
+static const std::string kCurrentLaterPatch =
+    fmt_version(OMLE_FORMAT_VERSION_MAJOR, OMLE_FORMAT_VERSION_MINOR, 7);
+static const std::string kCurrentShort =
+    std::to_string(OMLE_FORMAT_VERSION_MAJOR) + "." +
+    std::to_string(OMLE_FORMAT_VERSION_MINOR);
+static const std::string kNewerMinor =
+    fmt_version(OMLE_FORMAT_VERSION_MAJOR, OMLE_FORMAT_VERSION_MINOR + 1, 0);
+static const std::string kNewerMajor =
+    fmt_version(OMLE_FORMAT_VERSION_MAJOR + 1, 0, 0);
+
+TEST(FormatVersion, CppAndCApisReportTheProtoVersion) {
+  EXPECT_EQ(std::string(omle::rt::format_version()), kCurrent);
+  EXPECT_EQ(std::string(omle_format_version()), kCurrent);
+}
+
+// Every older MINOR of this MAJOR, read with its original meaning.
+static std::vector<std::string> older_minors() {
+  std::vector<std::string> v;
+  for (int m = 0; m < OMLE_FORMAT_VERSION_MINOR; ++m)
+    v.push_back(fmt_version(OMLE_FORMAT_VERSION_MAJOR, m, 0));
+  return v;
+}
+
 TEST(FormatVersion, SupportedVersionLoadsWithoutWarnings) {
-  for (const char* v : {"0.1.0", "0.1.7", "0.1", ""}) {
+  std::vector<std::string> supported = {kCurrent, kCurrentLaterPatch,
+                                        kCurrentShort, std::string()};
+  for (const auto& v : older_minors()) supported.push_back(v);
+  for (const std::string& v : supported) {
     P::OMLEModel proto;
-    if (*v) proto.mutable_metadata()->set_format_version(v);
+    if (!v.empty()) proto.mutable_metadata()->set_format_version(v);
     add_version_stump(proto);
     auto m = load_proto(proto);
     ASSERT_TRUE(m.ok()) << v << ": " << m.status().message();
@@ -834,7 +870,7 @@ TEST(FormatVersion, SupportedVersionLoadsWithoutWarnings) {
 
 TEST(FormatVersion, PassingVerificationSilencesAVersionMismatch) {
   // The model proves itself, so the declared version stops mattering.
-  for (const char* v : {"0.2.0", "1.0.0", "9.9.9"}) {
+  for (const std::string& v : {kNewerMinor, kNewerMajor, std::string("99.9.9")}) {
     P::OMLEModel proto;
     proto.mutable_metadata()->set_format_version(v);
     add_version_stump(proto);
@@ -847,7 +883,7 @@ TEST(FormatVersion, PassingVerificationSilencesAVersionMismatch) {
 }
 
 TEST(FormatVersion, UnsupportedVersionWarnsWhenNothingProvesTheModel) {
-  for (const char* v : {"0.2.0", "0.0.9", "1.0.0", "2.1.0"}) {
+  for (const std::string& v : {kNewerMinor, kNewerMajor, std::string("99.1.0")}) {
     P::OMLEModel proto;
     proto.mutable_metadata()->set_format_version(v);
     add_version_stump(proto);  // no verification cases
@@ -877,7 +913,7 @@ TEST(FormatVersion, MalformedVersionWarnsRatherThanRefusing) {
 
 TEST(FormatVersion, FailingVerificationNamesTheVersionAsLikelyCause) {
   P::OMLEModel proto;
-  proto.mutable_metadata()->set_format_version("0.2.0");
+  proto.mutable_metadata()->set_format_version(kNewerMinor);
   add_version_stump(proto);
   add_version_verification(proto, 1.0f);  // wrong leaf on purpose
 
@@ -885,14 +921,14 @@ TEST(FormatVersion, FailingVerificationNamesTheVersionAsLikelyCause) {
   ASSERT_FALSE(m.ok()) << "a failing verification case must still be fatal";
   const std::string msg = m.status().message();
   EXPECT_NE(msg.find("mismatch"), std::string::npos) << msg;
-  EXPECT_NE(msg.find("0.2.0"), std::string::npos)
+  EXPECT_NE(msg.find(kNewerMinor), std::string::npos)
       << "the version should be offered as the likely cause: " << msg;
 }
 
 TEST(FormatVersion,
      FailingVerificationOnASupportedVersionKeepsThePlainMessage) {
   P::OMLEModel proto;
-  proto.mutable_metadata()->set_format_version("0.1.0");
+  proto.mutable_metadata()->set_format_version(kCurrent);
   add_version_stump(proto);
   add_version_verification(proto, 1.0f);  // wrong leaf
 
@@ -1150,6 +1186,36 @@ TEST(MissingValues, BatchFollowsDefaultChild) {
           EXPECT_GT(b.get(i, 0), 0.0) << "row " << i;
       }
     }
+  }
+}
+
+// A walk from the root must end at a leaf. A missing value that leads back to
+// the root (a converter once wrote default_child = 0 for every branch) looped
+// forever on a NaN; a child index out of range read out of bounds. Both are
+// refused at load time.
+TEST(MissingValues, TreeWalkThatNeverEndsIsRefused) {
+  for (int bad_child : {0, 7, -2}) {
+    SCOPED_TRACE("default_child = " + std::to_string(bad_child));
+    P::OMLEModel proto;
+    proto.add_inputs()->set_name("x");
+    proto.add_outputs()->set_name("score");
+    auto* node = proto.add_nodes();
+    node->set_domain("omle.ml");
+    node->set_op("TreeEnsemble");
+    node->add_inputs()->mutable_name()->set_value("x");
+    node->add_outputs()->set_name("score");
+    auto* te = node->mutable_tree_ensemble();
+    te->set_aggregation(P::TreeEnsemble::SUM);
+    te->set_post_transform(P::IDENTITY);
+    P::Tree t = make_stump(0, 0.5f, 1.0f, -1.0f);
+    t.set_default_child(0, bad_child);
+    *te->add_trees() = t;
+    std::string bytes;
+    ASSERT_TRUE(proto.SerializeToString(&bytes));
+    auto m = Model::load(bytes.data(), bytes.size());
+    ASSERT_FALSE(m.ok());
+    EXPECT_NE(m.status().message().find("TreeEnsemble"), std::string::npos)
+        << m.status().message();
   }
 }
 

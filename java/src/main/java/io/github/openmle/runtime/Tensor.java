@@ -5,7 +5,8 @@ import io.github.openmle.runtime.internal.LibHolder;
 import io.github.openmle.runtime.OMLEException;
 
 /**
- * A float32 tensor backed by a native C handle.
+ * A tensor backed by a native C handle: float32 ({@link #ofFlat(float[], int, int)}),
+ * float64 ({@link #ofFlat(double[], int, int)}) or strings ({@link #ofStrings}).
  *
  * <p>Tensors obtained directly via {@link #of(float[][])} own their handle and
  * must be closed (or used in a try-with-resources block).  Tensors returned by
@@ -60,6 +61,58 @@ public final class Tensor implements AutoCloseable {
         return new Tensor(p, true);
     }
 
+    /**
+     * Create an owned float64 Tensor from a flat row-major array. A float64
+     * model computes in float64 either way; this keeps the caller's values
+     * from being rounded to float32 on the way in.
+     */
+    public static Tensor ofFlat(double[] data, int nRows, int nCols) {
+        if (data.length != nRows * nCols)
+            throw new IllegalArgumentException("data length " + data.length + " != " + nRows + " x " + nCols);
+        Pointer p = LibHolder.LIB.omle_tensor_create_f64(nRows, nCols, data);
+        if (p == null) {
+            String msg = LibHolder.LIB.omle_last_error();
+            throw new OMLEException(1, msg != null ? msg : "omle_tensor_create_f64 failed");
+        }
+        return new Tensor(p, true);
+    }
+
+    /**
+     * Create an owned STRING Tensor from a flat row-major array (null is "").
+     * A string-matrix input -- one row's tokens or basket items, padded with
+     * "" -- is how a per-row list of strings goes in.
+     */
+    public static Tensor ofStrings(String[] data, int nRows, int nCols) {
+        if (data.length != nRows * nCols)
+            throw new IllegalArgumentException("data length " + data.length + " != " + nRows + " x " + nCols);
+        String[] cells = new String[data.length];
+        for (int i = 0; i < data.length; i++) cells[i] = data[i] == null ? "" : data[i];
+        com.sun.jna.StringArray arr = new com.sun.jna.StringArray(cells, "UTF-8");
+        Pointer p = LibHolder.LIB.omle_tensor_create_strings(nRows, nCols, arr);
+        java.lang.ref.Reference.reachabilityFence(arr);
+        if (p == null) {
+            String msg = LibHolder.LIB.omle_last_error();
+            throw new OMLEException(1, msg != null ? msg : "omle_tensor_create_strings failed");
+        }
+        return new Tensor(p, true);
+    }
+
+    /**
+     * Create an owned STRING Tensor from per-row lists of any length, padded
+     * with "" to the longest (at least one column). A null row is empty.
+     */
+    public static Tensor ofStringRows(String[][] rows) {
+        int width = 1;
+        for (String[] r : rows) if (r != null) width = Math.max(width, r.length);
+        String[] flat = new String[rows.length * width];
+        java.util.Arrays.fill(flat, "");
+        for (int i = 0; i < rows.length; i++)
+            if (rows[i] != null)
+                for (int j = 0; j < rows[i].length; j++)
+                    flat[i * width + j] = rows[i][j] == null ? "" : rows[i][j];
+        return ofStrings(flat, rows.length, width);
+    }
+
     public int nRows() { return nRows; }
     public int nCols() { return nCols; }
     public int numel() { return nRows * nCols; }
@@ -83,7 +136,13 @@ public final class Tensor implements AutoCloseable {
         Pointer dataPtr = LibHolder.LIB.omle_tensor_data(ptr);
         if (dataPtr == null)
             throw new IllegalStateException("tensor has no dense data (sparse tensors not supported here)");
-        return dataPtr.getFloatArray(0, nRows * nCols);
+        if (DataType.fromCode(LibHolder.LIB.omle_tensor_dtype(ptr)) == DataType.FLOAT32)
+            return dataPtr.getFloatArray(0, nRows * nCols);
+        // Any other numeric dtype through the generic accessor, not as float32 bits.
+        float[] out = new float[nRows * nCols];
+        for (int r = 0; r < nRows; r++)
+            for (int c = 0; c < nCols; c++) out[r * nCols + c] = (float) get(r, c);
+        return out;
     }
 
     /** Get a single element by row/column (works for all tensor kinds). */

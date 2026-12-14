@@ -22,6 +22,13 @@ import omle_runtime as omr
 
 from conftest import make_model_bytes
 
+# Versions relative to the one this build reads, so a format bump needs no edit
+# here. This MAJOR at the same or an older MINOR is read; a newer MINOR warns.
+_MAJ, _MIN, _ = (int(x) for x in omr.FORMAT_VERSION.split("."))
+CURRENT = omr.FORMAT_VERSION
+OLDER = [f"{_MAJ}.{m}.0" for m in range(_MIN)]  # read with their original meaning
+NEWER = f"{_MAJ}.{_MIN + 1}.0"
+
 
 def _stump_ir():
     """conftest's 2-feature stump, as IR so metadata can be re-stamped."""
@@ -51,8 +58,9 @@ def _load_capturing(data: bytes):
                    and "omle-runtime" in str(c.message)]
 
 
-def test_supported_version_loads_without_warning():
-    model, msgs = _load_capturing(_with_version("0.1.0"))
+@pytest.mark.parametrize("version", [CURRENT, *OLDER])
+def test_supported_version_loads_without_warning(version):
+    model, msgs = _load_capturing(_with_version(version))
     assert model.num_inputs == 1
     assert msgs == []
 
@@ -64,7 +72,7 @@ def test_absent_version_loads_without_warning():
     assert msgs == []
 
 
-@pytest.mark.parametrize("version", ["0.2.0", "1.0.0", "9.9.9"])
+@pytest.mark.parametrize("version", [NEWER, f"{_MAJ + 1}.0.0", "99.9.9"])
 def test_unsupported_version_warns_but_loads(version):
     model, msgs = _load_capturing(_with_version(version))
     # Loads: the runtime reports, it does not decide for the caller.
@@ -83,10 +91,10 @@ def test_the_advisory_is_a_warning_and_so_can_be_escalated():
     that wants a version mismatch to be fatal can make it fatal without the
     library offering an option for it.
     """
-    data = _with_version("0.2.0")
+    data = _with_version(NEWER)
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        with pytest.raises(RuntimeWarning, match="0.2.0"):
+        with pytest.raises(RuntimeWarning, match=NEWER):
             omr.Model.load_bytes(data)
 
 
@@ -105,7 +113,7 @@ def test_a_verified_model_is_not_second_guessed():
     TensorType, DataType = omle.TensorType, omle.DataType
 
     model = _stump_ir()
-    model.metadata.format_version = "0.2.0"
+    model.metadata.format_version = NEWER
 
     # X = [[1.0, 0.0]] → feat0 = 1.0 ≥ 0.5 → right leaf, −2.0
     model.tensor_entries = list(model.tensor_entries or []) + [

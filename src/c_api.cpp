@@ -1,5 +1,7 @@
 #include "omle/c_api.h"
 
+#include "omle_format_version.h"
+
 #include <cstring>
 #include <new>
 #include <string>
@@ -173,6 +175,8 @@ extern "C" void omle_free_model(omle_model_t* model) { delete model; }
 extern "C" int omle_model_num_inputs(const omle_model_t* model) {
   return model ? model->model->num_inputs() : 0;
 }
+
+extern "C" const char* omle_format_version(void) { return OMLE_FORMAT_VERSION; }
 
 extern "C" int omle_model_num_warnings(const omle_model_t* model) {
   return model ? static_cast<int>(model->model->warnings().size()) : 0;
@@ -635,6 +639,14 @@ extern "C" int omle_tensor_n_rows(const omle_tensor_t* t) {
 
 extern "C" int omle_tensor_n_cols(const omle_tensor_t* t) {
   return t ? t->tensor.n_cols : 0;
+}
+
+extern "C" const char* omle_tensor_string_at(const omle_tensor_t* t, int row,
+                                             int col) {
+  if (!t || !t->tensor.is_string() || row < 0 || col < 0 ||
+      row >= t->tensor.n_rows || col >= t->tensor.n_cols)
+    return nullptr;
+  return t->tensor.str_at(row, col).c_str();
 }
 
 extern "C" int omle_tensor_numel(const omle_tensor_t* t) {

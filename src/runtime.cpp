@@ -6,8 +6,11 @@
 
 #include "model_base.h"
 #include "model_loader.h"
+#include "omle_format_version.h"
 
 namespace omle::rt {
+
+const char* format_version() { return OMLE_FORMAT_VERSION; }
 
 struct Model::Impl {
   std::shared_ptr<impl::ModelBase> executor;

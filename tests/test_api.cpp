@@ -723,3 +723,62 @@ TEST(CApiSession, CreateFromNull_Error) {
   EXPECT_NE(st, OMLE_OK);
   EXPECT_EQ(s, nullptr);
 }
+
+// ============================================================
+// String outputs: MapValues with string values, read through the C API
+// ============================================================
+//
+// MapValues maps a numeric key to a label (Spark's IndexToString). A string
+// tensor's storage is not a flat character buffer, so omle_tensor_data() is no
+// use for it; omle_tensor_string_at() is how a caller reads one.
+
+TEST(CApiStrings, MapValuesStringValuesReadByStringAt) {
+  P::OMLEModel proto;
+  proto.add_inputs()->set_name("i");
+  proto.add_outputs()->set_name("label");
+  auto* node = proto.add_nodes();
+  node->set_domain("omle.feature");
+  node->set_op("MapValues");
+  node->add_inputs()->mutable_name()->set_value("i");
+  node->add_outputs()->set_name("label");
+  auto* keys = node->add_attributes();
+  keys->set_name("keys");
+  auto* kt = keys->mutable_tensor();
+  kt->mutable_type()->set_dtype(P::FLOAT64);
+  kt->mutable_type()->add_shape(3);
+  for (double k : {0.0, 1.0, 2.0}) kt->mutable_float64_data()->add_values(k);
+  auto* vals = node->add_attributes();
+  vals->set_name("values");
+  auto* vt = vals->mutable_tensor();
+  vt->mutable_type()->set_dtype(P::STRING);
+  vt->mutable_type()->add_shape(3);
+  for (const char* v : {"cat", "dog", "bird"})
+    vt->mutable_string_data()->add_values(v);
+  std::string bytes;
+  ASSERT_TRUE(proto.SerializeToString(&bytes));
+
+  omle_model_t* model = nullptr;
+  ASSERT_EQ(omle_model_load_memory(bytes.data(), bytes.size(), nullptr, &model),
+            OMLE_OK);
+  double idx[] = {2.0, 0.0, 7.0};  // 7 has no label
+  omle_tensor_t* in = omle_tensor_create_f64(3, 1, idx);
+  const char* in_names[] = {"i"};
+  omle_tensor_t* in_arr[] = {in};
+  int n_out = 0;
+  char** out_names = nullptr;
+  omle_tensor_t** outs = nullptr;
+  ASSERT_EQ(omle_model_predict(model, 1, in_names, in_arr, 0, nullptr, &n_out,
+                               &out_names, &outs),
+            OMLE_OK);
+  ASSERT_EQ(n_out, 1);
+  EXPECT_EQ(omle_tensor_dtype(outs[0]), OMLE_DTYPE_STRING);
+  EXPECT_STREQ(omle_tensor_string_at(outs[0], 0, 0), "bird");
+  EXPECT_STREQ(omle_tensor_string_at(outs[0], 1, 0), "cat");
+  EXPECT_STREQ(omle_tensor_string_at(outs[0], 2, 0), "");    // no label
+  EXPECT_EQ(omle_tensor_string_at(outs[0], 3, 0), nullptr);  // out of range
+  EXPECT_EQ(omle_tensor_string_at(in, 0, 0), nullptr);  // not a string tensor
+  omle_free_strings(out_names, n_out);
+  omle_free_tensors(outs, n_out);
+  omle_free_tensor(in);
+  omle_free_model(model);
+}

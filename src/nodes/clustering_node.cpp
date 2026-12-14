@@ -21,12 +21,16 @@ namespace omle::rt::impl {
 struct ClusteringNode::Impl {
   virtual int n_features() const noexcept = 0;
   virtual int n_clusters() const noexcept = 0;
-  // dtype() is the input feature dtype; outputs are always Float32.
+  // dtype() is the width the node computes in, for features and scores.
   virtual omle::rt::DataType dtype() const noexcept = 0;
-  // features: [n_rows, n_features] array of T; pred_out: [n_rows, 1] float32;
-  // dist_out: [n_rows, n_clusters] float32.
-  virtual void compute(const void* features, int n_rows, float* pred_out,
-                       float* dist_out) const = 0;
+  // pred_out: [n_rows] cluster indices; scores_out: [n_rows, n_clusters] of
+  // dtype(), distances or mixture probabilities. (Scores used to be float32
+  // whatever the model's width.)
+  virtual void compute(const void* features, int n_rows, int32_t* pred_out,
+                       void* scores_out) const = 0;
+  virtual void set_probability_epsilon(double e) = 0;
+  virtual void set_eigen(std::vector<double> root,
+                         std::vector<double> log_const) = 0;
   virtual ~Impl() = default;
 };
 
@@ -44,6 +48,11 @@ struct ClusteringModelT {
   std::vector<T> means;             // [n_clusters, n_features] (GMM)
   std::vector<T> covariances;       // layout depends on cov_type (GMM)
   std::vector<std::string> labels;  // optional cluster labels
+  // Spark's density-space posterior epsilon; negative = softmax.
+  double probability_epsilon = -1.0;
+  // EIGEN_PSEUDO_INVERSE: R per component [K, F, F] and log constants [K].
+  bool eigen = false;
+  std::vector<T> eig_root, eig_logc;
 
   int n_clusters = 0;
   int n_features = 0;
@@ -119,8 +128,8 @@ static T compute_distance_t(const T* x, const T* ctr, int nf,
         nx += sq_t<T>(x[f]);
         nc2 += sq_t<T>(ctr[f]);
       }
-      T denom = std::sqrt(nx * nc2) + T(1e-12);
-      d = T(1) - dot / denom;
+      // As Spark computes it: the two norms separately, no epsilon.
+      d = T(1) - dot / (std::sqrt(nx) * std::sqrt(nc2));
       break;
     }
   }
@@ -128,43 +137,48 @@ static T compute_distance_t(const T* x, const T* ctr, int nf,
 }
 
 // Log of multivariate Gaussian: -0.5 * (mahal^2 + log_det + k*log(2pi))
+// log N(x; mean, covariance) for one component, as scikit-learn writes it.
+// FULL: cov holds U, the upper Cholesky factor of the precision (the loader
+// supplies it, from precisions_cholesky or by factoring the covariance), and
+// y = x U - mean U, log det term = sum log diag(U). DIAGONAL: variances.
+// SPHERICAL: one variance. (Diagonal and spherical used to add 1e-9 to the
+// variances, the full branch 1e-12 inside the log, and log(2 pi) was cut to
+// ten digits.)
 template <typename T>
 static T gmm_log_prob_t(const T* x, const T* mu, const T* cov, int nf,
                         ClusterCovType ct) {
-  static constexpr T log2pi = T(1.8378770664);  // log(2*pi)
-  T mahal = T(0), log_det = T(0);
-
+  const T log2pi = static_cast<T>(1.8378770664093454835606594728112);
+  T mahal = T(0), log_det = T(0);  // log_det: of the precision, halved
   switch (ct) {
     case ClusterCovType::Spherical: {
-      T var = cov[0] + T(1e-9);
-      for (int f = 0; f < nf; ++f) mahal += sq_t<T>(x[f] - mu[f]);
-      mahal /= var;
-      log_det = nf * std::log(var);
+      const T var = cov[0];
+      for (int f = 0; f < nf; ++f) mahal += sq_t<T>(x[f] - mu[f]) / var;
+      log_det = T(-0.5) * nf * std::log(var);
       break;
     }
     case ClusterCovType::Diagonal: {
       for (int f = 0; f < nf; ++f) {
-        T var = cov[f] + T(1e-9);
-        mahal += sq_t<T>(x[f] - mu[f]) / var;
-        log_det += std::log(var);
+        mahal += sq_t<T>(x[f] - mu[f]) / cov[f];
+        log_det += std::log(cov[f]);
       }
+      log_det *= T(-0.5);
       break;
     }
     case ClusterCovType::Full: {
-      // cov stores precisions_cholesky_: upper triangular L where L @ L^T =
-      // precision. y_i = sum_{j<=i} L[j,i] * diff[j] = (L^T @ diff)_i mahal =
-      // ||y||^2, log_det_cov = -2*sum(log(diag(L)))
-      for (int i = 0; i < nf; ++i) {
-        T yi = T(0);
-        for (int j = 0; j <= i; ++j) yi += cov[j * nf + i] * (x[j] - mu[j]);
-        mahal += yi * yi;
+      for (int j = 0; j < nf; ++j) {
+        T xu = T(0), mu_u = T(0);
+        for (int i = 0; i <= j; ++i) {
+          xu += x[i] * cov[i * nf + j];
+          mu_u += mu[i] * cov[i * nf + j];
+        }
+        const T y = xu - mu_u;
+        mahal += y * y;
+        log_det += std::log(cov[j * nf + j]);
       }
-      for (int f = 0; f < nf; ++f)
-        log_det -= T(2) * std::log(cov[f * nf + f] + T(1e-12));
       break;
     }
   }
-  return T(-0.5) * (mahal + log_det + nf * log2pi);
+  return T(-0.5) * (nf * log2pi + mahal) + log_det;
 }
 
 // -----------------------------------------------------------------------
@@ -174,6 +188,15 @@ template <typename T>
 struct ClusteringImplT final : ClusteringNode::Impl {
   ClusteringModelT<T> model;
 
+  void set_probability_epsilon(double e) override {
+    model.probability_epsilon = e;
+  }
+  void set_eigen(std::vector<double> root,
+                 std::vector<double> log_const) override {
+    model.eigen = true;
+    model.eig_root.assign(root.begin(), root.end());
+    model.eig_logc.assign(log_const.begin(), log_const.end());
+  }
   int n_features() const noexcept override { return model.n_features; }
   int n_clusters() const noexcept override { return model.n_clusters; }
   omle::rt::DataType dtype() const noexcept override {
@@ -181,9 +204,10 @@ struct ClusteringImplT final : ClusteringNode::Impl {
                                           : omle::rt::DataType::Float32;
   }
 
-  void compute(const void* features_raw, int n_rows, float* pred_out,
-               float* dist_out) const override {
+  void compute(const void* features_raw, int n_rows, int32_t* pred_out,
+               void* scores_raw) const override {
     const T* X = static_cast<const T*>(features_raw);
+    T* dist_out = static_cast<T*>(scores_raw);
     const int nc = model.n_clusters;
     const int nf = model.n_features;
 
@@ -192,40 +216,72 @@ struct ClusteringImplT final : ClusteringNode::Impl {
         const T* x = X + r * nf;
         int best = nearest_prototype_t<T>(x, model.centers.data(), nc, nf,
                                           model.distance);
-        pred_out[r] = static_cast<float>(best);
+        pred_out[r] = static_cast<int32_t>(best);
         for (int c = 0; c < nc; ++c) {
           const T* ctr = model.centers.data() + c * nf;
-          T d = compute_distance_t<T>(x, ctr, nf, model.distance);
-          dist_out[r * nc + c] = static_cast<float>(d);
+          dist_out[r * nc + c] =
+              compute_distance_t<T>(x, ctr, nf, model.distance);
         }
       }
     } else {
-      // Gaussian mixture: predict component with highest posterior
+      // Gaussian mixture. Covariances: [K, F, F] (as U), [K, F] or [K].
       const int cov_stride = (model.cov_type == ClusterCovType::Spherical) ? 1
                              : (model.cov_type == ClusterCovType::Diagonal)
                                  ? nf
                                  : nf * nf;  // Full
-
+      const bool spark = model.probability_epsilon >= 0.0;
+      std::vector<T> lp(nc);
       for (int r = 0; r < n_rows; ++r) {
         const T* x = X + r * nf;
-        int best = 0;
-        T best_lp = -std::numeric_limits<T>::infinity();
+        T* post = dist_out + static_cast<std::size_t>(r) * nc;
         for (int c = 0; c < nc; ++c) {
-          T lw = std::log(model.weights[c] + T(1e-12));
-          T lp =
-              lw + gmm_log_prob_t<T>(x, model.means.data() + c * nf,
-                                     model.covariances.data() + c * cov_stride,
-                                     nf, model.cov_type);
-          dist_out[r * nc + c] = static_cast<float>(lp);
-          if (lp > best_lp) {
-            best_lp = lp;
-            best = c;
+          const T* mu = model.means.data() + c * nf;
+          if (model.eigen) {
+            // Spark's MultivariateGaussian.logpdf: v = R (x - mean), then
+            // u + (v . v) * -0.5, the product accumulated column by column.
+            const T* R =
+                model.eig_root.data() + static_cast<std::size_t>(c) * nf * nf;
+            T vv = T(0);
+            for (int i = 0; i < nf; ++i) {
+              T v = T(0);
+              for (int j = 0; j < nf; ++j) v += (x[j] - mu[j]) * R[i * nf + j];
+              vv += v * v;
+            }
+            lp[c] = model.eig_logc[c] + vv * T(-0.5);
+          } else {
+            lp[c] = gmm_log_prob_t<T>(x, mu,
+                                      model.covariances.data() + c * cov_stride,
+                                      nf, model.cov_type);
           }
         }
-        pred_out[r] = static_cast<float>(best);
+        int best = 0;
+        if (spark) {
+          // Spark: (eps + w * pdf) / sum, in density space.
+          T sum = T(0);
+          for (int c = 0; c < nc; ++c) {
+            post[c] = static_cast<T>(model.probability_epsilon) +
+                      model.weights[c] * std::exp(lp[c]);
+            sum += post[c];
+          }
+          for (int c = 0; c < nc; ++c) {
+            post[c] /= sum;
+            if (post[c] > post[best]) best = c;
+          }
+        } else {
+          // scikit-learn: log w + log density, then exp(v - logsumexp(v)).
+          T vmax = -std::numeric_limits<T>::infinity();
+          for (int c = 0; c < nc; ++c) {
+            lp[c] += std::log(model.weights[c]);
+            if (lp[c] > lp[best]) best = c;
+            vmax = std::max(vmax, lp[c]);
+          }
+          T s = T(0);
+          for (int c = 0; c < nc; ++c) s += std::exp(lp[c] - vmax);
+          const T lse = vmax + std::log(s);
+          for (int c = 0; c < nc; ++c) post[c] = std::exp(lp[c] - lse);
+        }
+        pred_out[r] = static_cast<int32_t>(best);
       }
-      // Convert log-posteriors to probabilities in-place.
-      apply_post_transform(dist_out, n_rows, nc, PostTransform::Softmax);
     }
   }
 };
@@ -305,29 +361,31 @@ ClusteringNode::ClusteringNode(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 ClusteringNode::~ClusteringNode() = default;
 
+void ClusteringNode::set_probability_epsilon(double e) {
+  impl_->set_probability_epsilon(e);
+}
+
+void ClusteringNode::set_eigen(std::vector<double> root,
+                               std::vector<double> log_const) {
+  impl_->set_eigen(std::move(root), std::move(log_const));
+}
+
 omle::rt::Status ClusteringNode::execute(ValueStore& vs, int n_rows) const {
   const omle::rt::DataType dt = impl_->dtype();
   auto features = gather_slots(vs, in_names, n_rows, dt);
 
   const int nc = impl_->n_clusters();
 
-  Tensor pred_f32(n_rows, 1);
-  Tensor dist_scores =
-      omle::rt::Tensor::dense(omle::rt::DataType::Float32, n_rows, nc);
+  Tensor pred = Tensor::dense(omle::rt::DataType::Int32, n_rows, 1);
+  Tensor dist_scores = omle::rt::Tensor::dense(dt, n_rows, nc);
 
   with_width(dt == omle::rt::DataType::Float64, [&](auto tag) {
     using T = decltype(tag);
-    impl_->compute((const void*)data_w<T>(features), n_rows, pred_f32.f32_ptr(),
-                   dist_scores.f32_ptr());
+    impl_->compute((const void*)data_w<T>(features), n_rows, pred.i32_ptr(),
+                   (void*)data_w<T>(dist_scores));
   });
 
-  if (!out_names.empty()) {
-    Tensor pred = Tensor::dense(omle::rt::DataType::Int32, n_rows, 1);
-    int32_t* ip = pred.i32_ptr();
-    const float* fp = pred_f32.f32_ptr();
-    for (int r = 0; r < n_rows; ++r) ip[r] = static_cast<int32_t>(fp[r]);
-    vs.put(out_names[0], std::move(pred));
-  }
+  if (!out_names.empty()) vs.put(out_names[0], std::move(pred));
   if (out_names.size() >= 2) vs.put(out_names[1], std::move(dist_scores));
   return {};
 }

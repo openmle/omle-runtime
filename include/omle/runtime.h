@@ -182,6 +182,10 @@ class Session {
   friend class Model;
 };
 
+// The OMLE format version this build reads, "MAJOR.MINOR.PATCH", taken from
+// the header of omle.proto when the runtime was built.
+const char* format_version();
+
 }  // namespace omle::rt
 
 #endif  // OMLE_RUNTIME_H_

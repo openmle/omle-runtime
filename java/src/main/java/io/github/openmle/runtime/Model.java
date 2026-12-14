@@ -10,7 +10,10 @@ import io.github.openmle.runtime.internal.Check;
 import io.github.openmle.runtime.internal.Lib;
 import io.github.openmle.runtime.internal.LibHolder;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 
 /**
  * An immutable, thread-safe model handle.
@@ -35,6 +38,7 @@ public final class Model implements AutoCloseable {
     private final int          numOutputs;
     private final InputSpec[]  inputs;
     private final OutputSpec[] outputs;
+    private final List<String> warnings;
 
     private Model(Pointer ptr) {
         this.ptr        = ptr;
@@ -42,7 +46,28 @@ public final class Model implements AutoCloseable {
         this.numOutputs = lib.omle_model_num_outputs(ptr);
         this.inputs     = readInputSpecs(ptr, numInputs);
         this.outputs    = readOutputSpecs(ptr, numOutputs);
+        List<String> w = new ArrayList<>();
+        for (int i = 0, n = lib.omle_model_num_warnings(ptr); i < n; i++)
+            w.add(lib.omle_model_warning(ptr, i));
+        this.warnings = Collections.unmodifiableList(w);
     }
+
+    /**
+     * The OMLE format version this runtime reads, "MAJOR.MINOR.PATCH". It comes
+     * from the native library, which takes it from the header of omle.proto when
+     * it is built; nothing in the Java binding states it.
+     */
+    public static String formatVersion() {
+        return LibHolder.LIB.omle_format_version();
+    }
+
+    /**
+     * Non-fatal advisories raised while loading, usually none. A model declaring
+     * a format version this runtime does not read, with no verification cases to
+     * show it still scores correctly, loads with a warning here rather than
+     * being refused.
+     */
+    public List<String> warnings() { return warnings; }
 
     // ---------------------------------------------------------------------------
     // Factory methods
@@ -133,6 +158,18 @@ public final class Model implements AutoCloseable {
      * @return      flat row-major output, length = nRows * numOutputs
      */
     public float[] predict(float[] X, int nRows, int nCols) {
+        return firstOutput(predictOutputs(X, nRows, nCols));
+    }
+
+    /**
+     * Run batch inference and return every output, in the model's declared
+     * output order (the order of {@link #outputs()}).
+     *
+     * <p>Use this rather than {@link #predict(float[], int, int)} for a model
+     * with several outputs — a classifier's prediction and probabilities, say —
+     * and pick them by {@link OutputSpec#role()}.
+     */
+    public Output[] predictOutputs(float[] X, int nRows, int nCols) {
         try (Tensor input = Tensor.ofFlat(X, nRows, nCols)) {
             return runPredict(input);
         }
@@ -166,6 +203,15 @@ public final class Model implements AutoCloseable {
     public static final int COL_STRING  = Lib.COL_STRING;
 
     public float[] predictColumns(String[] colNames, int[] colTypes, Object[] cols, int nRows) {
+        return firstOutput(predictColumnsOutputs(colNames, colTypes, cols, nRows));
+    }
+
+    /**
+     * Per-column inference returning every output, in the model's declared
+     * output order. See {@link #predictOutputs(float[], int, int)}.
+     */
+    public Output[] predictColumnsOutputs(String[] colNames, int[] colTypes, Object[] cols,
+                                          int nRows) {
         int n = colNames.length;
         Pointer[]     colData = new Pointer[n];
         Memory[]      mems    = new Memory[n];
@@ -211,25 +257,22 @@ public final class Model implements AutoCloseable {
         java.lang.ref.Reference.reachabilityFence(mems);
         java.lang.ref.Reference.reachabilityFence(sas);
 
-        int count = nOut.getValue();
-        try {
-            Pointer tensArray = outTens.getValue();
-            Pointer first     = tensArray.getPointerArray(0, count)[0];
-            int rows    = lib.omle_tensor_n_rows(first);
-            int outCols = lib.omle_tensor_n_cols(first);
-            int dtype   = lib.omle_tensor_dtype(first);
-            int numel   = rows * outCols;
-            if (dtype == 12) {
-                double[] d = lib.omle_tensor_data(first).getDoubleArray(0, numel);
-                float[]  f = new float[numel];
-                for (int i = 0; i < numel; i++) f[i] = (float) d[i];
-                return f;
-            }
-            return lib.omle_tensor_data(first).getFloatArray(0, numel);
-        } finally {
-            lib.omle_free_strings(outNames.getValue(), count);
-            lib.omle_free_tensors(outTens.getValue(),  count);
-        }
+        return collectOutputs(nOut.getValue(), outNames, outTens);
+    }
+
+    /**
+     * Run inference on named input tensors -- one per declared input, any mix
+     * of float64, float32 and string tensors -- and return every output in
+     * declared order. A string-matrix tensor ({@link Tensor#ofStringRows}) is
+     * how a per-row list of tokens or items goes in, which the column API
+     * cannot carry.
+     */
+    public Output[] predictNamed(String[] names, Tensor[] tensors) {
+        if (names.length != tensors.length)
+            throw new IllegalArgumentException(names.length + " names for " + tensors.length + " tensors");
+        Pointer[] ptrs = new Pointer[tensors.length];
+        for (int i = 0; i < tensors.length; i++) ptrs[i] = tensors[i].ptr();
+        return callPredict(names, ptrs);
     }
 
     /** Create a per-thread {@link Session} backed by this model. */
@@ -263,7 +306,7 @@ public final class Model implements AutoCloseable {
     /** Pointer exposed to Session — null-safe because we check ptr above. */
     Pointer ptr() { return ptr; }
 
-    float[] runPredict(Tensor input) {
+    Output[] runPredict(Tensor input) {
         int n = inputs.length;
         if (n == 1) {
             // Single input: pass the tensor as-is under the declared name.
@@ -303,34 +346,99 @@ public final class Model implements AutoCloseable {
         }
     }
 
-    private float[] callPredict(String[] names, Pointer[] tensors) {
+    private Output[] callPredict(String[] names, Pointer[] tensors) {
         IntByReference     nOut      = new IntByReference();
         PointerByReference outNames  = new PointerByReference();
         PointerByReference outTens   = new PointerByReference();
 
         Check.ok(lib.omle_model_predict(
             ptr, names.length, names, tensors, 0, null, nOut, outNames, outTens));
+        return collectOutputs(nOut.getValue(), outNames, outTens);
+    }
 
-        int count = nOut.getValue();
+    /**
+     * Copy every returned tensor out of native memory, in declared output order.
+     *
+     * <p>The C API returns outputs in no particular order (they come from a hash
+     * map), so this used to hand back whichever came first — for a classifier,
+     * the prediction on one run of the JVM and the probabilities on another. It
+     * also read every non-float64 tensor as float32, which reinterprets an
+     * int64 class index rather than converting it.
+     */
+    private Output[] collectOutputs(int count, PointerByReference outNames,
+                                    PointerByReference outTens) {
         try {
-            Pointer tensArray = outTens.getValue();
-            Pointer first     = tensArray.getPointerArray(0, count)[0];
-            int rows  = lib.omle_tensor_n_rows(first);
-            int cols  = lib.omle_tensor_n_cols(first);
-            int dtype = lib.omle_tensor_dtype(first);
-            int numel = rows * cols;
-            // OMLE_DTYPE_FLOAT64 == 12; downcast to float32 for the Java caller.
-            if (dtype == 12) {
-                double[] d = lib.omle_tensor_data(first).getDoubleArray(0, numel);
-                float[]  f = new float[numel];
-                for (int i = 0; i < numel; i++) f[i] = (float) d[i];
-                return f;
+            String[]  names = outNames.getValue().getStringArray(0, count);
+            Pointer[] tens  = outTens.getValue().getPointerArray(0, count);
+            java.util.Map<String, Output> byName = new java.util.LinkedHashMap<>();
+            for (int i = 0; i < count; i++) byName.put(names[i], readOutput(names[i], tens[i]));
+            java.util.List<Output> ordered = new java.util.ArrayList<>(count);
+            for (OutputSpec spec : outputs) {
+                Output o = byName.remove(spec.name());
+                if (o != null) ordered.add(o);
             }
-            return lib.omle_tensor_data(first).getFloatArray(0, numel);
+            ordered.addAll(byName.values());   // anything undeclared, last
+            return ordered.toArray(new Output[0]);
         } finally {
             lib.omle_free_strings(outNames.getValue(), count);
             lib.omle_free_tensors(outTens.getValue(),  count);
         }
+    }
+
+    /** One output tensor as an {@link Output}, in its own dtype (also used by Session). */
+    static Output readOutput(String name, Pointer t) {
+        Lib lib = LibHolder.LIB;
+        int rows  = lib.omle_tensor_n_rows(t);
+        int cols  = lib.omle_tensor_n_cols(t);
+        int numel = rows * cols;
+        DataType dt = DataType.fromCode(lib.omle_tensor_dtype(t));
+        if (dt == DataType.STRING) {
+            // A string tensor's storage is not a flat buffer: read each cell.
+            String[] s = new String[numel];
+            for (int r = 0; r < rows; r++)
+                for (int c = 0; c < cols; c++) {
+                    Pointer p = lib.omle_tensor_string_at(t, r, c);
+                    s[r * cols + c] = p == null ? "" : p.getString(0, "UTF-8");
+                }
+            return new Output(name, rows, cols, dt, null, s);
+        }
+        double[] d;
+        Pointer data = lib.omle_tensor_data(t);
+        switch (dt) {
+            case FLOAT64:
+                d = data.getDoubleArray(0, numel);
+                break;
+            case INT64: {
+                long[] l = data.getLongArray(0, numel);
+                d = new double[numel];
+                for (int i = 0; i < numel; i++) d[i] = l[i];
+                break;
+            }
+            case INT32: {
+                int[] v = data.getIntArray(0, numel);
+                d = new double[numel];
+                for (int i = 0; i < numel; i++) d[i] = v[i];
+                break;
+            }
+            case FLOAT32: {
+                float[] f = data.getFloatArray(0, numel);
+                d = new double[numel];
+                for (int i = 0; i < numel; i++) d[i] = f[i];
+                break;
+            }
+            default: {
+                // Any other dtype through the generic accessor.
+                d = new double[numel];
+                for (int r = 0; r < rows; r++)
+                    for (int c = 0; c < cols; c++) d[r * cols + c] = lib.omle_tensor_get(t, r, c);
+            }
+        }
+        return new Output(name, rows, cols, dt, d, null);
+    }
+
+    /** The first declared output's values: what predict() has always returned. */
+    private static float[] firstOutput(Output[] outs) {
+        return outs.length == 0 ? new float[0] : outs[0].data();
     }
 
     private InputSpec[] readInputSpecs(Pointer model, int n) {
@@ -350,7 +458,8 @@ public final class Model implements AutoCloseable {
         for (int i = 0; i < n; i++) {
             Lib.TensorSpec s = new Lib.TensorSpec();
             if (lib.omle_model_output_spec(model, i, s) != 0) break;
-            list.add(new OutputSpec(s.name.getString(0), DataType.fromCode(s.dtype), readShape(s)));
+            list.add(new OutputSpec(s.name.getString(0), DataType.fromCode(s.dtype), readShape(s),
+                                    OutputRole.fromCode(s.role)));
         }
         return list.toArray(new OutputSpec[0]);
     }

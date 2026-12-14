@@ -1,6 +1,9 @@
 #include "graph_loader.h"
 
+#include "omle_format_version.h"
+
 #include <algorithm>
+#include <functional>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -586,6 +589,134 @@ static std::unique_ptr<GraphNode> convert_naive_bayes(const P::Node& node,
   return gn;
 }
 
+// Spark's MultivariateGaussian constants for each FULL covariance: the
+// symmetric eigendecomposition (cyclic Jacobi), tol = eps * max(d) * F,
+// R = diag(1/sqrt(d_i) for d_i > tol, else 0) U^T, and the log constant
+// -0.5 * (F log(2 pi) + sum of log(d_i) over d_i > tol).
+static void gmm_eigen_constants(const std::vector<double>& cov, int k, int f,
+                                std::vector<double>& root,
+                                std::vector<double>& log_const) {
+  if (static_cast<int>(cov.size()) != k * f * f)
+    throw std::runtime_error(
+        "omle: GaussianMixtureClustering FULL covariances must be [K, F, F]");
+  root.assign(static_cast<std::size_t>(k) * f * f, 0.0);
+  log_const.assign(k, 0.0);
+  std::vector<double> A(f * f), V(f * f);
+  const double log2pi = std::log(2.0 * 3.14159265358979323846);
+  for (int c = 0; c < k; ++c) {
+    std::copy(cov.begin() + static_cast<std::ptrdiff_t>(c) * f * f,
+              cov.begin() + static_cast<std::ptrdiff_t>(c + 1) * f * f,
+              A.begin());
+    std::fill(V.begin(), V.end(), 0.0);
+    for (int i = 0; i < f; ++i) V[i * f + i] = 1.0;
+    for (int sweep = 0; sweep < 100; ++sweep) {
+      double off = 0.0;
+      for (int p = 0; p < f; ++p)
+        for (int q = p + 1; q < f; ++q) off += A[p * f + q] * A[p * f + q];
+      if (off == 0.0) break;
+      for (int p = 0; p < f; ++p)
+        for (int q = p + 1; q < f; ++q) {
+          const double apq = A[p * f + q];
+          if (apq == 0.0) continue;
+          const double theta = (A[q * f + q] - A[p * f + p]) / (2.0 * apq);
+          const double t = (theta >= 0 ? 1.0 : -1.0) /
+                           (std::fabs(theta) + std::sqrt(theta * theta + 1.0));
+          const double cs = 1.0 / std::sqrt(t * t + 1.0), sn = t * cs;
+          for (int r = 0; r < f; ++r) {  // A = J^T A J
+            const double arp = A[r * f + p], arq = A[r * f + q];
+            A[r * f + p] = cs * arp - sn * arq;
+            A[r * f + q] = sn * arp + cs * arq;
+          }
+          for (int r = 0; r < f; ++r) {
+            const double apr = A[p * f + r], aqr = A[q * f + r];
+            A[p * f + r] = cs * apr - sn * aqr;
+            A[q * f + r] = sn * apr + cs * aqr;
+          }
+          for (int r = 0; r < f; ++r) {  // V = V J
+            const double vrp = V[r * f + p], vrq = V[r * f + q];
+            V[r * f + p] = cs * vrp - sn * vrq;
+            V[r * f + q] = sn * vrp + cs * vrq;
+          }
+        }
+    }
+    // Eigenvalues ascending, as Spark (Breeze eigSym) orders them.
+    std::vector<int> order(f);
+    for (int i = 0; i < f; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(),
+              [&](int a, int b) { return A[a * f + a] < A[b * f + b]; });
+    double dmax = 0.0;
+    for (int i = 0; i < f; ++i) dmax = std::max(dmax, A[i * f + i]);
+    const double tol = std::numeric_limits<double>::epsilon() * dmax * f;
+    double log_pdet = 0.0;
+    double* R = root.data() + static_cast<std::size_t>(c) * f * f;
+    for (int ii = 0; ii < f; ++ii) {
+      const int i = order[ii];
+      const double d = A[i * f + i];
+      if (!(d > tol)) continue;  // row stays 0
+      log_pdet += std::log(d);
+      const double r = std::sqrt(1.0 / d);
+      for (int j = 0; j < f; ++j) R[ii * f + j] = r * V[j * f + i];
+    }
+    log_const[c] = -0.5 * (f * log2pi + log_pdet);
+  }
+}
+
+// The covariance data the clustering node works from. FULL: U, the upper
+// Cholesky factor of each component's precision -- the stored
+// precisions_cholesky when present, else factored from the covariances as
+// scikit-learn does (L = cholesky(cov), U = (L^-1)^T). DIAGONAL: the [K, F]
+// variances. SPHERICAL: the [K] variances.
+static std::vector<double> gmm_covariance_storage(
+    const P::GaussianMixtureClustering& gm, const ConstantMap& raw,
+    ClusterCovType cov_type, int k, int f) {
+  std::vector<double> cov;
+  if (cov_type == ClusterCovType::Full &&
+      gm.factorization() == P::GaussianMixtureClustering::EIGEN_PSEUDO_INVERSE)
+    return std::vector<double>(static_cast<std::size_t>(k) * f * f, 0.0);
+  if (cov_type == ClusterCovType::Full && gm.has_precisions_cholesky()) {
+    if (const P::Tensor* t = unwrap_tv(gm.precisions_cholesky(), raw))
+      extract_doubles(*t, cov);
+    return cov;
+  }
+  if (const P::Tensor* t = unwrap_tv(gm.covariances(), raw))
+    extract_doubles(*t, cov);
+  if (cov_type != ClusterCovType::Full) return cov;
+  if (static_cast<int>(cov.size()) != k * f * f)
+    throw std::runtime_error(
+        "omle: GaussianMixtureClustering FULL covariances must be [K, F, F]");
+  std::vector<double> out(cov.size(), 0.0), L(f * f), Li(f * f);
+  for (int c = 0; c < k; ++c) {
+    const double* S = cov.data() + static_cast<std::size_t>(c) * f * f;
+    std::fill(L.begin(), L.end(), 0.0);
+    for (int i = 0; i < f; ++i)
+      for (int j = 0; j <= i; ++j) {
+        double s = S[i * f + j];
+        for (int m = 0; m < j; ++m) s -= L[i * f + m] * L[j * f + m];
+        if (i == j) {
+          if (!(s > 0.0))
+            throw std::runtime_error(
+                "omle: GaussianMixtureClustering covariance is not positive "
+                "definite");
+          L[i * f + i] = std::sqrt(s);
+        } else {
+          L[i * f + j] = s / L[j * f + j];
+        }
+      }
+    // Li = L^-1 (lower), column by column by forward substitution.
+    std::fill(Li.begin(), Li.end(), 0.0);
+    for (int col = 0; col < f; ++col)
+      for (int i = col; i < f; ++i) {
+        double s = (i == col) ? 1.0 : 0.0;
+        for (int m = col; m < i; ++m) s -= L[i * f + m] * Li[m * f + col];
+        Li[i * f + col] = s / L[i * f + i];
+      }
+    double* U = out.data() + static_cast<std::size_t>(c) * f * f;
+    for (int i = 0; i < f; ++i)
+      for (int j = 0; j < f; ++j) U[i * f + j] = Li[j * f + i];
+  }
+  return out;
+}
+
 static std::unique_ptr<GraphNode> convert_clustering(const P::Node& node,
                                                      const ConstantMap& raw) {
   const auto& cl = node.clustering();
@@ -678,9 +809,8 @@ static std::unique_ptr<GraphNode> convert_clustering(const P::Node& node,
         if (n_clusters > 0 && n_features == 0 && !means.empty())
           n_features = static_cast<int>(means.size()) / n_clusters;
       }
-      if (const P::Tensor* t =
-              unwrap_tv(cl.gaussian_mixture().covariances(), raw))
-        extract_doubles(*t, covariances);
+      covariances = gmm_covariance_storage(cl.gaussian_mixture(), raw, cov_type,
+                                           n_clusters, n_features);
     }
     gn = make_clustering_node_f64(kind, distance, cov_type, std::move(centers),
                                   std::move(weights), std::move(means),
@@ -695,10 +825,12 @@ static std::unique_ptr<GraphNode> convert_clustering(const P::Node& node,
     } else if (cl.has_gaussian_mixture()) {
       weights = resolve_tensor(cl.gaussian_mixture().weights(), raw);
       means = resolve_tensor(cl.gaussian_mixture().means(), raw);
-      covariances = resolve_tensor(cl.gaussian_mixture().covariances(), raw);
       if (n_clusters == 0) n_clusters = static_cast<int>(weights.size());
       if (n_clusters > 0 && n_features == 0 && !means.empty())
         n_features = static_cast<int>(means.size()) / n_clusters;
+      const std::vector<double> c64 = gmm_covariance_storage(
+          cl.gaussian_mixture(), raw, cov_type, n_clusters, n_features);
+      covariances.assign(c64.begin(), c64.end());
     }
     gn = make_clustering_node(kind, distance, cov_type, std::move(centers),
                               std::move(weights), std::move(means),
@@ -706,6 +838,19 @@ static std::unique_ptr<GraphNode> convert_clustering(const P::Node& node,
                               n_clusters, n_features);
   }
 
+  if (cl.has_gaussian_mixture() &&
+      cl.gaussian_mixture().has_probability_epsilon())
+    gn->set_probability_epsilon(cl.gaussian_mixture().probability_epsilon());
+  if (cl.has_gaussian_mixture() && cov_type == ClusterCovType::Full &&
+      cl.gaussian_mixture().factorization() ==
+          P::GaussianMixtureClustering::EIGEN_PSEUDO_INVERSE) {
+    std::vector<double> cov, root, log_const;
+    if (const P::Tensor* t =
+            unwrap_tv(cl.gaussian_mixture().covariances(), raw))
+      extract_doubles(*t, cov);
+    gmm_eigen_constants(cov, n_clusters, n_features, root, log_const);
+    gn->set_eigen(std::move(root), std::move(log_const));
+  }
   for (const auto& i : node.inputs()) gn->in_names.push_back(i.name().value());
   for (const auto& o : node.outputs()) gn->out_names.push_back(o.name());
   gn->node_name = node.name();
@@ -765,6 +910,46 @@ static SplitOp convert_split_op_gl(P::Tree::SplitOp op) {
 // Build a FlatTree<double> from a proto Tree message.
 // Always stores threshold and leaf_value as double (factory narrows to float if
 // needed).
+// Every walk from the root must reach a leaf. Traversal follows left, right
+// and default (missing value) edges without a step limit, so a child index out
+// of range reads out of bounds and an edge back to an ancestor loops forever:
+// a converter once set default_child to 0, the root, for every branch, and a
+// single NaN feature hung the process. Reject such a tree at load time.
+static void check_tree_walk_ends(const FlatTree<double>& ft) {
+  const int n = ft.n_nodes;
+  if (n <= 0) return;
+  auto fail = [](const std::string& why) {
+    throw std::runtime_error("TreeEnsemble: " + why);
+  };
+  // 0 = unvisited, 1 = on the current path, 2 = done.
+  std::vector<uint8_t> state(n, 0);
+  std::vector<std::pair<int, int>> stack;  // node, next edge to follow
+  stack.emplace_back(0, 0);
+  state[0] = 1;
+  while (!stack.empty()) {
+    auto& [node, edge] = stack.back();
+    if (ft.feature[node] < 0 || edge == 3) {  // a leaf, or all edges done
+      state[node] = 2;
+      stack.pop_back();
+      continue;
+    }
+    const int child = edge == 0   ? ft.left_child[node]
+                      : edge == 1 ? ft.right_child[node]
+                                  : ft.default_child[node];
+    ++edge;
+    if (child < 0 || child >= n)
+      fail("node " + std::to_string(node) + " has child index " +
+           std::to_string(child) + " outside [0, " + std::to_string(n) + ")");
+    if (state[child] == 1)
+      fail("node " + std::to_string(node) + " leads back to node " +
+           std::to_string(child) + ", an ancestor: a walk would never end");
+    if (state[child] == 0) {
+      state[child] = 1;
+      stack.emplace_back(child, 0);
+    }
+  }
+}
+
 static FlatTree<double> convert_flat_tree_input(const P::Tree& t,
                                                 const ConstantMap& raw) {
   const int n = t.num_nodes();
@@ -848,6 +1033,7 @@ static FlatTree<double> convert_flat_tree_input(const P::Tree& t,
     if (ft.default_child[i] != ft.right_child[i]) ft.default_right = false;
     if (!ft.all_less_than && !ft.all_less_equal && !ft.default_right) break;
   }
+  check_tree_walk_ends(ft);
   return ft;
 }
 
@@ -1284,8 +1470,10 @@ static IsolationTree convert_isolation_tree(const P::Tree& pt,
     t.children_count[i] = pt.children_count(i);
   t.children_index.assign(pt.children_index().begin(),
                           pt.children_index().end());
-  if (const P::Tensor* st = unwrap_tv(pt.split_threshold(), raw))
+  if (const P::Tensor* st = unwrap_tv(pt.split_threshold(), raw)) {
     extract_doubles(*st, t.split_threshold);
+    t.compare_f32 = !tensor_is_f64(*st);
+  }
   if (const P::Tensor* lv = unwrap_tv(pt.leaf_value(), raw))
     extract_doubles(*lv, t.leaf_value);
   t.split_threshold.resize(n, 0.0);
@@ -2152,9 +2340,33 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
   auto exec = std::make_unique<GraphExecutor>();
   exec->constants = std::move(cstore);
 
-  // Populate input names from declared inputs.
-  for (const auto& inp : proto.inputs())
+  // Populate input names, and the width each computes at, from declared inputs.
+  for (const auto& inp : proto.inputs()) {
     exec->input_names.push_back(inp.name());
+    int width = 0;
+    if (inp.has_type()) {
+      switch (inp.type().dtype()) {
+        case P::FLOAT32:
+          width = 32;
+          break;
+        case P::FLOAT64:
+        case P::INT8:
+        case P::INT16:
+        case P::INT32:
+        case P::INT64:
+        case P::UINT8:
+        case P::UINT16:
+        case P::UINT32:
+        case P::UINT64:
+        case P::BOOL:
+          width = 64;
+          break;
+        default:
+          break;
+      }
+    }
+    exec->input_width.push_back(width);
+  }
 
   // Compile user-defined functions declared in the model.
   for (const auto& df : proto.functions()) {
@@ -2304,17 +2516,18 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
 
 // ── Schema version ─────────────────────────────────────────────────────────
 //
-// The OMLE schema version this build reads. Must stay in step with
-// FORMAT_VERSION in the omle package (omle/src/omle/_format.py); the guard test
-// in that repository is what keeps the two honest.
+// The OMLE schema version this build reads: the one omle.proto states in its
+// header, which CMake reads into omle_format_version.h. The omle package's
+// FORMAT_VERSION is checked against the same line by that repository's tests.
 //
-// omle.proto states the contract: a consumer must reject a MAJOR it does not
-// support. Before 1.0 that is tightened to an exact MINOR match, because the
-// schema says plainly that 0.x MINOR bumps may still break compatibility —
-// accepting 0.2 on the strength of a promise 0.x does not make is how a runtime
-// silently mis-reads a model instead of refusing it.
-constexpr int kFormatMajor = 0;
-constexpr int kFormatMinor = 1;
+// The rule omle.proto states: a model is read when it declares this MAJOR and
+// a MINOR no newer than this build's. An older model is read with its original
+// meaning -- where a later MINOR changed what a field means, the document is
+// upgraded on load (upgrade_document below) -- so it loads without a warning.
+// A newer MINOR may use fields this build cannot see, and a different MAJOR is
+// not compatible: those warn unless verification cases settle the question.
+constexpr int kFormatMajor = OMLE_FORMAT_VERSION_MAJOR;
+constexpr int kFormatMinor = OMLE_FORMAT_VERSION_MINOR;
 
 // Strict MAJOR[.MINOR[.PATCH]] parse. Returns false on anything else, so a
 // malformed version is refused rather than coerced to 0.0.0.
@@ -2340,7 +2553,7 @@ enum class FormatStatus { Absent, Supported, Unsupported, Malformed };
 
 static std::string supported_format_string() {
   return std::to_string(kFormatMajor) + "." + std::to_string(kFormatMinor) +
-         ".x";
+         ".x and earlier";
 }
 
 static FormatStatus format_status(const P::OMLEModel& proto,
@@ -2353,9 +2566,78 @@ static FormatStatus format_status(const P::OMLEModel& proto,
 
   int n[3];
   if (!parse_format_version(v, n)) return FormatStatus::Malformed;
-  const bool ok =
-      n[0] == kFormatMajor && (kFormatMajor != 0 || n[1] == kFormatMinor);
+  const bool ok = n[0] == kFormatMajor && n[1] <= kFormatMinor;
   return ok ? FormatStatus::Supported : FormatStatus::Unsupported;
+}
+
+// ── Reading older documents ──────────────────────────────────────────────────
+//
+// Each step rewrites a document of one MINOR into the next, keeping what it
+// means, so the rest of the loader only ever sees the current format.
+
+static void for_each_node(P::OMLEModel& proto,
+                          const std::function<void(P::Node&)>& fn) {
+  std::function<void(google::protobuf::RepeatedPtrField<P::Node>&)> walk =
+      [&](google::protobuf::RepeatedPtrField<P::Node>& nodes) {
+        for (auto& n : nodes) {
+          fn(n);
+          if (n.has_composite()) walk(*n.mutable_composite()->mutable_nodes());
+        }
+      };
+  walk(*proto.mutable_nodes());
+}
+
+// 0.1 -> 0.2. GaussianMixtureClustering.covariances did not hold the
+// covariances in 0.1 files: for FULL (and tied, written as FULL) it held each
+// component's precision Cholesky factor, the data 0.2 keeps in
+// precisions_cholesky; for SPHERICAL it held each component's variance
+// repeated across the features, [K, F] where 0.2 has [K]. Everything else a 0.1
+// file can contain means the same in 0.2 (HashingVectorizer without
+// hash_function is read with the 0.1 hashing by the operator itself).
+static void upgrade_0_1_to_0_2(P::OMLEModel& proto) {
+  ConstantMap raw;
+  for (const auto& c : proto.tensor_entries())
+    if (c.has_dense() && !c.id().empty()) raw[c.id()] = &c.dense();
+  for_each_node(proto, [&](P::Node& node) {
+    if (!node.has_clustering() || !node.clustering().has_gaussian_mixture())
+      return;
+    auto* gm = node.mutable_clustering()->mutable_gaussian_mixture();
+    switch (gm->covariance_type()) {
+      case P::GaussianMixtureClustering::DIAGONAL:
+        return;
+      case P::GaussianMixtureClustering::SPHERICAL: {
+        std::vector<double> tiled, weights;
+        if (const P::Tensor* t = unwrap_tv(gm->covariances(), raw))
+          extract_doubles(*t, tiled);
+        if (const P::Tensor* t = unwrap_tv(gm->weights(), raw))
+          extract_doubles(*t, weights);
+        const std::size_t k = weights.size();
+        if (k == 0 || tiled.size() <= k || tiled.size() % k != 0) return;
+        const std::size_t f = tiled.size() / k;
+        P::Tensor variances;
+        variances.mutable_type()->set_dtype(P::FLOAT64);
+        variances.mutable_type()->add_shape(static_cast<int64_t>(k));
+        for (std::size_t c = 0; c < k; ++c)
+          variances.mutable_float64_data()->add_values(tiled[c * f]);
+        *gm->mutable_covariances()->mutable_tensor() = std::move(variances);
+        return;
+      }
+      default:
+        if (gm->has_precisions_cholesky() || !gm->has_covariances()) return;
+        *gm->mutable_precisions_cholesky() = gm->covariances();
+        gm->clear_covariances();
+        return;
+    }
+  });
+}
+
+// Bring a document declaring an older MINOR of this MAJOR up to this build's.
+static void upgrade_document(P::OMLEModel& proto) {
+  if (!proto.has_metadata()) return;
+  int n[3];
+  if (!parse_format_version(proto.metadata().format_version(), n)) return;
+  if (n[0] != kFormatMajor || n[1] >= kFormatMinor) return;
+  if (n[0] == 0 && n[1] < 2) upgrade_0_1_to_0_2(proto);
 }
 
 }  // anonymous namespace
@@ -2370,6 +2652,7 @@ LoadedModel build_graph_executor(const void* data, std::size_t size,
   // question; see the decision below.
   std::string declared_version;
   const FormatStatus fstatus = format_status(proto, &declared_version);
+  upgrade_document(proto);
 
   LoadedModel result = build_from_proto(proto);
 

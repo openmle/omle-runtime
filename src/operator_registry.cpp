@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -18,6 +19,7 @@
 #include "math_utils.h"
 #include "omle/status.h"
 #include "status_macros.h"
+#include "unicode_text.h"
 #include "width_dispatch.h"
 
 namespace omle::rt::impl {
@@ -72,19 +74,28 @@ static bool attr_b(const AttributeMap& attrs, const std::string& key,
   return def;
 }
 
-// Resolve a tensor_ref: try slot index first, then attribute name.
+static const Tensor* resolve_t_exact(const ValueStore& vs,
+                                     const AttributeMap& attrs,
+                                     const char* aname);
+
+// Resolve a tensor_ref: the slot's input when one is bound, else the named
+// constant at its declared width. A FLOAT64 constant is stored twice by the
+// loader, narrowed to float32 under its own name and whole under a suffix;
+// this returns the whole one. The spec forbids reading a FLOAT64 constant at
+// lower precision, and every kernel reads constants through get() or
+// view_w(), which take either width. (Kernels used to get the float32 copy,
+// which put MinMaxScaler, PowerTransformer, QuantileTransformer and others
+// about 1e-7 away from the framework.)
 static const Tensor* resolve_t(const ValueStore& vs,
                                const std::vector<std::string>& in, size_t slot,
                                const AttributeMap& attrs, const char* aname) {
   if (slot < in.size() && vs.has(in[slot])) return &vs.get(in[slot]);
+  if (const Tensor* x = resolve_t_exact(vs, attrs, aname)) return x;
   const auto& tn = attr_tensor(attrs, aname);
   return (!tn.empty() && vs.has(tn)) ? &vs.get(tn) : nullptr;
 }
 
-// A FLOAT64 constant is stored twice by the loader: narrowed to float32 under
-// its own name (what every kernel here reads), and undegraded under this
-// suffix. Operators whose output feeds an exact comparison -- a tree split
-// threshold, say -- resolve the twin so the model's real parameters are used.
+// The whole FLOAT64 copy of a named constant, or null when it has none.
 static const Tensor* resolve_t_exact(const ValueStore& vs,
                                      const AttributeMap& attrs,
                                      const char* aname) {
@@ -94,10 +105,8 @@ static const Tensor* resolve_t_exact(const ValueStore& vs,
   return vs.has(exact) ? &vs.get(exact) : nullptr;
 }
 
-// Resolve a tensor_ref preferring the undegraded float64 twin. resolve_t()
-// hands back the float32 narrowing the loader stores under the constant's own
-// name; a kernel that accumulates in double wants the real coefficients, or
-// the extra width buys it nothing.
+// Resolve a tensor_ref, the named constant's whole FLOAT64 copy taking
+// precedence even over a bound slot.
 static const Tensor* resolve_t64(const ValueStore& vs,
                                  const std::vector<std::string>& in,
                                  size_t slot, const AttributeMap& attrs,
@@ -117,6 +126,73 @@ static inline double flat_get(const Tensor& t, int i) {
 
 static inline double flat_get_or(const Tensor* t, int i, double def) {
   return t ? flat_get(*t, i) : def;
+}
+
+// The key a categorical value is matched by: the string itself, or a number's
+// shortest round-trip decimal form (1 for 1.0, 2.5), so a numeric input meets
+// labels stored as strings ("1") as well as numeric ones.
+static std::string number_key(double v) {
+  char buf[32];
+  auto r = std::to_chars(buf, buf + sizeof(buf), v);
+  return std::string(buf, r.ptr);
+}
+static std::string cell_key(const Tensor& t, int i) {
+  if (t.is_string()) return t.str_data()[i];
+  return number_key(flat_get(t, i));
+}
+static bool cell_missing(const Tensor& t, int i) {
+  return !t.is_string() && std::isnan(flat_get(t, i));
+}
+
+// A tensor-like attribute's values as label keys (see cell_key): inline
+// strings, ints or floats, or a tensor (or the input in the given slot).
+static bool attr_keys(const ValueStore& vs, const std::vector<std::string>& in,
+                      size_t slot, const AttributeMap& attrs, const char* name,
+                      std::vector<std::string>& keys) {
+  keys.clear();
+  auto it = attrs.find(name);
+  if (it != attrs.end()) {
+    const AttrVal& a = it->second;
+    if (a.kind == AttrVal::Kind::Strings) {
+      keys = a.strings;
+      return true;
+    }
+    if (a.kind == AttrVal::Kind::Ints) {
+      for (auto x : a.ints) keys.push_back(number_key(static_cast<double>(x)));
+      return true;
+    }
+    if (a.kind == AttrVal::Kind::Floats) {
+      for (auto x : a.floats) keys.push_back(number_key(x));
+      return true;
+    }
+  }
+  const Tensor* t = resolve_t64(vs, in, slot, attrs, name);
+  if (!t) return false;
+  for (int i = 0, n = static_cast<int>(t->numel()); i < n; ++i)
+    keys.push_back(cell_key(*t, i));
+  return true;
+}
+
+// A tensor-like attribute's values: inline ints or floats, or a tensor.
+static std::vector<double> attr_values(const ValueStore& vs,
+                                       const AttributeMap& attrs,
+                                       const char* name) {
+  std::vector<double> v;
+  auto it = attrs.find(name);
+  if (it == attrs.end()) return v;
+  const AttrVal& a = it->second;
+  if (a.kind == AttrVal::Kind::Ints)
+    for (auto x : a.ints) v.push_back(static_cast<double>(x));
+  else if (a.kind == AttrVal::Kind::Floats)
+    v = a.floats;
+  else if (a.kind == AttrVal::Kind::Int)
+    v.push_back(static_cast<double>(a.i));
+  else if (a.kind == AttrVal::Kind::Float)
+    v.push_back(a.f);
+  else if (const Tensor* t = resolve_t64(vs, {}, 0, attrs, name))
+    for (int i = 0, n = static_cast<int>(t->numel()); i < n; ++i)
+      v.push_back(flat_get(*t, i));
+  return v;
 }
 
 // Same question for a variadic operator: float64 out if any input carried it.
@@ -228,20 +304,27 @@ static Tensor matmul(const Tensor& A, const Tensor& B, int n_rows) {
   return out;
 }
 
-// Clamp a probability to [eps, 1-eps] for log/probit stability.
-static constexpr double kProbitEps = 1e-7;
-
-// Rational approximation for the probit function (inverse normal CDF).
-// Abramowitz and Stegun approximation, max error ~4.5e-4.
 template <typename T>
 static T probit(T p) {
-  p = std::clamp(p, T(kProbitEps), T(1.0) - T(kProbitEps));
-  if (p < T(0.5)) return -probit(T(1.0) - p);
-  const T t = std::sqrt(T(-2.0) * std::log(T(1.0) - p));
-  const T c0 = T(2.515517), c1 = T(0.802853), c2 = T(0.010328);
-  const T d1 = T(1.432788), d2 = T(0.189269), d3 = T(0.001308);
-  return t - (c0 + c1 * t + c2 * t * t) /
-                 (T(1.0) + d1 * t + d2 * t * t + d3 * t * t * t);
+  return static_cast<T>(ppnd16(static_cast<double>(p)));
+}
+
+// numpy.interp(x, xp, fp) for one x, as numpy computes it: the left or right
+// value outside [xp[0], xp[n-1]]; otherwise j, the last index with
+// xp[j] <= x, and slope * (x - xp[j]) + fp[j], or fp[j] when x == xp[j].
+static double np_interp(double x, const double* xp, const double* fp, int n) {
+  if (x > xp[n - 1]) return fp[n - 1];
+  if (x < xp[0]) return fp[0];
+  const int j = static_cast<int>(std::upper_bound(xp, xp + n, x) - xp) - 1;
+  if (j >= n - 1) return fp[n - 1];
+  if (xp[j] == x) return fp[j];
+  const double slope = (fp[j + 1] - fp[j]) / (xp[j + 1] - xp[j]);
+  double y = slope * (x - xp[j]) + fp[j];
+  if (std::isnan(y)) {
+    y = slope * (x - xp[j + 1]) + fp[j + 1];
+    if (std::isnan(y) && fp[j] == fp[j + 1]) y = fp[j];
+  }
+  return y;
 }
 
 // ---------------------------------------------------------------------------
@@ -556,6 +639,12 @@ static omle::rt::Status op_derive(ValueStore& vs, int n_rows,
     return {};
   }
 
+  if (is_string_expr(*it->second.expr, vs)) {
+    ASSIGN_OR_RETURN(auto strs, eval_string_expr(*it->second.expr, vs, n_rows));
+    if (!out.empty())
+      vs.put(out[0], Tensor::strings(n_rows, 1, std::move(strs)));
+    return {};
+  }
   ASSIGN_OR_RETURN(auto values, eval_expr(*it->second.expr, vs, n_rows));
   Tensor t(n_rows, 1);
   if (any_f64(vs, in)) {
@@ -704,8 +793,13 @@ static omle::rt::Status op_median(ValueStore& vs, int n_rows,
   if (in.empty() || out.empty()) return {};
   vs.put(out[0],
          variadic_reduce_dispatch(vs, in, n_rows, [](std::vector<double>& v) {
-           std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
-           return v[v.size() / 2];
+           // The middle value; for an even count the mean of the two middle
+           // ones.
+           const size_t h = v.size() / 2;
+           std::nth_element(v.begin(), v.begin() + h, v.end());
+           const double hi = v[h];
+           if (v.size() % 2 == 1) return hi;
+           return (*std::max_element(v.begin(), v.begin() + h) + hi) / 2.0;
          }));
   return {};
 }
@@ -1230,27 +1324,37 @@ static omle::rt::Status op_binarizer(ValueStore& vs, int n_rows,
   return {};
 }
 
+// Row norms: l1, l2, max, or a general p-norm (p_norm > 0; infinity = max).
+// A row whose norm is 0 or below zero_threshold is left unchanged (the spec;
+// scikit-learn's threshold is 10 * eps, Spark's 0). The runtime used to skip
+// rows below 1e-12, which matched neither.
 template <typename T>
-static void normalizer_impl(T* row, int nf, const std::string& norm) {
+static void normalizer_impl(T* row, int nf, const std::string& norm,
+                            double p_norm, double zero_threshold) {
   double n = 0.0;
-  if (norm == "l1") {
+  const double p = p_norm > 0.0    ? p_norm
+                   : norm == "l1"  ? 1.0
+                   : norm == "max" ? std::numeric_limits<double>::infinity()
+                                   : 2.0;
+  if (p == 1.0) {
     for (int f = 0; f < nf; ++f) n += std::fabs(static_cast<double>(row[f]));
-  } else if (norm == "max") {
-    for (int f = 0; f < nf; ++f)
-      n = std::max(n, std::fabs(static_cast<double>(row[f])));
-  } else {  // l2
-    // The sum of squares is where a float32 norm loses most: every term is
-    // squared before it is added, so the accumulator spans twice the dynamic
-    // range of the data.
+  } else if (p == 2.0) {
     for (int f = 0; f < nf; ++f) {
       const double v = static_cast<double>(row[f]);
       n += v * v;
     }
     n = std::sqrt(n);
-  }
-  if (n > 1e-12)
+  } else if (std::isinf(p)) {
     for (int f = 0; f < nf; ++f)
-      row[f] = static_cast<T>(static_cast<double>(row[f]) / n);
+      n = std::max(n, std::fabs(static_cast<double>(row[f])));
+  } else {
+    for (int f = 0; f < nf; ++f)
+      n += std::pow(std::fabs(static_cast<double>(row[f])), p);
+    n = std::pow(n, 1.0 / p);
+  }
+  if (n == 0.0 || n < zero_threshold) return;
+  for (int f = 0; f < nf; ++f)
+    row[f] = static_cast<T>(static_cast<double>(row[f]) / n);
 }
 
 static omle::rt::Status op_normalizer(ValueStore& vs, int n_rows,
@@ -1258,14 +1362,19 @@ static omle::rt::Status op_normalizer(ValueStore& vs, int n_rows,
                                       const std::vector<std::string>& out,
                                       const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
-  Tensor src = (in.size() > 1) ? concat_inputs(vs, in, n_rows) : vs.get(in[0]);
+  const bool multi = in.size() > 1;
+  Tensor src = multi ? concat_inputs(vs, in, n_rows) : vs.get(in[0]);
   const int nf = src.n_cols;
-  std::string norm = attr_s(attrs, "norm", "l2");
-
+  const std::string norm = attr_s(attrs, "norm", "l2");
+  const double p = attr_float(attrs, "p", 0.0);
+  if (attrs.count("p") && !(p >= 1.0))
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.feature/Normalizer: p must be >= 1"};
+  const double zero_threshold = attr_float(attrs, "zero_threshold", 0.0);
   with_width(wants_f64(src), [&](auto tag) {
     using T = decltype(tag);
     for (int r = 0; r < n_rows; ++r)
-      normalizer_impl<T>(row_w<T>(src, r), nf, norm);
+      normalizer_impl<T>(row_w<T>(src, r), nf, norm, p, zero_threshold);
   });
   vs.put(out[0], std::move(src));
   return {};
@@ -1363,30 +1472,38 @@ static omle::rt::Status op_quantile_transformer(
   const double* qlevs = view_w<double>(quant_t, q64);
   const double* refs_all = view_w<double>(ref_t, r64);
   const bool to_normal = (output_dist == "normal");
-
+  // scikit-learn's QuantileTransformer._transform_col, forward: the average of
+  // np.interp(x, values, levels) and -np.interp(-x, -values[::-1],
+  // -levels[::-1]) (the two differ where values repeat), then the bounds, then
+  // for normal output norm.ppf, clipped. BOUNDS_THRESHOLD is scikit-learn's.
+  // (This interpolated one way with 1e-12 added to every denominator, and
+  // skipped the bounds and the clip.)
+  constexpr double kBounds = 1e-7;
+  const double eps = std::numeric_limits<double>::epsilon();
+  const double clip_min = ppnd16(kBounds - eps);
+  const double clip_max = ppnd16(1.0 - (kBounds - eps));
+  std::vector<double> nv(nq), nl(nq);
   with_width(wants_f64(src), [&](auto tag) {
     using T = decltype(tag);
-    for (int r = 0; r < n_rows; ++r) {
-      T* row = row_w<T>(src, r);
-      for (int f = 0; f < nf; ++f) {
+    for (int f = 0; f < nf; ++f) {
+      const double* vals = refs_all + f * nq;
+      for (int k = 0; k < nq; ++k) {  // reversed and negated
+        nv[k] = -vals[nq - 1 - k];
+        nl[k] = -qlevs[nq - 1 - k];
+      }
+      for (int r = 0; r < n_rows; ++r) {
+        T* row = row_w<T>(src, r);
         const double x = static_cast<double>(row[f]);
-        const double* refs = refs_all + f * nq;
-        double q;
-        if (x <= refs[0]) {
-          q = qlevs[0];
-        } else if (x >= refs[nq - 1]) {
-          q = qlevs[nq - 1];
-        } else {
-          int lo = 0, hi = nq - 1;
-          while (lo + 1 < hi) {
-            int mid = (lo + hi) / 2;
-            (x < refs[mid] ? hi : lo) = mid;
-          }
-          const double t = (x - refs[lo]) / (refs[hi] - refs[lo] + 1e-12);
-          q = qlevs[lo] + t * (qlevs[hi] - qlevs[lo]);
-        }
-        q = std::clamp(q, 0.0, 1.0);
-        row[f] = static_cast<T>(to_normal ? probit<double>(q) : q);
+        if (std::isnan(x)) continue;
+        double q = 0.5 * (np_interp(x, vals, qlevs, nq) -
+                          np_interp(-x, nv.data(), nl.data(), nq));
+        const bool upper =
+            to_normal ? x + kBounds > vals[nq - 1] : x == vals[nq - 1];
+        const bool lower = to_normal ? x - kBounds < vals[0] : x == vals[0];
+        if (upper) q = 1.0;
+        if (lower) q = 0.0;
+        if (to_normal) q = std::clamp(ppnd16(q), clip_min, clip_max);
+        row[f] = static_cast<T>(q);
       }
     }
   });
@@ -1695,27 +1812,53 @@ static omle::rt::Status op_missing_indicator(
     ValueStore& vs, int n_rows, const std::vector<std::string>& in,
     const std::vector<std::string>& out, const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
-  const bool multi = in.size() > 1;
-  Tensor src_tmp;
-  if (multi) src_tmp = concat_inputs(vs, in, n_rows);
-  const Tensor& src = multi ? src_tmp : vs.get(in[0]);
-  const int nf = src.n_cols;
-
-  // feature_indices: which columns to indicate; empty = all
+  // The logical columns of every input, in order; a string column's missing
+  // value is none (strings carry no null).
+  std::vector<std::pair<const Tensor*, int>> cols;
+  for (const auto& nm : in) {
+    const Tensor& t = vs.get(nm);
+    for (int c = 0; c < std::max(t.n_cols, 1); ++c) cols.emplace_back(&t, c);
+  }
+  const int nf = static_cast<int>(cols.size());
+  auto missing = [&](int r, int f) {
+    const Tensor& t = *cols[f].first;
+    return !t.is_string() && std::isnan(t.get(r, cols[f].second));
+  };
+  const std::string mode = attr_s(attrs, "features_mode", "missing_only");
+  if (mode != "missing_only" && mode != "all")
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.feature/MissingIndicator: unknown features_mode '" + mode +
+                "'"};
   std::vector<int> indices;
-  const Tensor* fi_t =
-      resolve_t(vs, in, multi ? in.size() : 1, attrs, "feature_indices");
-  if (fi_t)
-    for (std::size_t i = 0, n = static_cast<int>(fi_t->numel()); i < n; ++i)
-      indices.push_back(static_cast<int>(flat_get(*fi_t, static_cast<int>(i))));
-
-  if (indices.empty())
+  if (mode == "missing_only")
+    for (double v : attr_values(vs, attrs, "feature_indices"))
+      indices.push_back(static_cast<int>(v));
+  if (mode == "all" || attrs.find("feature_indices") == attrs.end())
     for (int f = 0; f < nf; ++f) indices.push_back(f);
-
+  for (int f : indices)
+    if (f < 0 || f >= nf)
+      return {omle::rt::ErrorCode::InvalidArgument,
+              "omle.feature/MissingIndicator: feature index " +
+                  std::to_string(f) + " is out of range"};
+  // error_on_new: a column with no missing values at fit time that has one
+  // now is an error, as scikit-learn raises it.
+  if (mode == "missing_only" && attr_b(attrs, "error_on_new", true)) {
+    std::vector<bool> listed(nf, false);
+    for (int f : indices) listed[f] = true;
+    for (int f = 0; f < nf; ++f)
+      if (!listed[f])
+        for (int r = 0; r < n_rows; ++r)
+          if (missing(r, f))
+            return {omle::rt::ErrorCode::InvalidArgument,
+                    "omle.feature/MissingIndicator: column " +
+                        std::to_string(f) +
+                        " has missing values it had none of when fitted "
+                        "(error_on_new)"};
+  }
   Tensor result(n_rows, static_cast<int>(indices.size()));
   for (int r = 0; r < n_rows; ++r)
     for (int j = 0; j < (int)indices.size(); ++j)
-      result.at(r, j) = std::isnan(src.get(r, indices[j])) ? 1.0f : 0.0f;
+      result.at(r, j) = missing(r, indices[j]) ? 1.0f : 0.0f;
   vs.put(out[0], std::move(result));
   return {};
 }
@@ -2162,71 +2305,67 @@ static omle::rt::Status op_ordinal_encoder(ValueStore& vs, int n_rows,
   return {};
 }
 
+// LabelBinarizer: with K = 2 classes one column, pos_label where x is
+// classes[1]; otherwise one column per class. Labels match by value: a string
+// as itself, a number by its shortest decimal form, so a numeric column meets
+// the string labels a converter records.
 static omle::rt::Status op_label_binarizer(ValueStore& vs, int n_rows,
                                            const std::vector<std::string>& in,
                                            const std::vector<std::string>& out,
                                            const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
   const Tensor& src = vs.get(in[0]);
-
-  const Tensor* classes_t = resolve_t64(vs, in, 1, attrs, "classes");
+  std::vector<std::string> classes;
+  if (!attr_keys(vs, in, 1, attrs, "classes", classes) || classes.size() < 2)
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.feature/LabelBinarizer: classes needs at least two labels"};
   const float neg = static_cast<float>(attr_i(attrs, "neg_label", 0));
   const float pos = static_cast<float>(attr_i(attrs, "pos_label", 1));
-
-  // The output is one of two label constants, exact in float32 whatever the
-  // input width. Only the reads need widening -- at() on a float64 source
-  // reinterprets its storage instead of converting it.
-  if (!classes_t) {
-    // Binary case: just threshold at 0.5
-    Tensor result(n_rows, 1);
-    for (int r = 0; r < n_rows; ++r)
-      result.at(r, 0) = (src.get(r, 0) >= 0.5) ? pos : neg;
-    vs.put(out[0], std::move(result));
-    return {};
-  }
-
-  const int n_classes = static_cast<int>(classes_t->numel());
-  Tensor result(n_rows, n_classes, neg);
+  const int K = static_cast<int>(classes.size());
+  std::unordered_map<std::string, int> index;
+  for (int k = K - 1; k >= 0; --k) index[classes[k]] = k;
+  const int width = K == 2 ? 1 : K;
+  Tensor result(n_rows, width, neg);
+  const int nc = std::max(src.n_cols, 1);
   for (int r = 0; r < n_rows; ++r) {
-    const double x = src.get(r, 0);
-    for (int k = 0; k < n_classes; ++k)
-      if (flat_get(*classes_t, k) == x) {
-        result.at(r, k) = pos;
-        break;
-      }
+    if (cell_missing(src, r * nc)) continue;
+    auto it = index.find(cell_key(src, r * nc));
+    if (it == index.end()) continue;
+    if (K == 2) {
+      if (it->second == 1) result.at(r, 0) = pos;
+    } else {
+      result.at(r, it->second) = pos;
+    }
   }
   vs.put(out[0], std::move(result));
   return {};
 }
 
+// MultiLabelBinarizer: 1 where a row's labels include classes[k]. Padding
+// (the empty string, or NaN) and unknown labels are ignored.
 static omle::rt::Status op_multi_label_binarizer(
     ValueStore& vs, int n_rows, const std::vector<std::string>& in,
     const std::vector<std::string>& out, const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
   const Tensor& src = vs.get(in[0]);
-
-  const Tensor* classes_t = resolve_t64(vs, in, 1, attrs, "classes");
-  if (!classes_t) {
-    vs.put(out[0], src);
-    return {};
-  }
-
-  const int n_classes = static_cast<int>(classes_t->numel());
-  const int n_labels_in = src.n_cols;
-
-  // Indicator output: 0 or 1, exact in float32. The class match is exact
-  // equality though, so probe and table both read at full width.
-  Tensor result(n_rows, n_classes, 0.0f);
-  for (int r = 0; r < n_rows; ++r) {
-    for (int l = 0; l < n_labels_in; ++l) {
-      const double x = src.get(r, l);
-      for (int k = 0; k < n_classes; ++k)
-        if (flat_get(*classes_t, k) == x) {
-          result.at(r, k) = 1.0f;
-          break;
-        }
+  std::vector<std::string> classes;
+  if (!attr_keys(vs, in, 1, attrs, "classes", classes))
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.feature/MultiLabelBinarizer: classes is required"};
+  const int K = static_cast<int>(classes.size());
+  std::unordered_map<std::string, int> index;
+  for (int k = K - 1; k >= 0; --k) index[classes[k]] = k;
+  const int nc = std::max(src.n_cols, 1);
+  Tensor result(n_rows, K, 0.0f);
+  for (int r = 0; r < n_rows; ++r)
+    for (int l = 0; l < nc; ++l) {
+      const int i = r * nc + l;
+      if (cell_missing(src, i)) continue;
+      const std::string key = cell_key(src, i);
+      if (key.empty()) continue;
+      auto it = index.find(key);
+      if (it != index.end()) result.at(r, it->second) = 1.0f;
     }
-  }
   vs.put(out[0], std::move(result));
   return {};
 }
@@ -2356,91 +2495,95 @@ static omle::rt::Status op_target_encoder(ValueStore& vs, int n_rows,
   return {};
 }
 
+// Discretizer: each logical input column has its own intervals, slice
+// bin_offsets[j] : bin_offsets[j + 1] of the concatenated definitions (every
+// interval applies to every column when bin_offsets is absent). The first
+// interval holding the value gives bin_values; none gives default_value, and a
+// missing value map_missing_to, each NaN when absent. One output per input,
+// or one for all of them.
 static omle::rt::Status op_discretize(ValueStore& vs, int n_rows,
                                       const std::vector<std::string>& in,
                                       const std::vector<std::string>& out,
                                       const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
-  const Tensor& src = vs.get(in[0]);
-
+  auto bad = [](const std::string& why) -> omle::rt::Status {
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.feature/Discretizer: " + why};
+  };
   // Bin edges decide which side of a boundary a value lands on, so they are
-  // resolved at their declared width. Widening the loader's float32 twin back
-  // to double, as this used to, restores the type but not the value.
-  const Tensor* bin_left_t = resolve_t64(vs, in, 1, attrs, "bin_left");
-  const Tensor* bin_right_t = resolve_t64(vs, in, 2, attrs, "bin_right");
-  const Tensor* bin_vals_t = resolve_t64(vs, in, 3, attrs, "bin_values");
-  if (!bin_left_t || !bin_right_t || !bin_vals_t) return {};
+  // read at their declared width.
+  const std::vector<double> left = attr_values(vs, attrs, "bin_left");
+  const std::vector<double> right = attr_values(vs, attrs, "bin_right");
+  const std::vector<double> vals = attr_values(vs, attrs, "bin_values");
+  const size_t K = left.size();
+  if (right.size() != K || vals.size() != K)
+    return bad("bin_left, bin_right and bin_values differ in length");
+  std::vector<double> lc = attr_values(vs, attrs, "left_closed");
+  std::vector<double> rc = attr_values(vs, attrs, "right_closed");
+  lc.resize(K, 1.0);
+  rc.resize(K, 1.0);
+  auto scalar_attr = [&](const char* name, double& v) {
+    auto it = attrs.find(name);
+    if (it == attrs.end()) return;
+    if (it->second.kind == AttrVal::Kind::Float) v = it->second.f;
+    if (it->second.kind == AttrVal::Kind::Int)
+      v = static_cast<double>(it->second.i);
+  };
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  double def_val = kNaN, miss_val = kNaN;
+  scalar_attr("default_value", def_val);
+  scalar_attr("map_missing_to", miss_val);
 
-  const int K = static_cast<int>(bin_left_t->numel());
+  int F = 0;
+  for (const auto& nm : in) F += std::max(vs.get(nm).n_cols, 1);
+  const std::vector<double> off = attr_values(vs, attrs, "bin_offsets");
+  const bool shared = off.empty();  // every interval for every column
+  if (!shared && static_cast<int>(off.size()) != F + 1)
+    return bad("bin_offsets needs one entry per input column, plus one");
+  const bool f64 = attr_s(attrs, "output_dtype", "FLOAT32") == "FLOAT64";
+  const bool per_input = out.size() == in.size() && in.size() > 1;
 
-  std::vector<bool> lc_flags(K, true), rc_flags(K, true);
-  auto lc_it = attrs.find("left_closed");
-  if (lc_it != attrs.end() && lc_it->second.kind == AttrVal::Kind::Ints)
-    for (int k = 0; k < K && k < (int)lc_it->second.ints.size(); ++k)
-      lc_flags[k] = (lc_it->second.ints[k] != 0);
-  auto rc_it = attrs.find("right_closed");
-  if (rc_it != attrs.end() && rc_it->second.kind == AttrVal::Kind::Ints)
-    for (int k = 0; k < K && k < (int)rc_it->second.ints.size(); ++k)
-      rc_flags[k] = (rc_it->second.ints[k] != 0);
-
-  const float kNaN = std::numeric_limits<float>::quiet_NaN();
-  float def_val = kNaN, miss_val = kNaN;
-  bool has_def = false, has_miss = false;
-  {
-    auto it = attrs.find("default_value");
-    if (it != attrs.end()) {
-      if (it->second.kind == AttrVal::Kind::Float) {
-        def_val = static_cast<float>(it->second.f);
-        has_def = true;
-      } else if (it->second.kind == AttrVal::Kind::Int) {
-        def_val = static_cast<float>(it->second.i);
-        has_def = true;
-      }
-    }
-  }
-  {
-    auto it = attrs.find("map_missing_to");
-    if (it != attrs.end()) {
-      if (it->second.kind == AttrVal::Kind::Float) {
-        miss_val = static_cast<float>(it->second.f);
-        has_miss = true;
-      } else if (it->second.kind == AttrVal::Kind::Int) {
-        miss_val = static_cast<float>(it->second.i);
-        has_miss = true;
-      }
-    }
-  }
-
-  // Use double precision for boundary comparisons to avoid precision loss
-  // regardless of src dtype; output is a bin value (stays float32).
-  Tensor bl64 = bin_left_t->to_float64();
-  Tensor br64 = bin_right_t->to_float64();
-  Tensor bv64 = bin_vals_t->to_float64();
-  const double* lp = bl64.f64_ptr();
-  const double* rp = br64.f64_ptr();
-  const double* vp = bv64.f64_ptr();
-
-  Tensor result(n_rows, src.n_cols);
-  for (int r = 0; r < n_rows; ++r) {
-    for (int c = 0; c < src.n_cols; ++c) {
-      double x = src.get(r, c);
-      if (std::isnan(x)) {
-        result.at(r, c) = has_miss ? miss_val : kNaN;
-        continue;
-      }
-      float out_val = has_def ? def_val : kNaN;
-      for (int k = 0; k < K; ++k) {
-        bool in_left = lc_flags[k] ? (x >= lp[k]) : (x > lp[k]);
-        bool in_right = rc_flags[k] ? (x <= rp[k]) : (x < rp[k]);
-        if (in_left && in_right) {
-          out_val = static_cast<float>(vp[k]);
-          break;
+  OutBuf all(f64, n_rows, F);
+  int col = 0;
+  std::vector<std::pair<int, int>> spans;  // (first column, width) per input
+  for (const auto& nm : in) {
+    const Tensor& src = vs.get(nm);
+    const int w = std::max(src.n_cols, 1);
+    spans.emplace_back(col, w);
+    for (int c = 0; c < w; ++c, ++col) {
+      const size_t a = shared ? 0 : static_cast<size_t>(off[col]);
+      const size_t b = shared ? K : static_cast<size_t>(off[col + 1]);
+      if (a > b || b > K) return bad("bin_offsets are out of range");
+      for (int r = 0; r < n_rows; ++r) {
+        const double x = src.get(r, c);
+        double v = def_val;
+        if (std::isnan(x)) {
+          v = miss_val;
+        } else {
+          for (size_t k = a; k < b; ++k) {
+            const bool in_l = lc[k] != 0.0 ? x >= left[k] : x > left[k];
+            const bool in_r = rc[k] != 0.0 ? x <= right[k] : x < right[k];
+            if (in_l && in_r) {
+              v = vals[k];
+              break;
+            }
+          }
         }
+        all.set(r, col, v);
       }
-      result.at(r, c) = out_val;
     }
   }
-  vs.put(out[0], std::move(result));
+  if (!per_input) {
+    vs.put(out[0], all.take());
+    return {};
+  }
+  for (size_t i = 0; i < in.size(); ++i) {
+    OutBuf part(f64, n_rows, spans[i].second);
+    for (int r = 0; r < n_rows; ++r)
+      for (int c = 0; c < spans[i].second; ++c)
+        part.set(r, c, all.get(r, spans[i].first + c));
+    vs.put(out[i], part.take());
+  }
   return {};
 }
 
@@ -2572,6 +2715,32 @@ static omle::rt::Status op_map_values(ValueStore& vs, int n_rows,
   if (!keys_t || !values_t) return {};
 
   const int K = static_cast<int>(keys_t->numel());
+
+  // String values: a numeric key maps to a label (Spark's IndexToString). A
+  // key with no entry, or a missing input, maps to the string default_value
+  // (empty when absent) -- Spark raises there, which a model cannot.
+  if (values_t->is_string()) {
+    std::string def_str;
+    if (auto it = attrs.find("default_value");
+        it != attrs.end() && it->second.kind == AttrVal::Kind::String)
+      def_str = it->second.s;
+    const int nc = src.n_cols > 0 ? src.n_cols : 1;
+    std::vector<std::string> labels;
+    labels.reserve(src.numel());
+    for (int i = 0, n = static_cast<int>(src.numel()); i < n; ++i) {
+      const double x = src.get(i / nc, i % nc);
+      const std::string* hit = nullptr;
+      if (!is_nan_safe(x))
+        for (int k = 0; k < K && k < static_cast<int>(values_t->numel()); ++k)
+          if (x == flat_get(*keys_t, k)) {
+            hit = &values_t->str_at(0, k);
+            break;
+          }
+      labels.push_back(hit ? *hit : def_str);
+    }
+    vs.put(out[0], Tensor::strings(n_rows, src.n_cols, std::move(labels)));
+    return {};
+  }
 
   const double kNaN = std::numeric_limits<double>::quiet_NaN();
   double def_val = kNaN, miss_val = kNaN;
@@ -2884,42 +3053,133 @@ static omle::rt::Status op_sparse_pca(ValueStore& vs, int n_rows,
   return {};
 }
 
+// omle.feature/NMF: for each row x, the exact minimizer over w >= 0 of
+// 0.5 ||x - w H||^2 + l1_reg sum(w) + 0.5 l2_reg ||w||^2, by coordinate
+// descent from w = 0 (scikit-learn's update, A = H H^T + l2 I, b = H x - l1)
+// run until no coordinate moves. (This used to return max(0, X H^T), a
+// different function; scikit-learn solves the least-squares problem.)
 static omle::rt::Status op_nmf(ValueStore& vs, int n_rows,
                                const std::vector<std::string>& in,
                                const std::vector<std::string>& out,
                                const AttributeMap& attrs) {
-  // At inference: linear projection Y = max(0, X @ components.T)
-  // components (H): [n_components, n_features]
   if (in.empty() || out.empty()) return {};
   const bool multi = in.size() > 1;
   Tensor src_tmp;
   if (multi) src_tmp = concat_inputs(vs, in, n_rows);
   const Tensor& src = multi ? src_tmp : vs.get(in[0]);
-  const Tensor* comp_t =
-      resolve_t64(vs, in, multi ? in.size() : 1, attrs, "components");
-  if (!comp_t) {
-    vs.put(out[0], src);
-    return {};
+  const Tensor* H =
+      resolve_t(vs, in, multi ? in.size() : 1, attrs, "components");
+  if (!H)
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.feature/NMF: components are required"};
+  const int k = H->n_rows, nf = H->n_cols;
+  if (src.n_cols != nf)
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.feature/NMF: input has " + std::to_string(src.n_cols) +
+                " features, components " + std::to_string(nf)};
+  const double l1 = attr_float(attrs, "l1_reg", 0.0);
+  const double l2 = attr_float(attrs, "l2_reg", 0.0);
+  std::vector<double> A(static_cast<std::size_t>(k) * k), b(k), w(k);
+  for (int t = 0; t < k; ++t)
+    for (int u = 0; u < k; ++u) {
+      double s = 0.0;
+      for (int f = 0; f < nf; ++f) s += H->get(t, f) * H->get(u, f);
+      A[t * k + u] = s + (t == u ? l2 : 0.0);
+    }
+  OutBuf result(wants_f64(src), n_rows, k);
+  constexpr int kMaxSweeps = 100000;
+  for (int r = 0; r < n_rows; ++r) {
+    for (int t = 0; t < k; ++t) {
+      double s = 0.0;
+      for (int f = 0; f < nf; ++f) s += H->get(t, f) * src.get(r, f);
+      b[t] = s - l1;
+    }
+    std::fill(w.begin(), w.end(), 0.0);
+    for (int sweep = 0; sweep < kMaxSweeps; ++sweep) {
+      bool moved = false;
+      for (int t = 0; t < k; ++t) {
+        if (A[t * k + t] == 0.0) continue;
+        double g = -b[t];
+        for (int u = 0; u < k; ++u) g += A[t * k + u] * w[u];
+        const double next = std::max(0.0, w[t] - g / A[t * k + t]);
+        if (next != w[t]) {
+          moved = true;
+          w[t] = next;
+        }
+      }
+      if (!moved) break;
+    }
+    for (int t = 0; t < k; ++t) result.set(r, t, w[t]);
   }
-  Tensor result = linear_project(src, *comp_t, nullptr, n_rows);
-  // NMF coefficients are non-negative. linear_project() hands back float64
-  // when the input carried it, so clamp at whichever width came back.
-  with_width(wants_f64(result), [&](auto tag) {
-    using T = decltype(tag);
-    T* p = data_w<T>(result);
-    for (int i = 0, n = static_cast<int>(result.numel()); i < n; ++i)
-      p[i] = std::max(T(0), p[i]);
-  });
-  vs.put(out[0], std::move(result));
+  vs.put(out[0], result.take());
   return {};
+}
+
+// Digamma for x > 0: the recurrence psi(x) = psi(x + 1) - 1/x up to x >= 6,
+// then the asymptotic series, good to about 1e-15 there.
+static double digamma(double x) {
+  double r = 0.0;
+  while (x < 6.0) {
+    r -= 1.0 / x;
+    x += 1.0;
+  }
+  const double f = 1.0 / (x * x);
+  return r + std::log(x) - 0.5 / x -
+         f * (1.0 / 12 -
+              f * (1.0 / 120 -
+                   f * (1.0 / 252 - f * (1.0 / 240 - f * (1.0 / 132)))));
+}
+
+// Latent Dirichlet allocation, document-topic inference: the variational
+// E-step sklearn's LatentDirichletAllocation.transform runs, per document
+//
+//   Eb[k,w] = exp(psi(lambda[k,w]) - psi(sum_w lambda[k,w]))  (lambda:
+//   components) gamma   = 1, Et = exp(psi(gamma) - psi(sum gamma)) repeat (at
+//   most 100 times, until mean |change in gamma| < 1e-3):
+//     phi_norm[w] = sum_k Et[k] Eb[k,w] + eps        over the words w present
+//     gamma[k]    = Et[k] sum_w x[w] Eb[k,w] / phi_norm[w] + alpha
+//     Et          = exp(psi(gamma) - psi(sum gamma))
+//   output gamma / sum gamma
+//
+// alpha is doc_topic_prior (default 1/n_topics). The iteration limit and the
+// tolerance are sklearn's defaults: the operator has no attributes for them.
+// It used to return softmax(X . components^T), which is not this.
+// The digamma approximations the frameworks use (the spec's LDA digamma
+// attribute). scikit-learn's LDA computes with its own Cython psi; Spark, via
+// Breeze, with Apache Commons Math 3's Gamma.digamma, whose series adds the
+// 1/(120 x^4) term the true expansion subtracts. Each differs from the true
+// digamma by about 3e-9, which reached LDA's output.
+static double digamma_sklearn(double x) {
+  if (x <= 1e-6) return -0.577215664901532860606512090082402431 - 1.0 / x;
+  double r = 0.0;
+  while (x < 6) {
+    r -= 1.0 / x;
+    x += 1;
+  }
+  double q = 1.0 / x;
+  r += std::log(x) - 0.5 * q;
+  q = q * q;
+  r -= q * ((1. / 12.) - q * ((1. / 120.) - q * (1. / 252.)));
+  return r;
+}
+
+static double digamma_commons(double x) {
+  if (std::isnan(x) || std::isinf(x)) return x;
+  if (x > 0 && x <= 1e-5) return -0.577215664901532860606512090082 - 1 / x;
+  if (x >= 49) {
+    const double inv = 1 / (x * x);
+    return std::log(x) - 0.5 / x -
+           inv * ((1.0 / 12) + inv * (1.0 / 120 - inv / 252));
+  }
+  // Recursive as Commons Math writes it: psi(x) = psi(x + 1) - 1/x, the
+  // subtractions applied innermost first.
+  return digamma_commons(x + 1) - 1 / x;
 }
 
 static omle::rt::Status op_lda(ValueStore& vs, int n_rows,
                                const std::vector<std::string>& in,
                                const std::vector<std::string>& out,
                                const AttributeMap& attrs) {
-  // Approximate LDA transform: Y = softmax(X @ components.T)
-  // components: [n_topics, n_features] (word-topic matrix)
   if (in.empty() || out.empty()) return {};
   const bool multi = in.size() > 1;
   Tensor src_tmp;
@@ -2931,28 +3191,131 @@ static omle::rt::Status op_lda(ValueStore& vs, int n_rows,
     vs.put(out[0], src);
     return {};
   }
+  const int k = comp_t->n_rows;
+  const int nf = comp_t->n_cols;
+  if (src.n_cols != nf)
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.feature/LatentDirichletAllocation: input has " +
+                std::to_string(src.n_cols) + " features, components " +
+                std::to_string(nf)};
+  // doc_topic_prior and initial_doc_topic: one value for every topic, or K.
+  auto per_topic = [&](const char* name, double def,
+                       std::vector<double>& v) -> omle::rt::Status {
+    v.assign(k, def);
+    auto it = attrs.find(name);
+    if (it == attrs.end()) return {};
+    const AttrVal& a = it->second;
+    if (a.kind == AttrVal::Kind::Float || a.kind == AttrVal::Kind::Int) {
+      v.assign(k,
+               a.kind == AttrVal::Kind::Float ? a.f : static_cast<double>(a.i));
+      return {};
+    }
+    std::vector<double> got;
+    if (a.kind == AttrVal::Kind::Floats) {
+      got = a.floats;
+    } else if (a.kind == AttrVal::Kind::Tensor) {
+      const Tensor* t = resolve_t64(vs, {}, 0, attrs, name);
+      if (t) {
+        const int n = t->n_rows * (t->n_cols > 0 ? t->n_cols : 1);
+        for (int i = 0; i < n; ++i) got.push_back(flat_get(*t, i));
+      }
+    }
+    if (got.size() == 1) got.assign(k, got[0]);
+    if (static_cast<int>(got.size()) != k)
+      return {omle::rt::ErrorCode::InvalidArgument,
+              std::string("omle.feature/LatentDirichletAllocation: ") + name +
+                  " has " + std::to_string(got.size()) + " values, expected " +
+                  std::to_string(k)};
+    v = std::move(got);
+    return {};
+  };
+  std::vector<double> alpha, gamma0;
+  if (auto s = per_topic("doc_topic_prior", 1.0 / k, alpha); !s.ok()) return s;
+  if (auto s = per_topic("initial_doc_topic", 1.0, gamma0); !s.ok()) return s;
+  // 0 means no limit, as in Spark. The cap only stops a model that never
+  // converges from hanging the process.
+  const int64_t max_iter_attr = attr_int(attrs, "max_doc_update_iter", 100);
+  const int64_t max_iter = max_iter_attr > 0 ? max_iter_attr : 1000000;
+  const double tol = attr_float(attrs, "mean_change_tol", 1e-3);
+  const double eps = attr_float(attrs, "phi_norm_epsilon",
+                                std::numeric_limits<double>::epsilon());
+  const bool empty_zeros = attr_s(attrs, "empty_document", "prior") == "zeros";
+  const std::string psi_name = attr_s(attrs, "digamma", "exact");
+  double (*psi)(double) = psi_name == "scikit-learn"   ? digamma_sklearn
+                          : psi_name == "commons-math" ? digamma_commons
+                                                       : digamma;
+  if (psi_name != "exact" && psi_name != "scikit-learn" &&
+      psi_name != "commons-math")
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.feature/LatentDirichletAllocation: unknown digamma '" +
+                psi_name + "'"};
 
-  Tensor result = linear_project(src, *comp_t, nullptr, n_rows);
-  // Apply softmax row-wise to get topic distributions. The exponential is
-  // taken in double whatever the result's width -- exp() of a float32 arg
-  // already rounds the input, and the row sum that follows divides every
-  // entry, so an early rounding spreads across the whole distribution.
-  const int nc = result.n_cols;
-  std::vector<double> buf(static_cast<std::size_t>(nc));
+  std::vector<double> eb(static_cast<size_t>(k) * nf);
+  for (int t = 0; t < k; ++t) {
+    double row_sum = 0.0;
+    for (int w = 0; w < nf; ++w) row_sum += comp_t->get(t, w);
+    const double psi_sum = psi(row_sum);
+    for (int w = 0; w < nf; ++w)
+      eb[static_cast<size_t>(t) * nf + w] =
+          std::exp(psi(comp_t->get(t, w)) - psi_sum);
+  }
+
+  // The iterations run in double; the result keeps the input's width.
+  Tensor result = wants_f64(src) ? Tensor::dense(DataType::Float64, n_rows, k)
+                                 : Tensor(n_rows, k, 0.0f);
+  std::vector<int> ids;
+  std::vector<double> cnts, phi_norm, gamma(k), last(k), et(k), et0(k);
+  {
+    double gsum = 0.0;
+    for (int t = 0; t < k; ++t) gsum += gamma0[t];
+    const double psi_sum = psi(gsum);
+    for (int t = 0; t < k; ++t) et0[t] = std::exp(psi(gamma0[t]) - psi_sum);
+  }
   for (int r = 0; r < n_rows; ++r) {
-    double max_v = -std::numeric_limits<double>::infinity();
-    for (int c = 0; c < nc; ++c) {
-      buf[c] = result.get(r, c);
-      if (buf[c] > max_v) max_v = buf[c];
+    ids.clear();
+    cnts.clear();
+    for (int w = 0; w < nf; ++w) {
+      const double v = src.get(r, w);
+      if (v != 0.0) {
+        ids.push_back(w);
+        cnts.push_back(v);
+      }
     }
-    double sum = 0.0;
-    for (int c = 0; c < nc; ++c) {
-      buf[c] = std::exp(buf[c] - max_v);
-      sum += buf[c];
+    const int nw = static_cast<int>(ids.size());
+    if (nw == 0 && empty_zeros) {
+      for (int t = 0; t < k; ++t) set_at(result, r, t, 0.0);
+      continue;
     }
-    if (sum > 1e-12)
-      for (int c = 0; c < nc; ++c) buf[c] /= sum;
-    for (int c = 0; c < nc; ++c) set_at(result, r, c, buf[c]);
+    phi_norm.assign(nw, 0.0);
+    gamma = gamma0;
+    et = et0;
+    for (int64_t it = 0; it < max_iter; ++it) {
+      last = gamma;
+      for (int j = 0; j < nw; ++j) {
+        double s = eps;
+        for (int t = 0; t < k; ++t)
+          s += et[t] * eb[static_cast<size_t>(t) * nf + ids[j]];
+        phi_norm[j] = cnts[j] / s;
+      }
+      double gsum = 0.0;
+      for (int t = 0; t < k; ++t) {
+        double s = 0.0;
+        const double* row = &eb[static_cast<size_t>(t) * nf];
+        for (int j = 0; j < nw; ++j) s += phi_norm[j] * row[ids[j]];
+        gamma[t] = et[t] * s + alpha[t];
+        gsum += gamma[t];
+      }
+      const double psi_sum = psi(gsum);
+      double change = 0.0;
+      for (int t = 0; t < k; ++t) {
+        et[t] = std::exp(psi(gamma[t]) - psi_sum);
+        change += std::fabs(gamma[t] - last[t]);
+      }
+      if (change / k < tol) break;
+    }
+    double total = 0.0;
+    for (int t = 0; t < k; ++t) total += gamma[t];
+    for (int t = 0; t < k; ++t) set_at(result, r, t, gamma[t] / total);
   }
   vs.put(out[0], std::move(result));
   return {};
@@ -2976,19 +3339,29 @@ static omle::rt::Status op_kernel_pca(ValueStore& vs, int n_rows,
   const Tensor* kr_t = rt64(3, "kernel_center_row_mean");  // [n_train]
   const Tensor* ka_t = rt64(4, "kernel_center_all_mean");  // scalar
 
-  if (!Xt_t || !A_t) {
-    vs.put(out[0], X);
-    return {};
-  }
-
-  std::string kernel = attr_s(attrs, "kernel", "rbf");
+  const std::string kernel = attr_s(attrs, "kernel", "rbf");
+  if (kernel != "linear" && kernel != "poly" && kernel != "polynomial" &&
+      kernel != "sigmoid" && kernel != "rbf" && kernel != "cosine" &&
+      kernel != "precomputed")
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.feature/KernelPCA: kernel '" + kernel +
+                "' is not implemented"};
+  if (!A_t || (!Xt_t && kernel != "precomputed"))
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.feature/KernelPCA: fit_samples and dual_components are "
+            "required"};
   const double gamma =
       attr_float(attrs, "gamma", 1.0 / static_cast<double>(X.n_cols));
   int degree = attr_i(attrs, "degree", 3);
   const double coef0 = attr_float(attrs, "coef0", 1.0);
 
-  const int n_train = Xt_t->n_rows;
-  const int nf = Xt_t->n_cols;
+  const int n_train = A_t->n_cols;
+  const int nf = Xt_t ? Xt_t->n_cols : X.n_cols;
+  if (kernel == "precomputed" ? X.n_cols != n_train
+                              : (Xt_t->n_rows != n_train || X.n_cols != nf))
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.feature/KernelPCA: input, fit_samples and dual_components "
+            "disagree in size"};
 
   // The kernel matrix is a pure intermediate -- no caller ever sees it -- so
   // it is held in double unconditionally. It is also where the precision is
@@ -3002,7 +3375,19 @@ static omle::rt::Status op_kernel_pca(ValueStore& vs, int n_rows,
   for (int i = 0; i < n_rows; ++i) {
     for (int j = 0; j < n_train; ++j) {
       double val = 0.0;
-      if (kernel == "linear") {
+      if (kernel == "precomputed") {
+        val = X.get(i, j);  // the input row is the kernel row itself
+      } else if (kernel == "cosine") {
+        double dot = 0.0, nx = 0.0, nt = 0.0;
+        for (int f = 0; f < nf; ++f) {
+          const double a = X.get(i, f), b = Xt_t->get(j, f);
+          dot += a * b;
+          nx += a * a;
+          nt += b * b;
+        }
+        const double d = std::sqrt(nx) * std::sqrt(nt);
+        val = d == 0.0 ? 0.0 : dot / d;
+      } else if (kernel == "linear") {
         for (int f = 0; f < nf; ++f) val += X.get(i, f) * Xt_t->get(j, f);
       } else if (kernel == "poly" || kernel == "polynomial") {
         double dot = 0.0;
@@ -3012,7 +3397,7 @@ static omle::rt::Status op_kernel_pca(ValueStore& vs, int n_rows,
         double dot = 0.0;
         for (int f = 0; f < nf; ++f) dot += X.get(i, f) * Xt_t->get(j, f);
         val = std::tanh(gamma * dot + coef0);
-      } else {  // rbf (default)
+      } else {  // rbf
         double sq = 0.0;
         for (int f = 0; f < nf; ++f) {
           const double d = X.get(i, f) - Xt_t->get(j, f);
@@ -3068,59 +3453,128 @@ static omle::rt::Status op_knn_imputer(ValueStore& vs, int n_rows,
   const std::string weights = attr_s(attrs, "weights", "uniform");
   const std::string metric = attr_s(attrs, "metric", "nan_euclidean");
   const bool use_distance = (weights == "distance");
+  const std::string formula = attr_s(attrs, "distance_formula", "direct");
+  if (formula != "direct" && formula != "expanded")
+    return {
+        omle::rt::ErrorCode::InvalidArgument,
+        "omle.feature/KNNImputer: unknown distance_formula '" + formula + "'"};
+  const bool expanded = formula == "expanded";
+  // A column with no training value has no donor: 0 with keep_empty_features
+  // (scikit-learn's fill), else null (scikit-learn drops the column).
+  const bool keep_empty = attr_b(attrs, "keep_empty_features", false);
 
-  const Tensor& train_x = vs.get(feat_name);
+  // The FLOAT64 copy: the narrowed one put imputed values 1e-6 away.
+  const Tensor& train_x = *resolve_t(vs, {}, 0, attrs, "train_features");
   const int M = train_x.n_rows;
   const int D = train_x.n_cols;
-  const int kk = std::min(k, M);
 
   Tensor result = raw_query;  // copy; we'll fill in missing values
-  std::vector<std::pair<double, int>> dist_buf(M);
-
-  for (int s = 0; s < n_rows; ++s) {
-    // Identify missing features in this row (works for both f32 and f64).
-    std::vector<int> missing_cols;
-    for (int f = 0; f < D; ++f) {
-      double v = result.get(s, f);
-      if (std::isnan(v)) missing_cols.push_back(f);
+  // scikit-learn's KNNImputer, column by column. For a missing column f the
+  // donors are the training rows where f is present. Of those, the
+  // n = min(k, #donors) nearest by nan_euclidean distance are averaged
+  // (uniform, or 1/distance with exact matches alone counting when any donor
+  // is at distance 0); a donor sharing no coordinate with the row (NaN
+  // distance) weighs 0. A row with no donor at a finite distance gets the
+  // column's training mean. (The k nearest rows used to be chosen once per
+  // row, before knowing which of them had f at all.)
+  std::vector<double> col_mean(D, std::numeric_limits<double>::quiet_NaN());
+  for (int f = 0; f < D; ++f) {
+    double sum = 0.0;
+    int n = 0;
+    for (int i = 0; i < M; ++i) {
+      const double v = train_x.get(i, f);
+      if (!std::isnan(v)) {
+        sum += v;
+        ++n;
+      }
     }
+    if (n > 0) col_mean[f] = sum / n;
+  }
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  std::vector<double> dist(M);
+  std::vector<std::pair<double, int>> donors;
+  donors.reserve(M);
+  for (int s = 0; s < n_rows; ++s) {
+    std::vector<int> missing_cols;
+    for (int f = 0; f < D; ++f)
+      if (std::isnan(result.get(s, f))) missing_cols.push_back(f);
     if (missing_cols.empty()) continue;
 
-    // Compute distance ignoring missing features in query or training.
+    // nan_euclidean: sqrt(D / present * s). 'direct': s is the sum of squared
+    // differences over the coordinates both rows have. 'expanded':
+    // scikit-learn's formula on zero-filled rows, in its order, so its
+    // cancellation, which 1/d weights amplify, is reproduced.
     for (int i = 0; i < M; ++i) {
-      double sq = 0.0;
       int cnt = 0;
+      if (!expanded) {
+        double sq = 0.0;
+        for (int f = 0; f < D; ++f) {
+          const double qv = raw_query.get(s, f), tv = train_x.get(i, f);
+          if (std::isnan(qv) || std::isnan(tv)) continue;
+          const double d = qv - tv;
+          sq += d * d;
+          ++cnt;
+        }
+        dist[i] = cnt > 0 ? std::sqrt(sq * D / cnt) : nan;
+        continue;
+      }
+      double dot = 0.0, xx = 0.0, yy = 0.0, x_my = 0.0, y_mx = 0.0;
       for (int f = 0; f < D; ++f) {
-        double qv = result.get(s, f), tv = train_x.get(i, f);
-        if (std::isnan(qv) || std::isnan(tv)) continue;
-        double d = qv - tv;
-        sq += d * d;
-        ++cnt;
+        const double q = raw_query.get(s, f), t = train_x.get(i, f);
+        const bool qm = std::isnan(q), tm = std::isnan(t);
+        const double q0 = qm ? 0.0 : q, t0 = tm ? 0.0 : t;
+        dot += q0 * t0;
+        xx += q0 * q0;
+        yy += t0 * t0;
+        if (tm) x_my += q0 * q0;
+        if (qm) y_mx += t0 * t0;
+        cnt += (!qm && !tm);
       }
-      double dist = (cnt > 0) ? std::sqrt(sq * D / cnt)
-                              : std::numeric_limits<double>::infinity();
-      dist_buf[i] = {dist, i};
+      double sq = std::max(0.0, (-2.0 * dot + xx) + yy);
+      sq -= x_my;
+      sq -= y_mx;
+      sq = std::max(0.0, sq);
+      dist[i] = cnt > 0 ? std::sqrt(sq / cnt * D) : nan;
     }
-    std::partial_sort(
-        dist_buf.begin(), dist_buf.begin() + kk, dist_buf.end(),
-        [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
-          return a.first < b.first;
-        });
 
-    // Impute each missing feature.
     for (int f : missing_cols) {
-      double num = 0.0, denom = 0.0;
-      for (int j = 0; j < kk; ++j) {
-        double tv = train_x.get(dist_buf[j].second, f);
-        if (std::isnan(tv)) continue;
-        double w =
-            use_distance
-                ? ((dist_buf[j].first > 1e-12) ? 1.0 / dist_buf[j].first : 1e12)
-                : 1.0;
-        num += w * tv;
-        denom += w;
+      donors.clear();
+      for (int i = 0; i < M; ++i)
+        if (!std::isnan(train_x.get(i, f))) donors.emplace_back(dist[i], i);
+      if (donors.empty()) {
+        if (keep_empty) set_at(result, s, f, 0.0);
+        continue;
       }
-      if (denom > 0.0) set_at(result, s, f, num / denom);
+      const int n = std::min(k, static_cast<int>(donors.size()));
+      // NaN distances last, as numpy's argpartition puts them.
+      std::partial_sort(
+          donors.begin(), donors.begin() + n, donors.end(),
+          [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
+            const bool an = std::isnan(a.first), bn = std::isnan(b.first);
+            if (an != bn) return bn;
+            if (!an && a.first != b.first) return a.first < b.first;
+            return a.second < b.second;
+          });
+      bool any_finite = false, any_zero = false;
+      for (int j = 0; j < n; ++j) {
+        any_finite = any_finite || !std::isnan(donors[j].first);
+        any_zero = any_zero || donors[j].first == 0.0;
+      }
+      if (!any_finite) {
+        set_at(result, s, f, col_mean[f]);
+        continue;
+      }
+      double num = 0.0, den = 0.0;
+      for (int j = 0; j < n; ++j) {
+        const double d = donors[j].first;
+        if (std::isnan(d)) continue;
+        const double w = !use_distance ? 1.0
+                         : any_zero    ? (d == 0.0 ? 1.0 : 0.0)
+                                       : 1.0 / d;
+        num += w * train_x.get(donors[j].second, f);
+        den += w;
+      }
+      set_at(result, s, f, num / den);
     }
   }
   vs.put(out[0], std::move(result));
@@ -3164,8 +3618,10 @@ static omle::rt::Status op_knn(ValueStore& vs, int n_rows,
   // different answer. The copy is one pass over data that to_float32() was
   // already copying anyway.
   Tensor query = query_in.to_float64();
-  Tensor train_x = vs.get(feat_name).to_float64();
-  const Tensor& train_y = vs.get(target_name);
+  // The constants' FLOAT64 copies: widening the narrowed float32 ones lost
+  // what this was meant to keep.
+  Tensor train_x = resolve_t(vs, {}, 0, attrs, "train_features")->to_float64();
+  const Tensor& train_y = *resolve_t(vs, {}, 0, attrs, "train_targets");
 
   const int M = train_x.n_rows;
   const int D = train_x.n_cols;
@@ -3358,8 +3814,9 @@ static int32_t murmur3_x86_32(const char* data, int len, int32_t seed = 42) {
   return static_cast<int32_t>(h);
 }
 
-static int hash_bucket(const std::string& word, int num_features) {
-  int32_t h = murmur3_x86_32(word.data(), static_cast<int>(word.size()));
+static int hash_bucket(const std::string& word, int num_features,
+                       int32_t seed = 42) {
+  int32_t h = murmur3_x86_32(word.data(), static_cast<int>(word.size()), seed);
   int raw = static_cast<int>(h % num_features);
   return raw < 0 ? raw + num_features : raw;
 }
@@ -3381,6 +3838,19 @@ static const std::string& row_text(const Tensor& t, int row) {
 }
 
 // Build a 2-D string tensor from per-row token lists, padded with "".
+// ASCII-only character tests and case folding for the text operators. The
+// <cctype> functions follow the process locale: in a single-byte one, tolower
+// rewrites bytes 0x80-0xFF and isspace counts 0x85 and 0xA0 as spaces, so the
+// bytes of a UTF-8 character get folded or split apart ("ü" is C3 BC).
+static inline char ascii_lower(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A'))
+                                : static_cast<char>(c);
+}
+static inline bool ascii_space(unsigned char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' ||
+         c == '\r';
+}
+
 static Tensor tokens_to_tensor(
     const std::vector<std::vector<std::string>>& rows) {
   int n = static_cast<int>(rows.size());
@@ -3399,7 +3869,7 @@ static Tensor tokens_to_tensor(
 // what the registry's same_shape(x) output rule requires.
 //
 // Case folding is ASCII-only, matching the rest of the runtime's text path
-// (Tokenizer and RegexTokenizer fold with std::tolower). Bytes outside ASCII
+// (Tokenizer and RegexTokenizer fold with ascii_lower). Bytes outside ASCII
 // pass through untouched, so UTF-8 text survives but non-ASCII letters are not
 // case-folded.
 static omle::rt::Status string_map(
@@ -3420,18 +3890,16 @@ static omle::rt::Status string_map(
   return {};
 }
 
+// Full Unicode lowercase, as Python's str.lower() (scikit-learn's lowercase=)
+// and Java's toLowerCase (Spark) give it, Greek final sigma included.
 static std::string str_lowercase(const std::string& s) {
-  std::string t = s;
-  std::transform(t.begin(), t.end(), t.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return t;
+  return unicode::to_lower(s);
 }
 
 static std::string str_trim(const std::string& s) {
   std::size_t b = 0, e = s.size();
-  while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
-  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+  while (b < e && ascii_space(static_cast<unsigned char>(s[b]))) ++b;
+  while (e > b && ascii_space(static_cast<unsigned char>(s[e - 1]))) --e;
   return s.substr(b, e - b);
 }
 
@@ -3443,7 +3911,7 @@ static std::string str_normalize_ws(const std::string& s) {
   t.reserve(s.size());
   bool in_ws = false;
   for (unsigned char c : s) {
-    if (std::isspace(c)) {
+    if (ascii_space(c)) {
       if (!in_ws) t.push_back(' ');
       in_ws = true;
     } else {
@@ -3532,25 +4000,63 @@ static omle::rt::Status op_regex_replace(ValueStore& vs, int n_rows,
       [&](const std::string& v) { return std::regex_replace(v, re, rep); });
 }
 
+// A row's text as Tokenizer / RegexTokenizer see it: lowercased first when the
+// lowercase attribute (default true) asks for it, with the full Unicode mapping
+// the Lowercase operator uses.
+static std::string tokenizer_text(const Tensor& src, int r, bool lowercase) {
+  if (!src.is_string()) return {};
+  return lowercase ? unicode::to_lower(row_text(src, r)) : row_text(src, r);
+}
+
 static omle::rt::Status op_tokenizer(ValueStore& vs, int n_rows,
                                      const std::vector<std::string>& in,
                                      const std::vector<std::string>& out,
-                                     const AttributeMap&) {
+                                     const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
+  const bool lowercase = attr_b(attrs, "lowercase", true);
   const Tensor& src = vs.get(in[0]);
   std::vector<std::vector<std::string>> rows(n_rows);
   for (int r = 0; r < n_rows; ++r) {
-    std::string text = src.is_string() ? row_text(src, r) : std::string{};
-    // lowercase
-    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
-      return static_cast<char>(std::tolower(c));
-    });
-    std::istringstream iss(text);
-    std::string tok;
-    while (iss >> tok) rows[r].push_back(tok);
+    const std::string text = tokenizer_text(src, r, lowercase);
+    // Spark splits on \s, ASCII whitespace. It also keeps the empty strings
+    // between consecutive spaces as tokens; "" is padding here, so those drop.
+    size_t i = 0;
+    while (i < text.size()) {
+      while (i < text.size() && ascii_space(text[i])) ++i;
+      size_t j = i;
+      while (j < text.size() && !ascii_space(text[j])) ++j;
+      if (j > i) rows[r].emplace_back(text, i, j - i);
+      i = j;
+    }
   }
   vs.put(out[0], tokens_to_tensor(rows));
   return {};
+}
+
+// k when pat is a Unicode word-run pattern: (?u), an optional \b, k >= 1
+// copies of \w with a + on the last, an optional \b. Such a pattern's matches,
+// scanned left to right, are exactly the maximal runs of word characters of
+// length >= k, with or without the \b anchors. 0 for any other pattern,
+// including one without (?u): its \w is ASCII, as in RE2 and Java (Spark).
+// Number of UTF-8 code points in s (bytes that do not continue a sequence).
+static int code_points(const std::string& s) {
+  int n = 0;
+  for (unsigned char c : s) n += (c & 0xC0) != 0x80;
+  return n;
+}
+
+static int word_run_min_length(std::string pat) {
+  if (pat.rfind("(?u)", 0) != 0) return 0;
+  pat.erase(0, 4);
+  if (pat.rfind("\\b", 0) == 0) pat.erase(0, 2);
+  if (pat.size() >= 2 && pat.compare(pat.size() - 2, 2, "\\b") == 0)
+    pat.erase(pat.size() - 2);
+  if (pat.empty() || pat.back() != '+') return 0;
+  pat.pop_back();
+  if (pat.empty() || pat.size() % 2 != 0) return 0;
+  for (size_t i = 0; i < pat.size(); i += 2)
+    if (pat.compare(i, 2, "\\w") != 0) return 0;
+  return static_cast<int>(pat.size() / 2);
 }
 
 static omle::rt::Status op_regex_tokenizer(ValueStore& vs, int n_rows,
@@ -3561,22 +4067,51 @@ static omle::rt::Status op_regex_tokenizer(ValueStore& vs, int n_rows,
   std::string pat = attr_s(attrs, "pattern", "\\s+");
   bool gaps = attr_b(attrs, "gaps", true);
   int min_len = attr_i(attrs, "min_token_length", 1);
+  const bool lowercase = attr_b(attrs, "lowercase", true);
   const Tensor& src = vs.get(in[0]);
 
-  std::regex re(pat);
+  // Word-run patterns, scikit-learn's default (?u)\b\w\w+\b among them, find
+  // maximal runs of Unicode word characters (Python's \w) of at least k code
+  // points. std::regex works on bytes with an ASCII \w, so it would cut
+  // "\u00fcber" apart; these are matched natively instead.
+  const int word_run = gaps ? 0 : word_run_min_length(pat);
   std::vector<std::vector<std::string>> rows(n_rows);
+  if (word_run > 0) {
+    for (int r = 0; r < n_rows; ++r) {
+      const std::string text = tokenizer_text(src, r, lowercase);
+      size_t i = 0;
+      while (i < text.size()) {
+        size_t start = i;
+        if (!unicode::is_word(unicode::decode(text, i))) continue;
+        int n = 1;
+        size_t end = i;
+        while (end < text.size()) {
+          size_t next = end;
+          if (!unicode::is_word(unicode::decode(text, next))) break;
+          end = next;
+          ++n;
+        }
+        if (n >= word_run && n >= min_len)
+          rows[r].emplace_back(text, start, end - start);
+        i = end;
+      }
+    }
+    vs.put(out[0], tokens_to_tensor(rows));
+    return {};
+  }
+  // Other patterns run on std::regex, byte by byte with ASCII classes; a (?u)
+  // flag, which it does not accept, is dropped.
+  if (pat.rfind("(?u)", 0) == 0) pat.erase(0, 4);
+  std::regex re(pat);
   for (int r = 0; r < n_rows; ++r) {
-    std::string text = src.is_string() ? row_text(src, r) : std::string{};
-    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
-      return static_cast<char>(std::tolower(c));
-    });
+    const std::string text = tokenizer_text(src, r, lowercase);
     if (gaps) {
       // pattern is a delimiter — split on it
       auto it = std::sregex_token_iterator(text.begin(), text.end(), re, -1);
       auto end = std::sregex_token_iterator{};
       for (; it != end; ++it) {
         std::string tok = it->str();
-        if (static_cast<int>(tok.size()) >= min_len) rows[r].push_back(tok);
+        if (code_points(tok) >= min_len) rows[r].push_back(tok);
       }
     } else {
       // pattern is a token — find all matches
@@ -3584,7 +4119,7 @@ static omle::rt::Status op_regex_tokenizer(ValueStore& vs, int n_rows,
       auto end = std::sregex_iterator{};
       for (; it != end; ++it) {
         std::string tok = (*it)[0].str();
-        if (static_cast<int>(tok.size()) >= min_len) rows[r].push_back(tok);
+        if (code_points(tok) >= min_len) rows[r].push_back(tok);
       }
     }
   }
@@ -3597,7 +4132,7 @@ static omle::rt::Status op_ngram(ValueStore& vs, int n_rows,
                                  const std::vector<std::string>& out,
                                  const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
-  int n_min = attr_i(attrs, "n_min", 2);
+  int n_min = attr_i(attrs, "n_min", 1);  // the spec's default
   int n_max = attr_i(attrs, "n_max", 2);
   const Tensor& src = vs.get(in[0]);
   std::vector<std::vector<std::string>> rows(n_rows);
@@ -3616,6 +4151,81 @@ static omle::rt::Status op_ngram(ValueStore& vs, int n_rows,
   return {};
 }
 
+// omle.ml/AssociationRules: every rule whose antecedent a row contains adds
+// the consequent items the row lacks, once each, in rule order (Spark's
+// FPGrowthModel prediction). Rules arrive flat: rule r's antecedent is
+// antecedents[antecedent_offsets[r] .. antecedent_offsets[r + 1]), likewise
+// its consequent. The output is padded with "" to K, the number of distinct
+// consequent items, so its width is fixed by the model.
+static omle::rt::Status op_association_rules(
+    ValueStore& vs, int n_rows, const std::vector<std::string>& in,
+    const std::vector<std::string>& out, const AttributeMap& attrs) {
+  if (in.empty() || out.empty()) return {};
+  auto strs = [&](const char* k) -> const std::vector<std::string>* {
+    auto it = attrs.find(k);
+    return it == attrs.end() ? nullptr : &it->second.strings;
+  };
+  auto ints = [&](const char* k) -> const std::vector<int64_t>* {
+    auto it = attrs.find(k);
+    return it == attrs.end() ? nullptr : &it->second.ints;
+  };
+  const auto* ante = strs("antecedents");
+  const auto* cons = strs("consequents");
+  const auto* ante_off = ints("antecedent_offsets");
+  const auto* cons_off = ints("consequent_offsets");
+  auto bad = [](const std::string& why) -> omle::rt::Status {
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.ml/AssociationRules: " + why};
+  };
+  if (!ante || !cons || !ante_off || !cons_off)
+    return bad("antecedents, consequents and both offset lists are required");
+  if (ante_off->empty() || ante_off->size() != cons_off->size())
+    return bad(
+        "antecedent_offsets and consequent_offsets need R + 1 entries each");
+  auto offsets_ok = [](const std::vector<int64_t>& off, size_t total) {
+    if (off.front() != 0 || static_cast<size_t>(off.back()) != total)
+      return false;
+    for (size_t i = 1; i < off.size(); ++i)
+      if (off[i] < off[i - 1]) return false;
+    return true;
+  };
+  if (!offsets_ok(*ante_off, ante->size()) ||
+      !offsets_ok(*cons_off, cons->size()))
+    return bad(
+        "offsets must start at 0, never decrease and end at the item count");
+  const size_t n_rules = ante_off->size() - 1;
+
+  std::unordered_set<std::string> distinct(cons->begin(), cons->end());
+  const int width = std::max<int>(1, static_cast<int>(distinct.size()));
+  const Tensor& src = vs.get(in[0]);
+  if (!src.is_string()) return bad("input must be a string tensor");
+  Tensor result = Tensor::strings(n_rows, width);
+  std::unordered_set<std::string> items, emitted;
+  for (int r = 0; r < n_rows; ++r) {
+    items.clear();
+    emitted.clear();
+    for (int c = 0; c < src.n_cols; ++c) {
+      const std::string& s = src.str_at(r, c);
+      if (!s.empty()) items.insert(s);
+    }
+    if (items.empty()) continue;
+    int col = 0;
+    for (size_t k = 0; k < n_rules; ++k) {
+      bool holds = true;
+      for (int64_t a = (*ante_off)[k]; a < (*ante_off)[k + 1] && holds; ++a)
+        holds = items.count((*ante)[a]) > 0;
+      if (!holds) continue;
+      for (int64_t b = (*cons_off)[k]; b < (*cons_off)[k + 1]; ++b) {
+        const std::string& item = (*cons)[b];
+        if (items.count(item) || !emitted.insert(item).second) continue;
+        result.str_at(r, col++) = item;
+      }
+    }
+  }
+  vs.put(out[0], std::move(result));
+  return {};
+}
+
 static omle::rt::Status op_stop_words_remover(
     ValueStore& vs, int n_rows, const std::vector<std::string>& in,
     const std::vector<std::string>& out, const AttributeMap& attrs) {
@@ -3627,9 +4237,8 @@ static omle::rt::Status op_stop_words_remover(
     for (int i = 0; i < sw_t->n_rows * sw_t->n_cols; ++i) {
       std::string w = sw_t->str_data()[i];
       if (!case_sensitive) {
-        std::transform(w.begin(), w.end(), w.begin(), [](unsigned char c) {
-          return static_cast<char>(std::tolower(c));
-        });
+        std::transform(w.begin(), w.end(), w.begin(),
+                       [](unsigned char c) { return ascii_lower(c); });
       }
       if (!w.empty()) stop_set.insert(w);
     }
@@ -3641,15 +4250,49 @@ static omle::rt::Status op_stop_words_remover(
     for (auto& tok : toks) {
       std::string key = tok;
       if (!case_sensitive) {
-        std::transform(
-            key.begin(), key.end(), key.begin(),
-            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::transform(key.begin(), key.end(), key.begin(),
+                       [](unsigned char c) { return ascii_lower(c); });
       }
       if (!stop_set.count(key)) rows[r].push_back(tok);
     }
   }
   vs.put(out[0], tokens_to_tensor(rows));
   return {};
+}
+
+// A row-major [n_rows, width] buffer as a tensor of the output_dtype a text
+// vectorizer asks for: FLOAT32 (the default), FLOAT64, INT32 or INT64.
+static omle::rt::StatusOr<Tensor> vectorizer_output(
+    const std::vector<double>& buf, int n_rows, int width,
+    const AttributeMap& attrs, const char* op) {
+  std::string dt = attr_s(attrs, "output_dtype", "FLOAT32");
+  std::transform(dt.begin(), dt.end(), dt.begin(), [](unsigned char c) {
+    return static_cast<char>(std::toupper(c));
+  });
+  const size_t n = static_cast<size_t>(n_rows) * width;
+  if (dt == "FLOAT64") {
+    Tensor t = Tensor::dense(DataType::Float64, n_rows, width);
+    std::copy(buf.begin(), buf.begin() + n, t.f64_ptr());
+    return t;
+  }
+  if (dt == "INT64") {
+    Tensor t = Tensor::dense(DataType::Int64, n_rows, width);
+    for (size_t i = 0; i < n; ++i)
+      t.i64_ptr()[i] = static_cast<int64_t>(buf[i]);
+    return t;
+  }
+  if (dt == "INT32") {
+    Tensor t = Tensor::dense(DataType::Int32, n_rows, width);
+    for (size_t i = 0; i < n; ++i)
+      t.i32_ptr()[i] = static_cast<int32_t>(buf[i]);
+    return t;
+  }
+  if (dt != "FLOAT32")
+    return omle::rt::Status(omle::rt::ErrorCode::InvalidArgument,
+                            std::string(op) + ": unknown output_dtype " + dt);
+  Tensor t(n_rows, width);
+  for (size_t i = 0; i < n; ++i) t.f32_ptr()[i] = static_cast<float>(buf[i]);
+  return t;
 }
 
 static omle::rt::Status op_count_vectorizer(ValueStore& vs, int n_rows,
@@ -3666,19 +4309,103 @@ static omle::rt::Status op_count_vectorizer(ValueStore& vs, int n_rows,
   std::unordered_map<std::string, int> vocab_index;
   for (int i = 0; i < vocab_size; ++i) vocab_index[vocab_t->str_data()[i]] = i;
   const Tensor& src = vs.get(in[0]);
-  Tensor result(n_rows, vocab_size);
-  float* dp = result.f32_ptr();
-  std::fill(dp, dp + n_rows * vocab_size, 0.f);
+  std::vector<double> dp(static_cast<size_t>(n_rows) * vocab_size, 0.0);
   for (int r = 0; r < n_rows; ++r) {
     auto toks = row_tokens(src, r);
     for (const auto& tok : toks) {
       auto it = vocab_index.find(tok);
       if (it != vocab_index.end()) {
-        float& cell = dp[r * vocab_size + it->second];
+        double& cell = dp[static_cast<size_t>(r) * vocab_size + it->second];
         if (binary)
-          cell = 1.f;
+          cell = 1.0;
         else
-          cell += 1.f;
+          cell += 1.0;
+      }
+    }
+  }
+  ASSIGN_OR_RETURN(auto result, vectorizer_output(dp, n_rows, vocab_size, attrs,
+                                                  "CountVectorizer"));
+  vs.put(out[0], std::move(result));
+  return {};
+}
+
+// Java's Double.toString, which Spark uses to key a numeric categorical value:
+// "1.0", "2.5"; scientific ("1.0E-5", "1.5E7") outside [1e-3, 1e7). Digits are
+// the shortest round trip, as Java 19+ prints them; earlier Java can print
+// more digits for some values.
+static std::string java_double_string(double x) {
+  if (std::isnan(x)) return "NaN";
+  if (std::isinf(x)) return x > 0 ? "Infinity" : "-Infinity";
+  if (x == 0.0) return std::signbit(x) ? "-0.0" : "0.0";
+  char buf[64];
+  const double ax = std::fabs(x);
+  if (ax >= 1e-3 && ax < 1e7) {
+    auto r = std::to_chars(buf, buf + sizeof(buf), x, std::chars_format::fixed);
+    std::string s(buf, r.ptr);
+    if (s.find('.') == std::string::npos) s += ".0";
+    return s;
+  }
+  auto r =
+      std::to_chars(buf, buf + sizeof(buf), x, std::chars_format::scientific);
+  std::string s(buf, r.ptr);
+  const size_t e = s.find('e');
+  std::string mant = s.substr(0, e);
+  if (mant.find('.') == std::string::npos) mant += ".0";
+  return mant + "E" + std::to_string(std::stoi(s.substr(e + 1)));
+}
+
+// Spark's FeatureHasher: one dense row of num_features per input row.
+//
+//   numeric column      value added at hash(name)
+//   string column       1 added at hash("name=value")
+//   bool column         1 added at hash("name=true" / "name=false")
+//   categorical numeric 1 added at hash("name=" + Java's string of the value)
+//
+// hash is MurmurHash3_x86_32 (seed 42) taken non-negatively mod num_features,
+// as for HashingTF; collisions add. Missing values (NaN) are skipped. Whether a
+// column is a string is read off its tensor: a saved Spark model does not
+// record its input types. Attributes: num_features, column_names (one per
+// input), categorical (0/1 per input, Spark's categoricalCols).
+static omle::rt::Status op_feature_hasher(ValueStore& vs, int n_rows,
+                                          const std::vector<std::string>& in,
+                                          const std::vector<std::string>& out,
+                                          const AttributeMap& attrs) {
+  if (in.empty() || out.empty()) return {};
+  const int nf = attr_i(attrs, "num_features", 1 << 18);
+  std::vector<std::string> names;
+  std::vector<int64_t> categorical;
+  if (auto it = attrs.find("column_names"); it != attrs.end())
+    names = it->second.strings;
+  if (auto it = attrs.find("categorical"); it != attrs.end())
+    categorical = it->second.ints;
+  if (names.size() != in.size())
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.feature/FeatureHasher: column_names must name every input"};
+  Tensor result = Tensor::dense(DataType::Float64, n_rows, nf);
+  double* dp = result.f64_ptr();
+  for (size_t c = 0; c < in.size(); ++c) {
+    const Tensor& col = vs.get(in[c]);
+    const bool is_cat = c < categorical.size() && categorical[c] != 0;
+    const int name_bucket = hash_bucket(names[c], nf);
+    for (int r = 0; r < n_rows; ++r) {
+      double* row = dp + static_cast<size_t>(r) * nf;
+      if (col.is_string()) {
+        row[hash_bucket(names[c] + "=" + col.str_at(r, 0), nf)] += 1.0;
+        continue;
+      }
+      const double v = col.get(r, 0);
+      if (is_nan_safe(v)) continue;
+      if (col.dtype == DataType::Bool) {
+        row[hash_bucket(names[c] + (v != 0.0 ? "=true" : "=false"), nf)] += 1.0;
+      } else if (is_cat) {
+        const bool integral =
+            col.dtype == DataType::Int32 || col.dtype == DataType::Int64;
+        const std::string value =
+            integral ? std::to_string(static_cast<long long>(v))
+                     : java_double_string(v);
+        row[hash_bucket(names[c] + "=" + value, nf)] += 1.0;
+      } else {
+        row[name_bucket] += v;
       }
     }
   }
@@ -3690,29 +4417,55 @@ static omle::rt::Status op_hashing_vectorizer(
     ValueStore& vs, int n_rows, const std::vector<std::string>& in,
     const std::vector<std::string>& out, const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
-  int num_features = attr_i(attrs, "num_features", 1 << 18);
-  bool binary = attr_b(attrs, "binary", false);
-  bool alternate_sign = attr_b(attrs, "alternate_sign", false);
+  const int num_features = attr_i(attrs, "num_features", 1 << 18);
+  const bool binary = attr_b(attrs, "binary", false);
+  const bool alternate_sign = attr_b(attrs, "alternate_sign", false);
+  auto bad = [](const std::string& why) -> omle::rt::Status {
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.text/HashingVectorizer: " + why};
+  };
+  if (num_features < 1) return bad("num_features must be >= 1");
+  // hash_function, seed and index_rule are required by the spec. A model
+  // without them predates the attributes; the runtime always hashed it with
+  // murmurhash3, seed 42 and the non-negative remainder (Spark's HashingTF),
+  // so those stay the fallbacks.
+  if (attr_s(attrs, "hash_function", "murmurhash3") != "murmurhash3")
+    return bad("only hash_function 'murmurhash3' is implemented");
+  const auto seed_it = attrs.find("seed");
+  const int32_t seed =
+      seed_it != attrs.end() && seed_it->second.kind == AttrVal::Kind::Int
+          ? static_cast<int32_t>(static_cast<uint32_t>(seed_it->second.i))
+          : 42;
+  const std::string rule = attr_s(attrs, "index_rule", "non_negative_mod");
+  if (rule != "non_negative_mod" && rule != "abs_mod")
+    return bad("unknown index_rule '" + rule + "'");
+  const bool abs_mod = rule == "abs_mod";
+  const int64_t n = num_features;
+  auto index_of = [&](int32_t h) -> int64_t {
+    if (!abs_mod) return ((static_cast<int64_t>(h) % n) + n) % n;
+    // scikit-learn: abs(h) % n, and for h = INT_MIN, whose abs overflows,
+    // (INT_MAX - (n - 1)) % n.
+    if (h == std::numeric_limits<int32_t>::min())
+      return (static_cast<int64_t>(std::numeric_limits<int32_t>::max()) -
+              (n - 1)) %
+             n;
+    return std::llabs(static_cast<int64_t>(h)) % n;
+  };
   const Tensor& src = vs.get(in[0]);
-  Tensor result(n_rows, num_features);
-  float* dp = result.f32_ptr();
-  std::fill(dp, dp + (std::size_t)n_rows * num_features, 0.f);
+  std::vector<double> dp(static_cast<size_t>(n_rows) * num_features, 0.0);
   for (int r = 0; r < n_rows; ++r) {
-    auto toks = row_tokens(src, r);
-    for (const auto& tok : toks) {
-      int bucket = hash_bucket(tok, num_features);
-      float& cell = dp[r * num_features + bucket];
-      if (binary) {
-        cell = 1.f;
-      } else if (alternate_sign) {
-        int32_t h = murmur3_x86_32(tok.data(), static_cast<int>(tok.size()));
-        float sign = (h >= 0) ? 1.f : -1.f;
-        cell += sign;
-      } else {
-        cell += 1.f;
-      }
+    for (const auto& tok : row_tokens(src, r)) {
+      const int32_t h =
+          murmur3_x86_32(tok.data(), static_cast<int>(tok.size()), seed);
+      double& cell = dp[static_cast<size_t>(r) * num_features + index_of(h)];
+      if (binary)
+        cell = 1.0;
+      else
+        cell += alternate_sign && h < 0 ? -1.0 : 1.0;
     }
   }
+  ASSIGN_OR_RETURN(auto result, vectorizer_output(dp, n_rows, num_features,
+                                                  attrs, "HashingVectorizer"));
   vs.put(out[0], std::move(result));
   return {};
 }
@@ -3862,6 +4615,7 @@ void register_builtin_operators() {
 
   // ── omle.ml ───────────────────────────────────────────────────────────
   r.reg("omle.ml", "KNN", op_knn);
+  r.reg("omle.ml", "AssociationRules", op_association_rules);
 
   // ── omle.text ─────────────────────────────────────────────────────────
   r.reg("omle.text", "Lowercase", op_lowercase);
@@ -3875,6 +4629,7 @@ void register_builtin_operators() {
   r.reg("omle.text", "StopWordsRemover", op_stop_words_remover);
   r.reg("omle.text", "CountVectorizer", op_count_vectorizer);
   r.reg("omle.text", "HashingVectorizer", op_hashing_vectorizer);
+  r.reg("omle.feature", "FeatureHasher", op_feature_hasher);
   r.reg("omle.text", "TfIdfTransformer", op_tfidf_transformer);
   r.reg("omle.text", "Word2Vec", op_word2vec);
 
@@ -3915,8 +4670,10 @@ template void minmax_scaler_impl<float>(float*, const double*, const double*,
 template void minmax_scaler_impl<double>(double*, const double*, const double*,
                                          double, double, int);
 
-template void normalizer_impl<float>(float*, int, const std::string&);
-template void normalizer_impl<double>(double*, int, const std::string&);
+template void normalizer_impl<float>(float*, int, const std::string&, double,
+                                     double);
+template void normalizer_impl<double>(double*, int, const std::string&, double,
+                                      double);
 
 template void power_transformer_impl<float>(float*, const double*, int,
                                             const std::string&);
