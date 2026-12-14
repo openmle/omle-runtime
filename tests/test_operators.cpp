@@ -304,8 +304,9 @@ TEST_F(OperatorTest, Discretize_DefaultValue) {
   node.op = "Discretize";
   node.in_names = {"x"};
   node.out_names = {"y"};
-  for (auto [attr, name] : {std::pair{"bin_left", "bl"}, std::pair{"bin_right", "br"},
-                            std::pair{"bin_values", "bv"}}) {
+  for (auto [attr, name] :
+       {std::pair{"bin_left", "bl"}, std::pair{"bin_right", "br"},
+        std::pair{"bin_values", "bv"}}) {
     AttrVal t;
     t.kind = AttrVal::Kind::Tensor;
     t.tensor_name = name;

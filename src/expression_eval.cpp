@@ -110,7 +110,8 @@ static const std::unordered_map<std::string, EvalFn> fn_table = {
     UNARY("cbrt", std::cbrt(x)),
     BINARY("pow", null2(x, y) ? kNull : std::pow(x, y)),
     UNARY("square", x* x),
-    UNARY("sign", is_nan_safe(x) ? kNull : (x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : 0.0))),
+    UNARY("sign",
+          is_nan_safe(x) ? kNull : (x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : 0.0))),
     UNARY("sin", std::sin(x)),
     UNARY("sinh", std::sinh(x)),
     UNARY("cosh", std::cosh(x)),
@@ -132,8 +133,12 @@ static const std::unordered_map<std::string, EvalFn> fn_table = {
     UNARY("trunc", std::trunc(x)),
     BINARY("min", null2(x, y) ? kNull : std::min(x, y)),
     BINARY("max", null2(x, y) ? kNull : std::max(x, y)),
-    TERNARY("clip", is_nan_safe(x) || null2(y, z) ? kNull : std::max(y, std::min(x, z))),
-    TERNARY("clamp", is_nan_safe(x) || null2(y, z) ? kNull : std::max(y, std::min(x, z))),
+    TERNARY("clip", is_nan_safe(x) || null2(y, z)
+                        ? kNull
+                        : std::max(y, std::min(x, z))),
+    TERNARY("clamp", is_nan_safe(x) || null2(y, z)
+                         ? kNull
+                         : std::max(y, std::min(x, z))),
     BINARY("equal", cmp(x == y, x, y)),
     BINARY("not_equal", cmp(x != y, x, y)),
     BINARY("less", cmp(x < y, x, y)),
@@ -158,12 +163,17 @@ static const std::unordered_map<std::string, EvalFn> fn_table = {
     UNARY("isnull", is_nan_safe(x) ? 1.0 : 0.0),
     UNARY("is_not_missing", is_nan_safe(x) ? 0.0 : 1.0),
     UNARY("erf", std::erf(x)),
-    UNARY("stdNormalPDF", kInvSqrt2Pi * std::exp(-0.5 * x * x)),
+    UNARY("stdNormalPDF", kInvSqrt2Pi* std::exp(-0.5 * x * x)),
     UNARY("stdNormalCDF", 0.5 * std::erfc(-x / kSqrt2)),
     UNARY("stdNormalIDF", x >= 0.0 && x <= 1.0 ? ppnd16(x) : kNull),
-    TERNARY("normalPDF", z > 0.0 ? kInvSqrt2Pi / z * std::exp(-0.5 * ((x - y) / z) * ((x - y) / z)) : kNull),
-    TERNARY("normalCDF", z > 0.0 ? 0.5 * std::erfc(-(x - y) / (z * kSqrt2)) : kNull),
-    TERNARY("normalIDF", z > 0.0 && x >= 0.0 && x <= 1.0 ? y + z * ppnd16(x) : kNull),
+    TERNARY("normalPDF",
+            z > 0.0 ? kInvSqrt2Pi / z *
+                          std::exp(-0.5 * ((x - y) / z) * ((x - y) / z))
+                    : kNull),
+    TERNARY("normalCDF",
+            z > 0.0 ? 0.5 * std::erfc(-(x - y) / (z * kSqrt2)) : kNull),
+    TERNARY("normalIDF",
+            z > 0.0 && x >= 0.0 && x <= 1.0 ? y + z * ppnd16(x) : kNull),
     BINARY("dateDaysSinceYear", x - days_to_year(y)),
     BINARY("dateSecondsSinceYear", (x - days_to_year(y) * 86400000.0) / 1000.0),
     UNARY("dateSecondsSinceMidnight", x),
@@ -224,7 +234,8 @@ std::string cast_target(const ExprApply& a) {
   const std::string* t = literal_string(*a.args[1]);
   if (!t) return {};
   std::string u = *t;
-  for (auto& ch : u) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+  for (auto& ch : u)
+    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
   return u;
 }
 
@@ -268,7 +279,8 @@ std::string spec_substring(const std::string& s, double start, double len) {
   const double n = static_cast<double>(offs.size()) - 1;
   if (start >= n) return "";
   const size_t b = static_cast<size_t>(start);
-  const size_t e = static_cast<size_t>(std::min(n, std::floor(start) + std::floor(len)));
+  const size_t e =
+      static_cast<size_t>(std::min(n, std::floor(start) + std::floor(len)));
   return e <= b ? std::string() : s.substr(offs[b], offs[e] - offs[b]);
 }
 
@@ -386,7 +398,8 @@ omle::rt::StatusOr<std::vector<std::string>> eval_string_expr_impl(
               (a.size() == 2 || a.size() == 3)) {
             ASSIGN_OR_RETURN(auto s, str_arg(0));
             ASSIGN_OR_RETURN(auto start, num_arg(1));
-            std::vector<double> len(n_rows, std::numeric_limits<double>::infinity());
+            std::vector<double> len(n_rows,
+                                    std::numeric_limits<double>::infinity());
             if (a.size() == 3) {
               ASSIGN_OR_RETURN(len, num_arg(2));
             }
@@ -495,18 +508,22 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
     }
     // Ordering of strings: by code point, which UTF-8 byte order is.
     static const std::unordered_map<std::string, int> kOrder = {
-        {"less_than", 0}, {"less", 0}, {"less_or_equal", 1},
+        {"less_than", 0},    {"less", 0},    {"less_or_equal", 1},
         {"greater_than", 2}, {"greater", 2}, {"greater_or_equal", 3}};
     if (auto o = kOrder.find(fn); o != kOrder.end() && apply.args.size() == 2 &&
-        is_string_expr_impl(*apply.args[0], vs) &&
-        is_string_expr_impl(*apply.args[1], vs)) {
-      ASSIGN_OR_RETURN(auto x, eval_string_expr_impl(*apply.args[0], vs, n_rows));
-      ASSIGN_OR_RETURN(auto y, eval_string_expr_impl(*apply.args[1], vs, n_rows));
+                                  is_string_expr_impl(*apply.args[0], vs) &&
+                                  is_string_expr_impl(*apply.args[1], vs)) {
+      ASSIGN_OR_RETURN(auto x,
+                       eval_string_expr_impl(*apply.args[0], vs, n_rows));
+      ASSIGN_OR_RETURN(auto y,
+                       eval_string_expr_impl(*apply.args[1], vs, n_rows));
       std::vector<double> r(n_rows);
       for (int i = 0; i < n_rows; ++i) {
         const int c = x[i].compare(y[i]);
-        const bool v = o->second == 0 ? c < 0 : o->second == 1 ? c <= 0
-                     : o->second == 2 ? c > 0 : c >= 0;
+        const bool v = o->second == 0   ? c < 0
+                       : o->second == 1 ? c <= 0
+                       : o->second == 2 ? c > 0
+                                        : c >= 0;
         r[i] = v ? 1.0 : 0.0;
       }
       return r;
@@ -516,9 +533,11 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
       const bool want = fn == "in";
       std::vector<double> r(n_rows, want ? 0.0 : 1.0);
       if (is_string_expr_impl(*apply.args[0], vs)) {
-        ASSIGN_OR_RETURN(auto x, eval_string_expr_impl(*apply.args[0], vs, n_rows));
+        ASSIGN_OR_RETURN(auto x,
+                         eval_string_expr_impl(*apply.args[0], vs, n_rows));
         for (size_t k = 1; k < apply.args.size(); ++k) {
-          ASSIGN_OR_RETURN(auto m, eval_string_expr_impl(*apply.args[k], vs, n_rows));
+          ASSIGN_OR_RETURN(auto m,
+                           eval_string_expr_impl(*apply.args[k], vs, n_rows));
           for (int i = 0; i < n_rows; ++i)
             if (x[i] == m[i]) r[i] = want ? 1.0 : 0.0;
         }
@@ -542,10 +561,12 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
         return omle::rt::Status{omle::rt::ErrorCode::InvalidArgument,
                                 "omle: cast needs a target type literal"};
       if (to == "STRING")
-        return std::vector<double>(n_rows, std::numeric_limits<double>::quiet_NaN());
+        return std::vector<double>(n_rows,
+                                   std::numeric_limits<double>::quiet_NaN());
       std::vector<double> x(n_rows);
       if (is_string_expr_impl(*apply.args[0], vs)) {
-        ASSIGN_OR_RETURN(auto sv, eval_string_expr_impl(*apply.args[0], vs, n_rows));
+        ASSIGN_OR_RETURN(auto sv,
+                         eval_string_expr_impl(*apply.args[0], vs, n_rows));
         for (int i = 0; i < n_rows; ++i) {
           const std::string t = trim_spaces(sv[i], true, true);
           // A decimal number, the whole string, in the C locale.
@@ -554,16 +575,20 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
           double v = 0.0;
           in >> v;
           x[i] = (t.empty() || in.fail() || !in.eof())
-                     ? std::numeric_limits<double>::quiet_NaN() : v;
+                     ? std::numeric_limits<double>::quiet_NaN()
+                     : v;
         }
       } else {
         ASSIGN_OR_RETURN(x, eval_expr(*apply.args[0], vs, n_rows));
       }
       for (auto& v : x) {
         if (is_nan_safe(v)) continue;
-        if (to.rfind("INT", 0) == 0 || to.rfind("UINT", 0) == 0) v = std::trunc(v);
-        else if (to == "FLOAT32") v = static_cast<double>(static_cast<float>(v));
-        else if (to == "BOOL") v = v != 0.0 ? 1.0 : 0.0;
+        if (to.rfind("INT", 0) == 0 || to.rfind("UINT", 0) == 0)
+          v = std::trunc(v);
+        else if (to == "FLOAT32")
+          v = static_cast<double>(static_cast<float>(v));
+        else if (to == "BOOL")
+          v = v != 0.0 ? 1.0 : 0.0;
         else if (to != "FLOAT64" && to != "FLOAT16")
           return omle::rt::Status{omle::rt::ErrorCode::InvalidArgument,
                                   "omle: cast to " + to + " is not supported"};
@@ -592,7 +617,8 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
       for (size_t p = 0; p < np; ++p) {
         std::vector<bool> hit(n_rows, false);
         if (str_x) {
-          ASSIGN_OR_RETURN(auto k, eval_string_expr_impl(*a[1 + 2 * p], vs, n_rows));
+          ASSIGN_OR_RETURN(auto k,
+                           eval_string_expr_impl(*a[1 + 2 * p], vs, n_rows));
           for (int i = 0; i < n_rows; ++i) hit[i] = xs[i] == k[i];
         } else {
           ASSIGN_OR_RETURN(auto k, eval_expr(*a[1 + 2 * p], vs, n_rows));
@@ -634,7 +660,8 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
     std::vector<double> r(n_rows);
     for (int i = 0; i < n_rows; ++i)
       r[i] = is_nan_safe(args[0][i]) ? args[0][i]
-             : (args[0][i] != 0.0) ? args[1][i] : args[2][i];
+             : (args[0][i] != 0.0)   ? args[1][i]
+                                     : args[2][i];
     return r;
   }
   if ((fn_base == "sum" || fn_base == "avg" || fn_base == "product") &&

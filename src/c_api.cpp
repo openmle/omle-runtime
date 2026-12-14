@@ -1,7 +1,5 @@
 #include "omle/c_api.h"
 
-#include "omle_format_version.h"
-
 #include <cstring>
 #include <new>
 #include <string>
@@ -11,6 +9,7 @@
 #include "omle/runtime.h"
 #include "omle/status.h"
 #include "omle/tensor.h"
+#include "omle_format_version.h"
 
 // ---------------------------------------------------------------------------
 // Thread-local error message

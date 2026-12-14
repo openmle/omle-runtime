@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "linear_node.h"
+#include "post_transform.h"
 #include "runtime_tensor.h"
 
 using namespace omle::rt::impl;
@@ -127,4 +128,22 @@ TYPED_TEST(LinearTest, ExecuteViaValueStore) {
   const omle::rt::Tensor& y = vs.get("y");
   EXPECT_EQ(this->output_at(y, 0, 0), TypeParam(3));
   EXPECT_EQ(this->output_at(y, 1, 0), TypeParam(4));
+}
+
+// LOGIT, PROBIT, CLOGLOG, CAUCHIT and LOGLOG apply the inverse of the link
+// they name. The expected values are scipy's (norm.cdf, etc.).
+TEST(PostTransformTest, InverseLinks) {
+  auto apply = [](double x, PostTransform pt) {
+    apply_post_transform(&x, 1, 1, pt);
+    return x;
+  };
+  EXPECT_DOUBLE_EQ(apply(0.5, PostTransform::Logit), 0.6224593312018546);
+  EXPECT_DOUBLE_EQ(apply(-1.5, PostTransform::Probit), 0.06680720126885806);
+  EXPECT_DOUBLE_EQ(apply(1.959963984540054, PostTransform::Probit), 0.975);
+  // Far in the tail, still to a relative 1e-14 (erfc, not 1 - erf).
+  EXPECT_NEAR(apply(-9.0, PostTransform::Probit) / 1.1285884059538324e-19, 1.0,
+              1e-14);
+  EXPECT_DOUBLE_EQ(apply(0.5, PostTransform::CLogLog), 0.807704354452035);
+  EXPECT_DOUBLE_EQ(apply(2.0, PostTransform::Cauchit), 0.8524163823495667);
+  EXPECT_DOUBLE_EQ(apply(0.5, PostTransform::LogLog), 0.545239211892605);
 }

@@ -647,7 +647,14 @@ static omle::rt::Status op_derive(ValueStore& vs, int n_rows,
   }
   ASSIGN_OR_RETURN(auto values, eval_expr(*it->second.expr, vs, n_rows));
   Tensor t(n_rows, 1);
-  if (any_f64(vs, in)) {
+  // The result is float32 only when the numbers it is computed from are: a
+  // float32 input and no float64 one. Strings carry no width, so a number
+  // computed from strings alone (a lookup by category, say) stays double.
+  bool any_f32 = false;
+  for (const auto& nm : in)
+    if (vs.has(nm) && vs.get(nm).dtype == omle::rt::DataType::Float32)
+      any_f32 = true;
+  if (any_f64(vs, in) || !any_f32) {
     t.set_doubles(std::move(values));
   } else {
     std::vector<float> narrowed(values.begin(), values.end());
@@ -1647,32 +1654,33 @@ static omle::rt::Status op_polynomial_features(
     return {};
   }
 
-  // Fallback: enumerate all valid multi-indices (e0, e1, ...) with sum in
-  // [min_degree, max_degree].
-  int min_degree = attr_i(attrs, "min_degree", 1);
-  int max_degree = attr_i(attrs, "max_degree", 2);
-  bool interaction_only = attr_b(attrs, "interaction_only", false);
-  bool include_bias = attr_b(attrs, "include_bias", true);
+  // Without powers: scikit-learn's terms in scikit-learn's order. The
+  // constant once, if include_bias; then for each degree d from
+  // max(1, min_degree) to max_degree, every multiset of d input columns (every
+  // set, if interaction_only) as a sorted index tuple, in lexicographic order.
+  // As exponent vectors: [1, x0, x1, x0^2, x0 x1, x1^2] for two columns.
+  const int min_degree = std::max(1, attr_i(attrs, "min_degree", 0));
+  const int max_degree = attr_i(attrs, "max_degree", 2);
+  const bool interaction_only = attr_b(attrs, "interaction_only", false);
+  const bool include_bias = attr_b(attrs, "include_bias", true);
 
   std::vector<std::vector<int>> combos;
-  std::function<void(int, int, std::vector<int>&)> gen =
-      [&](int feat, int remain, std::vector<int>& cur) {
-        if ((int)cur.size() == nf) {
-          int total = std::accumulate(cur.begin(), cur.end(), 0);
-          if (total >= min_degree) combos.push_back(cur);
-          return;
-        }
-        for (int e = 0; e <= remain; ++e) {
-          if (interaction_only && e > 1) break;
-          cur.push_back(e);
-          gen(feat + 1, remain - e, cur);
-          cur.pop_back();
-        }
-      };
-
   if (include_bias) combos.push_back(std::vector<int>(nf, 0));
-  std::vector<int> tmp;
-  gen(0, max_degree, tmp);
+  std::vector<int> idx;
+  std::function<void(int, int)> gen = [&](int first, int remain) {
+    if (remain == 0) {
+      std::vector<int> e(nf, 0);
+      for (int f : idx) ++e[f];
+      combos.push_back(std::move(e));
+      return;
+    }
+    for (int f = first; f < nf; ++f) {
+      idx.push_back(f);
+      gen(interaction_only ? f + 1 : f, remain - 1);
+      idx.pop_back();
+    }
+  };
+  for (int d = min_degree; d <= max_degree; ++d) gen(0, d);
 
   const int n_out = static_cast<int>(combos.size());
   Tensor result = with_width(is64, [&](auto tag) {
@@ -1826,9 +1834,9 @@ static omle::rt::Status op_missing_indicator(
   };
   const std::string mode = attr_s(attrs, "features_mode", "missing_only");
   if (mode != "missing_only" && mode != "all")
-    return {omle::rt::ErrorCode::InvalidArgument,
-            "omle.feature/MissingIndicator: unknown features_mode '" + mode +
-                "'"};
+    return {
+        omle::rt::ErrorCode::InvalidArgument,
+        "omle.feature/MissingIndicator: unknown features_mode '" + mode + "'"};
   std::vector<int> indices;
   if (mode == "missing_only")
     for (double v : attr_values(vs, attrs, "feature_indices"))
@@ -3343,9 +3351,9 @@ static omle::rt::Status op_kernel_pca(ValueStore& vs, int n_rows,
   if (kernel != "linear" && kernel != "poly" && kernel != "polynomial" &&
       kernel != "sigmoid" && kernel != "rbf" && kernel != "cosine" &&
       kernel != "precomputed")
-    return {omle::rt::ErrorCode::InvalidArgument,
-            "omle.feature/KernelPCA: kernel '" + kernel +
-                "' is not implemented"};
+    return {
+        omle::rt::ErrorCode::InvalidArgument,
+        "omle.feature/KernelPCA: kernel '" + kernel + "' is not implemented"};
   if (!A_t || (!Xt_t && kernel != "precomputed"))
     return {omle::rt::ErrorCode::InvalidArgument,
             "omle.feature/KernelPCA: fit_samples and dual_components are "

@@ -294,6 +294,39 @@ TEST_F(OpF64Test, DeriveEvaluatesInDoubleAndKeepsFloat64) {
   EXPECT_EQ(y.get(0, 0), kBeyondF32Int + 1.0);
 }
 
+TEST_F(OpF64Test, DeriveFromStringsAloneIsFloat64) {
+  // map_values(g, "a", 1/3, "b", 2/3): a number computed from a string input
+  // has no float32 input to take its width from, so it stays double.
+  auto vs = make_vs();
+  vs.put("g", Tensor::strings(2, 1, {"a", "b"}));
+  auto lit = [](ScalarVal sv) {
+    auto e = std::make_shared<Expr>();
+    e->node = ExprLiteral{sv};
+    return e;
+  };
+  auto str = [&](const char* v) {
+    ScalarVal sv;
+    sv.kind = ScalarVal::Kind::String;
+    sv.s = v;
+    return lit(sv);
+  };
+  auto dbl = [&](double v) { return lit(ScalarVal::from_double(v)); };
+  auto col = std::make_shared<Expr>();
+  col->node = ExprColumn{"g"};
+  ExprApply ap;
+  ap.function = "omle.functions.map_values";
+  ap.args = {col, str("a"), dbl(1.0 / 3), str("b"), dbl(2.0 / 3)};
+  auto expr = std::make_shared<Expr>();
+  expr->node = ap;
+  AttrVal expr_attr;
+  expr_attr.expr = expr;
+  exec_n(vs, 2, "omle.core", "Derive", {"g"}, {"y"}, {{"expr", expr_attr}});
+  const Tensor& y = vs.get("y");
+  EXPECT_TRUE(is_f64(y));
+  EXPECT_EQ(y.get(0, 0), 1.0 / 3);
+  EXPECT_EQ(y.get(1, 0), 2.0 / 3);
+}
+
 TEST_F(OpF64Test, KnnRanksNeighboursInDouble) {
   auto vs = make_vs();
   // Two training points whose distances to the query differ only in double.

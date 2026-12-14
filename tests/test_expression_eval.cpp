@@ -318,8 +318,8 @@ TEST(Functions, Distributions) {
 }
 
 TEST(Functions, Dates) {
-  EXPECT_EQ(one("dateDaysSinceYear", {0, 1970}), 0);          // 1970-01-01
-  EXPECT_EQ(one("dateDaysSinceYear", {19723, 2024}), 0);      // 2024-01-01
+  EXPECT_EQ(one("dateDaysSinceYear", {0, 1970}), 0);      // 1970-01-01
+  EXPECT_EQ(one("dateDaysSinceYear", {19723, 2024}), 0);  // 2024-01-01
   EXPECT_EQ(one("dateDaysSinceYear", {19723, 2000}), 8766);
   EXPECT_EQ(one("dateDaysSinceYear", {-1, 1970}), -1);
   EXPECT_EQ(one("dateDaysSinceYear", {0, 1600}), 135140);
@@ -342,22 +342,29 @@ TEST(Functions, CastAndMapValues) {
   ConstantStore cs2;
   ValueStore v2(cs2);
   v2.put("y", Tensor::from_doubles(5, 1, {0.001, 1e-7, 100000, 1.5e21, -2.5}));
-  EXPECT_EQ(str(app("cast", {col("y"), slit("STRING")}), v2, 5),
-            (std::vector<std::string>{"0.001", "1e-7", "100000", "1.5e+21", "-2.5"}));
+  EXPECT_EQ(
+      str(app("cast", {col("y"), slit("STRING")}), v2, 5),
+      (std::vector<std::string>{"0.001", "1e-7", "100000", "1.5e+21", "-2.5"}));
   // pairs, then a default; a null x stays null.
-  auto m = num(app("map_values", {col("x"), lit(1), lit(10), lit(2), lit(20), lit(-1)}), vs, 4);
+  auto m = num(
+      app("map_values", {col("x"), lit(1), lit(10), lit(2), lit(20), lit(-1)}),
+      vs, 4);
   EXPECT_EQ(m[0], 10);
   EXPECT_EQ(m[1], 20);
   EXPECT_EQ(m[2], -1);
   EXPECT_TRUE(std::isnan(m[3]));
-  EXPECT_EQ(str(app("map_values", {col("s"), slit("x"), slit("ex"), slit("?")}), vs, 3),
+  EXPECT_EQ(str(app("map_values", {col("s"), slit("x"), slit("ex"), slit("?")}),
+                vs, 3),
             (std::vector<std::string>{"?", "ex", "?"}));
 }
 
 TEST(Functions, Strings) {
   ConstantStore cs;
   ValueStore vs(cs);
-  vs.put("s", Tensor::strings(2, 1, {"\xCE\xA3\xCE\x99\xCE\xA3\xCE\xA5\xCE\xA6\xCE\x9F\xCE\xA3", "  a b  "}));
+  vs.put("s", Tensor::strings(
+                  2, 1,
+                  {"\xCE\xA3\xCE\x99\xCE\xA3\xCE\xA5\xCE\xA6\xCE\x9F\xCE\xA3",
+                   "  a b  "}));
   // Greek final sigma: ΣΙΣΥΦΟΣ lowers to σισυφος with ς last.
   EXPECT_EQ(str(app("lower", {col("s")}), vs, 2)[0],
             "\xCF\x83\xCE\xB9\xCF\x83\xCF\x85\xCF\x86\xCE\xBF\xCF\x82");

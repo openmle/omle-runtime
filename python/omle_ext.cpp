@@ -140,7 +140,8 @@ PYBIND11_MODULE(omle_ext, m) {
   // ------------------------------------------------------------------
   // Errors
   // ------------------------------------------------------------------
-  m.def("format_version", []() -> std::string { return omle_format_version(); });
+  m.def("format_version",
+        []() -> std::string { return omle_format_version(); });
 
   m.def("last_error", []() -> std::string {
     const char* e = omle_last_error();

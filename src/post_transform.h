@@ -51,16 +51,12 @@ inline void apply_post_transform(T* OMLE_RESTRICT scores, int n_samples,
       break;
 
     case PostTransform::Probit:
-      for (int i = 0; i < total; ++i) {
-        T p = scores[i];
-        p = std::max(T(1e-7), std::min(T(1) - T(1e-7), p));
-        const T sign = p < T(0.5) ? T(-1) : T(1);
-        const T t = std::sqrt(T(-2) * std::log(std::min(p, T(1) - p)));
-        const T n = t - (T(2.515517) + T(0.802853) * t + T(0.010328) * t * t) /
-                            (T(1) + T(1.432788) * t + T(0.189269) * t * t +
-                             T(0.001308) * t * t * t);
-        scores[i] = sign * n;
-      }
+      // The inverse of the probit link: the standard normal CDF,
+      // erfc(-x / sqrt(2)) / 2.
+      for (int i = 0; i < total; ++i)
+        scores[i] =
+            static_cast<T>(0.5 * std::erfc(-static_cast<double>(scores[i]) *
+                                           0.70710678118654752440));
       break;
 
     case PostTransform::CLogLog:
@@ -70,7 +66,8 @@ inline void apply_post_transform(T* OMLE_RESTRICT scores, int n_samples,
 
     case PostTransform::Cauchit:
       for (int i = 0; i < total; ++i)
-        scores[i] = T(0.5) + std::atan(scores[i]) * T(0.318309886);
+        scores[i] = T(0.5) +
+                    std::atan(scores[i]) * T(0.31830988618379067154);  // 1 / pi
       break;
 
     case PostTransform::LogLog:

@@ -1,10 +1,8 @@
 #include "graph_loader.h"
 
-#include "omle_format_version.h"
-
 #include <algorithm>
-#include <functional>
 #include <cstdio>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -25,6 +23,7 @@
 #include "nodes/tree_ensemble_node.h"
 #include "omle.pb.h"
 #include "omle/status.h"
+#include "omle_format_version.h"
 #include "operator_registry.h"
 #include "thread_pool.h"
 

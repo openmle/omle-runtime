@@ -1,4 +1,3 @@
-#include "omle_format_version.h"
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -9,6 +8,7 @@
 #include "omle.pb.h"
 #include "omle/c_api.h"
 #include "omle/runtime.h"
+#include "omle_format_version.h"
 
 namespace P = omle;        // proto types
 using namespace omle::rt;  // public API: Model, Session, Tensor, LoadOptions
@@ -870,7 +870,8 @@ TEST(FormatVersion, SupportedVersionLoadsWithoutWarnings) {
 
 TEST(FormatVersion, PassingVerificationSilencesAVersionMismatch) {
   // The model proves itself, so the declared version stops mattering.
-  for (const std::string& v : {kNewerMinor, kNewerMajor, std::string("99.9.9")}) {
+  for (const std::string& v :
+       {kNewerMinor, kNewerMajor, std::string("99.9.9")}) {
     P::OMLEModel proto;
     proto.mutable_metadata()->set_format_version(v);
     add_version_stump(proto);
@@ -883,7 +884,8 @@ TEST(FormatVersion, PassingVerificationSilencesAVersionMismatch) {
 }
 
 TEST(FormatVersion, UnsupportedVersionWarnsWhenNothingProvesTheModel) {
-  for (const std::string& v : {kNewerMinor, kNewerMajor, std::string("99.1.0")}) {
+  for (const std::string& v :
+       {kNewerMinor, kNewerMajor, std::string("99.1.0")}) {
     P::OMLEModel proto;
     proto.mutable_metadata()->set_format_version(v);
     add_version_stump(proto);  // no verification cases

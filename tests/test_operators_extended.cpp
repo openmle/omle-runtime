@@ -360,21 +360,38 @@ TEST_F(OpTest, QuantileTransformer_Uniform) {
   EXPECT_NEAR(vs.get("y").at(2, 0), 1.0f, 1e-4f);
 }
 
-TEST_F(OpTest, PolynomialFeatures_Degree2_NoBias) {
-  // 2 features [a,b], degree 2, no bias → [a, b, a^2, ab, b^2]
-  auto vs = make_vs();
-  vs.put("x", Tf(1, 2, {2.0f, 3.0f}));
-  exec_n(vs, 1, "omle.feature", "PolynomialFeatures", {"x"}, {"y"},
-         {{"max_degree", aint({2})}, {"include_bias", abool(false)}});
-  const auto& y = vs.get("y");
-  // Expected: 2, 3, 4, 6, 9
-  std::vector<float> got;
-  for (int c = 0; c < y.n_cols; ++c) got.push_back(y.at(0, c));
-  std::sort(got.begin(), got.end());
-  std::vector<float> exp = {2.0f, 3.0f, 4.0f, 6.0f, 9.0f};
-  std::sort(exp.begin(), exp.end());
-  ASSERT_EQ(got.size(), exp.size());
-  for (size_t i = 0; i < got.size(); ++i) EXPECT_NEAR(got[i], exp[i], 1e-4f);
+// Without powers: scikit-learn's terms in scikit-learn's order, the constant
+// once. Expected values are sklearn's PolynomialFeatures on [2, 3, 5].
+TEST_F(OpTest, PolynomialFeatures_ScikitLearnOrder) {
+  struct Case {
+    int min_degree, max_degree;
+    bool include_bias, interaction_only;
+    std::vector<float> expected;
+  };
+  const std::vector<Case> cases = {
+      {0, 2, true, false, {1, 2, 3, 5, 4, 6, 10, 9, 15, 25}},  // min 0: one 1
+      {1, 2, true, false, {1, 2, 3, 5, 4, 6, 10, 9, 15, 25}},
+      {1,
+       3,
+       false,
+       false,
+       {2, 3, 5, 4, 6, 10, 9, 15, 25, 8, 12, 20, 18, 30, 50, 27, 45, 75, 125}},
+      {2, 3, true, true, {1, 6, 10, 15, 30}},
+      {2, 2, true, false, {1, 4, 6, 10, 9, 15, 25}},
+  };
+  for (const auto& c : cases) {
+    auto vs = make_vs();
+    vs.put("x", Tf(1, 3, {2.0f, 3.0f, 5.0f}));
+    exec_n(vs, 1, "omle.feature", "PolynomialFeatures", {"x"}, {"y"},
+           {{"min_degree", aint({c.min_degree})},
+            {"max_degree", aint({c.max_degree})},
+            {"include_bias", abool(c.include_bias)},
+            {"interaction_only", abool(c.interaction_only)}});
+    const auto& y = vs.get("y");
+    ASSERT_EQ(y.n_cols, static_cast<int>(c.expected.size()));
+    for (int k = 0; k < y.n_cols; ++k)
+      EXPECT_FLOAT_EQ(y.at(0, k), c.expected[k]) << "column " << k;
+  }
 }
 
 TEST_F(OpTest, Bucketizer) {
@@ -1190,7 +1207,9 @@ TEST_F(OpTest, RegexTokenizerUnicodeWordRuns) {
 TEST_F(OpTest, Lowercase_FinalSigma) {
   auto vs = make_vs();
   // ΣΑΣ Σ 'ΑΣ'. -- final where a word ends, case-ignorable ' and . skipped.
-  vs.put("x", Tensor::strings(1, 1, {"\xCE\xA3\xCE\x91\xCE\xA3 \xCE\xA3 '\xCE\x91\xCE\xA3'."}));
+  vs.put("x",
+         Tensor::strings(
+             1, 1, {"\xCE\xA3\xCE\x91\xCE\xA3 \xCE\xA3 '\xCE\x91\xCE\xA3'."}));
   exec_n(vs, 1, "omle.text", "Lowercase", {"x"}, {"y"});
   EXPECT_EQ(vs.get("y").str_at(0, 0),
             "\xCF\x83\xCE\xB1\xCF\x82 \xCF\x83 '\xCE\xB1\xCF\x82'.");
@@ -1216,20 +1235,23 @@ TEST_F(OpTest, KernelPCA_CosineAndPrecomputed) {
   auto vs = make_vs();
   vs.put("x", Tf(1, 2, {0.0f, 2.0f}));
   exec_n(vs, 1, "omle.feature", "KernelPCA", {"x"}, {"y"},
-         {{"fit_samples", atensor("fit")}, {"dual_components", atensor("dual")},
+         {{"fit_samples", atensor("fit")},
+          {"dual_components", atensor("dual")},
           {"kernel", astr("cosine")}});
   EXPECT_NEAR(vs.get("y").get(0, 0), 0.0, 1e-7);
   EXPECT_NEAR(vs.get("y").get(0, 1), std::sqrt(0.5), 1e-7);
   vs.put("k", Tf(1, 2, {0.25f, 0.75f}));
-  exec_n(vs, 1, "omle.feature", "KernelPCA", {"k"}, {"p"},
-         {{"dual_components", atensor("dual")}, {"kernel", astr("precomputed")}});
+  exec_n(
+      vs, 1, "omle.feature", "KernelPCA", {"k"}, {"p"},
+      {{"dual_components", atensor("dual")}, {"kernel", astr("precomputed")}});
   EXPECT_FLOAT_EQ(vs.get("p").get(0, 1), 0.75f);
   OperatorNode node;
   node.domain = "omle.feature";
   node.op = "KernelPCA";
   node.in_names = {"x"};
   node.out_names = {"q"};
-  node.attrs = {{"fit_samples", atensor("fit")}, {"dual_components", atensor("dual")},
+  node.attrs = {{"fit_samples", atensor("fit")},
+                {"dual_components", atensor("dual")},
                 {"kernel", astr("laplacian")}};
   EXPECT_FALSE(node.execute(vs, 1).ok());
 }
@@ -1239,9 +1261,12 @@ TEST_F(OpTest, Discretizer_IntervalsPerColumnAndOutputPerInput) {
   vs.put("a", Tf(2, 1, {0.5f, kNaN}));
   vs.put("b", Tf(2, 1, {0.5f, 9.0f}));
   exec_n(vs, 2, "omle.feature", "Discretizer", {"a", "b"}, {"ya", "yb"},
-         {{"bin_left", afloats({0, 1, 0})}, {"bin_right", afloats({1, 2, 5})},
-          {"bin_values", afloats({10, 20, 30})}, {"bin_offsets", aint({0, 2, 3})},
-          {"default_value", aflt(-1)}, {"map_missing_to", aflt(-9)}});
+         {{"bin_left", afloats({0, 1, 0})},
+          {"bin_right", afloats({1, 2, 5})},
+          {"bin_values", afloats({10, 20, 30})},
+          {"bin_offsets", aint({0, 2, 3})},
+          {"default_value", aflt(-1)},
+          {"map_missing_to", aflt(-9)}});
   EXPECT_FLOAT_EQ(vs.get("ya").get(0, 0), 10.0f);
   EXPECT_FLOAT_EQ(vs.get("ya").get(1, 0), -9.0f);
   EXPECT_FLOAT_EQ(vs.get("yb").get(0, 0), 30.0f);
