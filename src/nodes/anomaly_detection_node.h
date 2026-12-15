@@ -34,6 +34,10 @@ struct IsolationTree {
   std::vector<int> children_offset;  // per node: index into children_index
   std::vector<int> children_count;
   std::vector<double> leaf_value;
+  // Thresholds stored as float32: the framework compared float32 features
+  // (scikit-learn casts X to float32), so features are rounded before the
+  // comparison, as TreeEnsembleNode does.
+  bool compare_f32 = false;
 };
 
 // Scores anomaly-detection models. Output is always float64.

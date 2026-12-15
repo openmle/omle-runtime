@@ -24,6 +24,12 @@ struct SVMNode::Impl {
   virtual double platt_b(int idx) const noexcept { return 0.0; }
   virtual void compute(const void* features, int n_rows,
                        void* output) const = 0;
+  // A one-vs-one kernel SVM over K > 2 classes: K, else 0.
+  virtual int ovo_classes() const noexcept { return 0; }
+  // Its labels (libsvm's vote) and, per class, the probability (Platt) or
+  // scikit-learn's one-vs-rest decision function.
+  virtual void compute_ovo(const void* features, int n_rows, void* scores,
+                           int64_t* labels) const {}
   virtual ~Impl() = default;
 };
 
@@ -189,34 +195,39 @@ static void multiclass_probability(int K, const double* r_flat, double* p) {
   }
 }
 
-// Multiclass OVO Platt-scaled probability prediction.
-// Uses n_support to determine SV ranges per class.
+// One-vs-one over K classes, as libsvm and scikit-learn's SVC compute it.
+// The pairwise decision d(i, j) of classes i < j uses the support vectors of
+// both and dual_coef[j-1] for class i's, dual_coef[i] for class j's.
+//   labels: libsvm's vote (d > 0 votes for i, else j), a tie to the smaller
+//           class, which is what SVC.predict returns;
+//   scores: with Platt parameters the class probabilities (Wu, Lin & Weng's
+//           pairwise coupling); without, scikit-learn's one-vs-rest
+//           decision_function: the votes (d >= 0 for i) plus
+//           s / (3 (|s| + 1)), s each class's summed confidence.
 template <typename T>
-static void predict_kernel_svm_multiclass(
-    const SVMModelT<T>& m, const T* features, int n_samples,
-    T* output)  // [n_samples, K] class probabilities
-{
+static void predict_kernel_svm_ovo(const SVMModelT<T>& m, const T* features,
+                                   int n_samples, T* output, int64_t* labels) {
   const int K = static_cast<int>(m.n_support.size());
   const int nsv = m.n_sv;
   const int nf = m.n_features;
+  const bool platt = !m.prob_a.empty();
 
-  // Precompute sv_start[c] = first SV index for class c
   std::vector<int> sv_start(K + 1, 0);
   for (int c = 0; c < K; ++c) sv_start[c + 1] = sv_start[c] + m.n_support[c];
 
   std::vector<T> krow(nsv);
   std::vector<double> r_flat(static_cast<std::size_t>(K) * K, 0.0);
-  std::vector<double> p(K);
+  std::vector<double> p(K), votes(K), ovr_votes(K), conf(K);
 
   for (int s = 0; s < n_samples; ++s) {
     compute_kernel_row<T>(m, features + s * nf, krow);
+    std::fill(votes.begin(), votes.end(), 0.0);
+    std::fill(ovr_votes.begin(), ovr_votes.end(), 0.0);
+    std::fill(conf.begin(), conf.end(), 0.0);
 
-    // Compute K*(K-1)/2 pairwise decision values and Platt probs
     int pair_idx = 0;
     for (int ci = 0; ci < K; ++ci) {
       for (int cj = ci + 1; cj < K; ++cj) {
-        // d = sum_{sv in ci} dc[cj-1][sv] * K(x,sv)
-        //   + sum_{sv in cj} dc[ci][sv] * K(x,sv) + intercept
         T d = pair_idx < (int)m.intercept.size() ? m.intercept[pair_idx] : T(0);
         const T* dc_ci =
             m.dual_coefficients.data() + (cj - 1) * nsv + sv_start[ci];
@@ -225,20 +236,34 @@ static void predict_kernel_svm_multiclass(
           d += dc_ci[k] * krow[sv_start[ci] + k];
         for (int k = 0; k < m.n_support[cj]; ++k)
           d += dc_cj[k] * krow[sv_start[cj] + k];
+        const double dd = static_cast<double>(d);
 
-        // r[ci][cj] = sigmoid_predict(d, probA[pair], probB[pair])
-        double rij = pair_idx < (int)m.prob_a.size()
-                         ? static_cast<double>(platt_sigmoid<T>(
-                               d, m.prob_a[pair_idx], m.prob_b[pair_idx]))
-                         : (d > 0 ? 1.0 : 0.0);
-        rij = std::min(std::max(rij, 1e-7), 1.0 - 1e-7);
-        r_flat[ci * K + cj] = rij;
-        r_flat[cj * K + ci] = 1.0 - rij;
+        votes[dd > 0.0 ? ci : cj] += 1.0;
+        ovr_votes[dd < 0.0 ? cj : ci] += 1.0;
+        conf[ci] += dd;
+        conf[cj] -= dd;
+        if (platt) {
+          double rij = static_cast<double>(
+              platt_sigmoid<T>(d, m.prob_a[pair_idx], m.prob_b[pair_idx]));
+          rij = std::min(std::max(rij, 1e-7), 1.0 - 1e-7);
+          r_flat[ci * K + cj] = rij;
+          r_flat[cj * K + ci] = 1.0 - rij;
+        }
         ++pair_idx;
       }
     }
-    multiclass_probability(K, r_flat.data(), p.data());
-    for (int c = 0; c < K; ++c) output[s * K + c] = static_cast<T>(p[c]);
+    int best = 0;
+    for (int c = 1; c < K; ++c)
+      if (votes[c] > votes[best]) best = c;
+    labels[s] = best;
+    if (platt) {
+      multiclass_probability(K, r_flat.data(), p.data());
+      for (int c = 0; c < K; ++c) output[s * K + c] = static_cast<T>(p[c]);
+    } else {
+      for (int c = 0; c < K; ++c)
+        output[s * K + c] = static_cast<T>(
+            ovr_votes[c] + conf[c] / (3.0 * (std::fabs(conf[c]) + 1.0)));
+    }
   }
 }
 
@@ -271,6 +296,16 @@ struct SVMImplT final : SVMNode::Impl {
   int n_features() const noexcept override { return model.n_features; }
   int n_outputs() const noexcept override { return model.n_outputs; }
   bool has_platt() const noexcept override { return !model.prob_a.empty(); }
+  int ovo_classes() const noexcept override {
+    return model.kind == SVMKind::Kernel && model.n_support.size() > 2
+               ? static_cast<int>(model.n_support.size())
+               : 0;
+  }
+  void compute_ovo(const void* features, int n_rows, void* scores,
+                   int64_t* labels) const override {
+    predict_kernel_svm_ovo<T>(model, static_cast<const T*>(features), n_rows,
+                              static_cast<T*>(scores), labels);
+  }
   double platt_a(int idx) const noexcept override {
     return idx < (int)model.prob_a.size()
                ? static_cast<double>(model.prob_a[idx])
@@ -295,9 +330,9 @@ struct SVMImplT final : SVMNode::Impl {
       predict_linear_svm<T>(model, features, n_rows, output);
       apply_post_transform(output, n_rows, model.n_outputs,
                            model.post_transform);
-    } else if (model.n_support.size() > 2 && !model.prob_a.empty()) {
-      // Multiclass OVO Platt: outputs class probabilities directly.
-      predict_kernel_svm_multiclass<T>(model, features, n_rows, output);
+    } else if (ovo_classes() > 0) {
+      std::vector<int64_t> labels(n_rows);
+      predict_kernel_svm_ovo<T>(model, features, n_rows, output, labels.data());
     } else {
       predict_kernel_svm<T>(model, features, n_rows, output);
       apply_post_transform(output, n_rows, model.n_outputs,
@@ -339,8 +374,7 @@ std::unique_ptr<SVMNode::Impl> make_svm_impl(
   // For multiclass OVO, n_outputs = K (number of classes); otherwise use
   // provided value.
   p->model.n_outputs =
-      (!p->model.n_support.empty() && p->model.n_support.size() > 2 &&
-       !p->model.prob_a.empty())
+      (kind == SVMKind::Kernel && p->model.n_support.size() > 2)
           ? static_cast<int>(p->model.n_support.size())
           : n_outputs;
   return p;
@@ -370,8 +404,7 @@ std::unique_ptr<SVMNode::Impl> make_svm_impl_f64(
   p->model.prob_b = std::move(prob_b);
   p->model.n_support = std::move(n_support);
   p->model.n_outputs =
-      (!p->model.n_support.empty() && p->model.n_support.size() > 2 &&
-       !p->model.prob_a.empty())
+      (kind == SVMKind::Kernel && p->model.n_support.size() > 2)
           ? static_cast<int>(p->model.n_support.size())
           : n_outputs;
   return p;
@@ -418,6 +451,21 @@ omle::rt::Status SVMNode::execute(ValueStore& vs, int n_rows) const {
 
   const int n_out = impl_->n_outputs();
   const bool f64 = (dt == omle::rt::DataType::Float64);
+  if (const int K = impl_->ovo_classes(); K > 0) {
+    // One-vs-one: the label is the vote, which the probabilities need not
+    // agree with (as in scikit-learn).
+    omle::rt::Tensor scores = omle::rt::Tensor::dense(dt, n_rows, K);
+    omle::rt::Tensor pred =
+        omle::rt::Tensor::dense(omle::rt::DataType::Int64, n_rows, 1);
+    with_width(f64, [&](auto tag) {
+      using T = decltype(tag);
+      impl_->compute_ovo((const void*)data_w<T>(features), n_rows,
+                         (void*)data_w<T>(scores), pred.i64_ptr());
+    });
+    vs.put(out_names[0], std::move(pred));
+    if (out_names.size() > 1) vs.put(out_names[1], std::move(scores));
+    return {};
+  }
   omle::rt::Tensor scores = omle::rt::Tensor::dense(dt, n_rows, n_out);
   with_width(f64, [&](auto tag) {
     using T = decltype(tag);

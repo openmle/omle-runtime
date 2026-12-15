@@ -32,6 +32,12 @@ class ClusteringNode final : public GraphNode {
   explicit ClusteringNode(std::unique_ptr<Impl> impl);
   ~ClusteringNode();
   omle::rt::Status execute(ValueStore& vs, int n_rows) const override;
+  // Spark's mixture posterior: (e + weight * density) / sum (the spec's
+  // GaussianMixtureClustering.probability_epsilon). Unset: the softmax.
+  void set_probability_epsilon(double e);
+  // EIGEN_PSEUDO_INVERSE densities: per component, R [F, F] (row-major) and
+  // the log-density constant -0.5 * (F log(2 pi) + log pseudo-determinant).
+  void set_eigen(std::vector<double> root, std::vector<double> log_const);
 
  private:
   std::unique_ptr<Impl> impl_;

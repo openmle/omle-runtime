@@ -122,6 +122,7 @@ class OpTest : public ::testing::Test {
   AttrVal atensor(std::string name) {
     AttrVal a;
     a.tensor_name = std::move(name);
+    a.kind = AttrVal::Kind::Tensor;
     return a;
   }
 };

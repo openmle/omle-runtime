@@ -16,6 +16,7 @@ namespace {
 AttrVal tensor_attr(std::string name) {
   AttrVal a;
   a.tensor_name = std::move(name);
+  a.kind = AttrVal::Kind::Tensor;
   return a;
 }
 
@@ -362,6 +363,7 @@ TEST_F(KnnTest, Imputer) {
 
   AttrVal ft;
   ft.tensor_name = "train_x";
+  ft.kind = AttrVal::Kind::Tensor;
   exec_n(vs, 1, "omle.feature", "KNNImputer", {"q"}, {"y"},
          {{"train_features", ft}, {"n_neighbors", aint({2})}});
   // Nearest (ignoring col 1): row0 dist≈0.14, row1 dist≈1.27, row2 large
@@ -392,4 +394,85 @@ TEST_F(KnnTest, ImputerHandlesMultipleRows) {
   ASSERT_EQ(y.n_rows, 2);
   EXPECT_NEAR(y.at(0, 1), 5.0f, 1e-4f);  // nearest row0
   EXPECT_NEAR(y.at(1, 1), 1.0f, 1e-4f);  // nearest row2
+}
+
+// ---- OMLE 0.2: the spec's attribute names, more metrics, several targets ----
+
+TEST_F(KnnTest, SpecTaskTypeAndMinkowskiParameter) {
+  // 2-D points; with p = 1 (manhattan) the nearest point to (0, 0) is
+  // (1.0, 1.0) at 2.0, not (0, 1.9) at 1.9 ... with p = 3 it is the other way.
+  put_const("m_X", 2, 2, {0.0f, 1.9f, 1.0f, 1.0f});
+  put_const("m_y", 2, 1, {10.0f, 20.0f});
+  put_const("m_p", 1, 1, {1.0f});
+  auto vs = make_vs();
+  vs.put("q", Tf(1, 2, {0.0f, 0.0f}));
+  AttributeMap a = {{"train_features", tensor_attr("m_X")},
+                    {"train_targets", tensor_attr("m_y")},
+                    {"task_type", astr("regression")},
+                    {"metric", astr("minkowski")},
+                    {"n_neighbors", aint({1})},
+                    {"neighbor_mode", astr("k_neighbors")}};
+  a["metric_param_names"] = astrs({"p"});
+  a["metric_param_values"] = tensor_attr("m_p");
+  exec_n(vs, 1, "omle.ml", "KNN", {"q"}, {"y"}, a);
+  EXPECT_FLOAT_EQ(vs.get("y").at(0, 0), 10.0f);  // manhattan: 1.9 < 2.0
+  put_const("m_p", 1, 1, {3.0f});
+  exec_n(vs, 1, "omle.ml", "KNN", {"q"}, {"y3"}, a);
+  EXPECT_FLOAT_EQ(vs.get("y3").at(0, 0), 20.0f);  // p = 3: 1.26 < 1.9
+}
+
+TEST_F(KnnTest, ChebyshevAndSeveralTargets) {
+  put_const("c_X", 3, 2, {0.0f, 3.0f, 2.0f, 2.0f, 5.0f, 5.0f});
+  put_const("c_y", 3, 2, {1.0f, 10.0f, 2.0f, 20.0f, 3.0f, 30.0f});
+  auto vs = make_vs();
+  vs.put("q", Tf(1, 2, {0.0f, 0.0f}));
+  AttributeMap a = {{"train_features", tensor_attr("c_X")},
+                    {"train_targets", tensor_attr("c_y")},
+                    {"task_type", astr("regression")},
+                    {"metric", astr("chebyshev")},
+                    {"n_neighbors", aint({1})}};
+  exec_n(vs, 1, "omle.ml", "KNN", {"q"}, {"y"}, a);
+  // chebyshev: max(|0|, |3|) = 3 vs max(2, 2) = 2: the second point.
+  EXPECT_FLOAT_EQ(vs.get("y").at(0, 0), 2.0f);
+  EXPECT_FLOAT_EQ(vs.get("y").at(0, 1), 20.0f);
+}
+
+TEST_F(KnnTest, DistanceWeightsAnExactMatchAlone) {
+  // scikit-learn: a neighbour at distance 0 takes all the weight.
+  put_training("z", {0.0f, 1.0f, 2.0f}, {5.0f, 100.0f, 100.0f});
+  auto vs = make_vs();
+  vs.put("q", Tf(1, 1, {0.0f}));
+  auto a = knn_attrs("z", 3, "regression");
+  a["weights"] = astr("distance");
+  exec_n(vs, 1, "omle.ml", "KNN", {"q"}, {"y"}, a);
+  EXPECT_FLOAT_EQ(vs.get("y").at(0, 0), 5.0f);
+}
+
+TEST_F(KnnTest, AnUnsupportedMetricIsAnError) {
+  put_training("u", {0.0f, 1.0f}, {0.0f, 1.0f});
+  auto vs = make_vs();
+  vs.put("q", Tf(1, 1, {0.0f}));
+  auto a = knn_attrs("u", 1, "regression");
+  a["metric"] = astr("mahalanobis");
+  EXPECT_FALSE(try_exec(vs, 1, "KNN", {"q"}, {"y"}, a).ok());
+}
+
+TEST_F(KnnTest, EmptyRadiusDefaultValue) {
+  put_training("r", {0.0f, 1.0f}, {3.0f, 4.0f});
+  auto vs = make_vs();
+  vs.put("q", Tf(1, 1, {10.0f}));
+  put_const("r_default", 1, 1, {-7.0f});
+  auto a = knn_attrs("r", 1, "regression");
+  a.erase("n_neighbors");
+  a["neighbor_mode"] = astr("radius");
+  AttrVal radius;
+  radius.kind = AttrVal::Kind::Float;
+  radius.f = 0.5;
+  a["radius"] = radius;
+  EXPECT_FALSE(try_exec(vs, 1, "KNN", {"q"}, {"y"}, a)
+                   .ok());  // the default policy: error
+  a["empty_neighbor_policy"] = astr("default_value");
+  a["default_target"] = tensor_attr("r_default");
+  exec_n(vs, 1, "omle.ml", "KNN", {"q"}, {"y"}, a);
+  EXPECT_FLOAT_EQ(vs.get("y").at(0, 0), -7.0f);
 }

@@ -49,6 +49,13 @@ omle::rt::StatusOr<std::vector<double>> eval_expr(const Expr& expr,
                                                   const ValueStore& vs,
                                                   int n_rows);
 
+// True when the expression yields strings (a string literal or column, or a
+// string function such as concat); evaluate those with eval_string_expr.
+bool is_string_expr(const Expr& expr, const ValueStore& vs);
+
+omle::rt::StatusOr<std::vector<std::string>> eval_string_expr(
+    const Expr& expr, const ValueStore& vs, int n_rows);
+
 inline omle::rt::StatusOr<std::vector<double>> eval_expr(const ExprPtr& ep,
                                                          const ValueStore& vs,
                                                          int n_rows) {

@@ -41,7 +41,7 @@ import sys
 import warnings
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Dict, List, Union
+from typing import Dict, List, Optional, Union
 
 import numpy as np
 
@@ -97,6 +97,10 @@ except ImportError as _e:
         "(omle_runtime, protobuf, Abseil) is not on the loader's search path; "
         "on Windows point OMLE_RUNTIME_DLL_PATH at the directory holding them."
     ) from _e
+
+#: The OMLE format version this runtime reads ("MAJOR.MINOR.PATCH"), taken from
+#: the header of omle.proto when the native library was built.
+FORMAT_VERSION: str = _ext.format_version()
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +196,32 @@ def _dict_to_array(d: dict, output_specs: List[OutputSpec]) -> np.ndarray:
     return np.concatenate(cols, axis=1) if len(cols) > 1 else cols[0]
 
 
+def _align_frame(X, inputs):
+    """Reorder a DataFrame's columns to match the model's named inputs.
+
+    A numeric DataFrame becomes a matrix by position, which used to be fed to
+    a model with several named inputs as-is: a frame whose columns came in a
+    different order than the model's inputs silently predicted from the wrong
+    columns. A frame holding every input name is reordered to the inputs'
+    order; one missing an input raises. Anything else passes through.
+    """
+    try:
+        import pandas as pd
+    except ImportError:
+        return X
+    if not isinstance(X, pd.DataFrame) or len(inputs) < 2:
+        return X
+    names = [s.name for s in inputs]
+    if list(X.columns) == names:
+        return X
+    missing = [n for n in names if n not in X.columns]
+    if missing:
+        raise ValueError(
+            f"DataFrame is missing model input column(s) {missing}; "
+            f"the model's inputs are {names}")
+    return X[names]
+
+
 def _df_has_strings(df) -> bool:
     """Return True if any column of df has a string/object dtype."""
     try:
@@ -252,23 +282,40 @@ def _prepare_col_data(df, col_str_mask=None):
 
 
 def _session_run_array(session_ptr: int, arr: np.ndarray,
-                       output_specs: List[OutputSpec], input_name: str) -> np.ndarray:
-    """Session run with a single dense numpy input array.
+                       output_specs: List[OutputSpec], input_name: str,
+                       inputs: "Optional[List[InputSpec]]" = None) -> np.ndarray:
+    """Session run with a dense numpy input array.
 
     Binds float64 input as float64. Forcing float32 here would make a Session
     score differently from Model.predict on the same array, since that path
     now carries the caller's width through.
+
+    A model with several named inputs gets one tensor per input, sliced from
+    the array by each input's width, as Model.predict does. Binding the whole
+    array under the first input's name left the others unbound, and every such
+    model failed with "missing input".
     """
-    if arr.dtype == np.float64:
-        t_ptr = _ext.tensor_create_f64(arr.shape[0], arr.shape[1], arr)
+    if inputs and len(inputs) > 1:
+        widths = [s.shape[1] if len(s.shape) >= 2 and s.shape[1] > 0 else 1 for s in inputs]
+        bounds = np.cumsum([0] + widths)
+        parts = [(s.name, np.ascontiguousarray(arr[:, bounds[i]:bounds[i + 1]]))
+                 for i, s in enumerate(inputs)]
     else:
-        t_ptr = _ext.tensor_create_f32(arr.shape[0], arr.shape[1], arr)
+        parts = [(input_name, arr)]
+    ptrs = []
     try:
         _ext.session_clear_inputs(session_ptr)
-        _ext.session_bind_input(session_ptr, input_name, t_ptr)
+        for name, a in parts:
+            if a.dtype == np.float64:
+                t_ptr = _ext.tensor_create_f64(a.shape[0], a.shape[1], a)
+            else:
+                t_ptr = _ext.tensor_create_f32(a.shape[0], a.shape[1], a)
+            ptrs.append(t_ptr)
+            _ext.session_bind_input(session_ptr, name, t_ptr)
         _ext.session_run(session_ptr)
     finally:
-        _ext.free_tensor(t_ptr)
+        for t_ptr in ptrs:
+            _ext.free_tensor(t_ptr)
     cols = [_ext.tensor_read(_ext.session_get_output(session_ptr, s.name))
             for s in output_specs]
     return np.concatenate(cols, axis=1) if len(cols) > 1 else cols[0]
@@ -557,6 +604,41 @@ class Model:
         """Set estimator parameters (no-op)."""
         return self
 
+    def __sklearn_is_fitted__(self) -> bool:
+        """Always fitted: the model was trained before it was exported."""
+        return True
+
+    def __sklearn_tags__(self):
+        """Estimator tags for scikit-learn >= 1.6.
+
+        Since 1.6, sklearn reads every estimator's tags through this method —
+        ``Pipeline`` does so on construction of its fit path — and an object
+        without it fails with "'Model' object has no attribute
+        '__sklearn_tags__'". The usual way to get it is inheriting from
+        ``BaseEstimator``; defining it here instead keeps scikit-learn an
+        optional dependency. It is imported only when sklearn itself asks, so
+        sklearn is necessarily installed by then. Older sklearn never calls it.
+        """
+        from sklearn.utils import ClassifierTags, InputTags, Tags, TargetTags
+
+        # A probability output identifies a classifier. A prediction output
+        # alone could be a regressor or a clusterer, so the type is left unset
+        # rather than guessed.
+        is_classifier = any(o.role == OutputRole.Probability for o in self._outputs)
+        return Tags(
+            estimator_type="classifier" if is_classifier else None,
+            # fit() is a no-op that ignores y.
+            target_tags=TargetTags(required=False),
+            classifier_tags=ClassifierTags() if is_classifier else None,
+            # Pre-trained: usable without calling fit().
+            requires_fit=False,
+            # predict() takes numpy arrays, scipy sparse matrices and pandas
+            # DataFrames with string (categorical) columns, and passes NaN to
+            # the model as a missing value rather than rejecting it.
+            input_tags=InputTags(sparse=True, categorical=True, string=True,
+                                 allow_nan=True),
+        )
+
     # ------------------------------------------------------------------
     # Inference
     # ------------------------------------------------------------------
@@ -594,6 +676,11 @@ class Model:
             Shape ``(n_samples,)`` for single-output models,
             ``(n_samples, n_outputs)`` for multi-output models.
         """
+        if self._is_string_matrix(X):
+            pred_specs = self._pred_specs()
+            result = _ext.model_predict(self._ptr, {self._inputs[0].name: X},
+                                        [s.name for s in pred_specs])
+            return _maybe_squeeze(_dict_to_array(result, pred_specs), True, 1)
         try:
             import pandas as pd
             if isinstance(X, pd.DataFrame) and _df_has_strings(X):
@@ -604,9 +691,16 @@ class Model:
                 return _maybe_squeeze(_dict_to_array(result, pred_specs), True, 1)
         except ImportError:
             pass
-        arr = _coerce(X, self.n_features_in_)
+        arr = _coerce(_align_frame(X, self._inputs), self.n_features_in_)
         pred_specs = self._pred_specs()
         return _maybe_squeeze(self._predict_raw(arr, pred_specs), True, 1)
+
+    def _is_string_matrix(self, X) -> bool:
+        """A numpy array of str for a model with one input: a per-row list of
+        tokens or items (padded with "") when 2-D, one string per row when 1-D.
+        It goes in as one string tensor, which the column path cannot carry."""
+        return (isinstance(X, np.ndarray) and X.dtype == object and X.ndim in (1, 2)
+                and len(self._inputs) == 1)
 
     def _pred_specs(self) -> "List[OutputSpec]":
         """Return output specs for prediction (y_pred / role=Prediction)."""
@@ -646,7 +740,7 @@ class Model:
                 return r if r.ndim == 2 else r[:, np.newaxis]
         except ImportError:
             pass
-        arr = _coerce(X, self.n_features_in_)
+        arr = _coerce(_align_frame(X, self._inputs), self.n_features_in_)
         prob_specs = self._prob_specs()
         result = self._predict_raw(arr, prob_specs)
         return result if result.ndim == 2 else result[:, np.newaxis]
@@ -822,12 +916,12 @@ class Session:
                 return _maybe_squeeze(result, True, self._model.num_outputs)
         except ImportError:
             pass
-        arr = _coerce(X, self._model.n_features_in_)
+        arr = _coerce(_align_frame(X, self._model._inputs), self._model.n_features_in_)
         if self._fast_path:
             return _maybe_squeeze(self._fast_predict(arr), True, self._model.num_outputs)
         in_name = self._model.inputs[0].name if self._model.inputs else "input"
         pred_specs = self._model._pred_specs()
-        result = _session_run_array(self._ptr, arr, pred_specs, in_name)
+        result = _session_run_array(self._ptr, arr, pred_specs, in_name, self._model._inputs)
         return _maybe_squeeze(result, True, self._model.num_outputs)
 
     def predict_proba(
@@ -863,10 +957,10 @@ class Session:
                     return result if result.ndim == 2 else result[:, np.newaxis]
         except ImportError:
             pass
-        arr = _coerce(X, self._model.n_features_in_)
+        arr = _coerce(_align_frame(X, self._model._inputs), self._model.n_features_in_)
         in_name = self._model.inputs[0].name if self._model.inputs else "input"
         prob_specs = self._model._prob_specs()
-        result = _session_run_array(self._ptr, arr, prob_specs, in_name)
+        result = _session_run_array(self._ptr, arr, prob_specs, in_name, self._model._inputs)
         return result if result.ndim == 2 else result[:, np.newaxis]
 
     def run(
@@ -901,9 +995,10 @@ class Session:
                 return t
         except ImportError:
             pass
-        arr     = _coerce(X, self._model.n_features_in_)
+        arr     = _coerce(_align_frame(X, self._model._inputs), self._model.n_features_in_)
         in_name = self._model.inputs[0].name if self._model.inputs else "input"
-        result  = _session_run_array(self._ptr, arr, self._model.outputs, in_name)
+        result  = _session_run_array(self._ptr, arr, self._model.outputs, in_name,
+                                      self._model._inputs)
         result  = _maybe_squeeze(result, squeeze, self._model.num_outputs)
         name    = self._model.outputs[0].name if self._model.outputs else "output"
         t = object.__new__(Tensor)
@@ -942,6 +1037,7 @@ def load_bytes(data: bytes, *, n_threads: int = 1, min_parallel_rows: int = 64) 
 
 
 __all__ = [
+    "FORMAT_VERSION",
     "Tensor",
     "Model",
     "Session",

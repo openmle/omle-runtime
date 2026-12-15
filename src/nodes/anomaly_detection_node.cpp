@@ -165,7 +165,8 @@ double AnomalyDetectionNode::Impl::score_one(const double* x) const {
         while (node >= 0 && node < static_cast<int>(t.is_leaf.size()) &&
                !t.is_leaf[node]) {
           const int f = t.split_feature[node];
-          const double v = (f >= 0 && f < n_features) ? x[f] : 0.0;
+          double v = (f >= 0 && f < n_features) ? x[f] : 0.0;
+          if (t.compare_f32) v = static_cast<double>(static_cast<float>(v));
           const bool go_left = v <= t.split_threshold[node];
           const int off = t.children_offset[node];
           if (t.children_count[node] < 2 || off < 0 ||

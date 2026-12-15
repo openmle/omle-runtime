@@ -27,9 +27,11 @@ builds from source, which needs the native toolchain below.
 <dependency>
   <groupId>io.github.openmle</groupId>
   <artifactId>omle-runtime</artifactId>
-  <version>0.5.1</version>
+  <version>0.5.3</version>
 </dependency>
 ```
+
+The Maven Central badge above shows the latest release.
 
 The published jar carries the native library for every supported platform at
 JNA's own resource paths, so JNA extracts the right one at load time — no
@@ -39,18 +41,9 @@ native toolchain, and no `-Djna.library.path`. A jar built locally with
 ### Spark and PySpark
 
 Provided by [omle-spark](https://github.com/openmle/omle-spark), a separate
-project that depends on this one:
-
-```scala
-libraryDependencies += "io.github.openmle" %% "omle-spark" % "0.5.0"
-```
-
-```bash
-pip install omle-spark
-```
-
-See that project's README for the Scala and PySpark APIs, the Maven spelling,
-and how the jars reach a Spark class-path.
+project that depends on this one. See its README for installation (sbt,
+Maven and pip), the Scala and PySpark APIs, and how the jars reach a Spark
+class-path.
 
 ---
 
@@ -343,6 +336,23 @@ omle_model_destroy(model);
 omle_free_tensor(input);
 ```
 
+Inputs of other types: `omle_tensor_create_f64` (float64, kept unrounded) and
+`omle_tensor_create_strings(n_rows, n_cols, strings)` (a string column, or a
+per-row list of tokens or items padded with `""`). Each output tensor has its
+own dtype (`omle_tensor_dtype`); read a STRING output cell by cell with
+`omle_tensor_string_at(tensor, row, col)`, since `omle_tensor_data` has no flat
+layout for strings.
+
+`omle_format_version()` returns the OMLE format version this build reads
+(`omle_runtime.FORMAT_VERSION` in Python, `Model.formatVersion()` in Java,
+where `model.warnings()` returns the loader's advisories). It isn't written in the runtime's
+sources: CMake reads it from the `// Format version:` line in the header of
+`omle.proto` when the runtime is built, so bumping the proto is the whole bump. A model declaring
+that format or an older minor of it loads without a warning, read with its
+original meaning (the loader rewrites what a later minor reads differently). A
+newer minor or another major loads with a warning unless its verification cases
+pass.
+
 Error codes: `OMLE_OK`, `OMLE_ERR_FILE_NOT_FOUND`, `OMLE_ERR_PARSE`, `OMLE_ERR_INVALID_GRAPH`, `OMLE_ERR_VERIFICATION_FAILED`, `OMLE_ERR_MISSING_INPUT`, `OMLE_ERR_OUTPUT_NOT_PRODUCED`, `OMLE_ERR_OUTPUT_NOT_FOUND`, `OMLE_ERR_UNKNOWN_OPERATOR`, `OMLE_ERR_INVALID_ARGUMENT`.
 
 ## Python API
@@ -363,7 +373,11 @@ session.run()
 result = session.get_output("score")
 ```
 
-Input arrays are automatically coerced to float32 C-contiguous layout. The GIL is released during inference.
+Each input is converted to the dtype its `InputSpec` declares (a float64 model
+computes in float64 whatever array it is given), and outputs come back in their
+own dtype. String inputs take `str` arrays; a per-row list of tokens or basket
+items (an input declared `[-1, -1]`) a 2-D `dtype=object` array padded with
+`""`. The GIL is released during inference.
 
 ## Java API
 
@@ -416,6 +430,16 @@ an unparseable model, or an invalid graph.
 For schema-driven input, `predictColumns(String[] names, int[] types, Object[] cols, int nRows)`
 feeds named columns directly, which suits models converted from a pipeline whose
 inputs are scalar columns rather than one assembled vector.
+
+`predictNamed(String[] names, Tensor[] tensors)` takes one tensor per input, of
+any type: `Tensor.ofFlat(double[], rows, cols)` keeps float64 values unrounded,
+and `Tensor.ofStringRows(String[][])` passes a per-row list of strings (tokens,
+basket items) padded with `""`, which the column API cannot carry.
+
+Outputs come back in their own dtype: `Output.getDouble` / `doubleData` at full
+width, `getString` / `stringData` / `rowStrings` for string outputs (a label, or
+the items an association-rules model recommends). `get` / `data` still return
+float32 and throw on a string output.
 
 ## CLI tools
 
@@ -485,6 +509,14 @@ cd java  && mvn test     # JUnit 5: loading, schema, tensors, sessions
 **Graph execution** — models are compiled into a static DAG of `GraphNode` objects sharing a `ValueStore` (name → tensor map). Each node reads its declared inputs and writes its outputs; no dynamic dispatch after load. Model types compose freely: any combination can be nested into a single graph via the `Composite` node type, which runs its sub-DAG in an isolated scope.
 
 **Thread model** — a fixed-size `ThreadPool` is created once at load time. `Model::predict` uses `parallel_for` to divide the batch across threads. `Session::run` always executes serially on the calling thread, making it suitable for per-request use in an already-concurrent server.
+
+**Precision** — precision is part of the model (the OMLE numeric precision rule). Inputs are converted to their declared dtype on the way in, constants are read at their declared width (a FLOAT64 constant is never narrowed), and each node computes at the width its type rule gives: float32 when every numeric input is float32, else float64 (a number computed from string inputs alone, such as a lookup by category, is float64). A step the source framework runs in float32 (Spark ALS's dot product, scikit-learn's tree comparisons) is expressed in the model, with Cast nodes or float32 thresholds. Two conforming runtimes can still differ in the last bits, from operation order and the rounding of library functions.
+
+**Text** — case mapping (the Lowercase operator, the tokenizers' `lowercase` attribute, SQL `LOWER`/`UPPER`) is full Unicode, from tables generated from Python's Unicode data by `scripts/gen_unicode_tables.py`; Σ lowers to ς where it ends a word, as Python and Java lower it (Unicode's Final_Sigma condition). `(?u)` word-run token patterns, scikit-learn's default among them, match Unicode word characters as Python's `re` does; other patterns run on `std::regex` with ASCII classes. Character classification never consults the C locale.
+
+**Expressions** — `Derive` and the other expression-bearing nodes evaluate every function of the `omle.functions` registry with the spec's null rules: null is NaN, strict functions propagate it, `and` / `or` are three-valued, `if` with a null condition gives null, and a string result has no null (the empty string stands for it). `mod` keeps the dividend's sign, division by zero is null, `substring` is 0-based in code points, and the normal-distribution functions use Wichura's AS 241 for the inverse. omle.js evaluates the same functions to the same results.
+
+**Operators** — every operator of the registries is implemented as specified; an attribute value outside the specification (an unknown `KernelPCA` kernel, say) is an error at run time rather than a fallback. The `LOGIT`, `PROBIT`, `CLOGLOG`, `CAUCHIT` and `LOGLOG` post-transforms apply the inverse of the link they name (`PROBIT` is the standard normal CDF, computed with `erfc` so its tail keeps its relative precision), and `PolynomialFeatures` without `powers` generates scikit-learn's terms in scikit-learn's order.
 
 **Sparse tensors** — CSR (Compressed Sparse Row) format is supported throughout. Most compute nodes convert to dense float32 on first use; the schema preprocessing node handles missing-value policies before any model node runs.
 

@@ -345,6 +345,40 @@ class TestSklearnProtocol:
         assert out.shape == (3,)
         assert out.dtype == np.float32
 
+    # sklearn >= 1.6 reads every estimator's tags through __sklearn_tags__;
+    # without it Pipeline.fit above raised AttributeError. CI did not install
+    # sklearn, so test_pipeline skipped there and the failure went unnoticed.
+
+    def test_sklearn_tags(self, model):
+        pytest.importorskip("sklearn", minversion="1.6")
+        from sklearn.utils import get_tags
+
+        tags = get_tags(model)
+        assert tags.requires_fit is False
+        assert tags.target_tags.required is False
+        # No probability output: a prediction could be a regression or a
+        # cluster id, so the type is left unset rather than guessed.
+        assert tags.estimator_type is None
+        assert tags.input_tags.string and tags.input_tags.allow_nan
+
+    def test_sklearn_tags_classifier(self):
+        pytest.importorskip("sklearn", minversion="1.6")
+        from omle.ir.enums import OutputRole as IrRole
+        from sklearn.base import is_classifier
+        from sklearn.utils import get_tags
+
+        from conftest import make_model_bytes
+        m = omr.load_bytes(make_model_bytes(
+            2, [(0, 0.5, 0.2, 0.8)], output_role=IrRole.PROBABILITY))
+        assert get_tags(m).estimator_type == "classifier"
+        assert is_classifier(m)
+
+    def test_usable_without_fit(self, model):
+        pytest.importorskip("sklearn", minversion="1.6")
+        from sklearn.utils.validation import check_is_fitted
+
+        check_is_fitted(model)  # raises NotFittedError if sklearn disagrees
+
 
 # ===========================================================================
 # Session
@@ -537,3 +571,240 @@ class TestMixedDataFrame:
         np.testing.assert_allclose(mixed_model.predict(df), [0.0, 2.0, 1.0], rtol=1e-5)
         s = mixed_model.create_session()
         np.testing.assert_allclose(s.predict(df), [0.0, 2.0, 1.0], rtol=1e-5)
+
+
+# ===========================================================================
+# Zero-row batches
+# ===========================================================================
+# The native layer used to return no outputs for an empty batch, so predict
+# raised IndexError and a session reported "output not found".
+
+class TestZeroRows:
+    def test_predict(self, model):
+        out = model.predict(np.zeros((0, 2), dtype=np.float32))
+        assert out.shape == (0,)
+
+    def test_predict_proba(self, model):
+        out = model.predict_proba(np.zeros((0, 2), dtype=np.float32))
+        assert out.shape[0] == 0
+
+    def test_session(self, model):
+        out = model.create_session().predict(np.zeros((0, 2), dtype=np.float32))
+        assert out.shape == (0,)
+
+    def test_mixed_dataframe(self, mixed_model):
+        pd = pytest.importorskip("pandas")
+        X = pd.DataFrame({"category": pd.Series([], dtype=object),
+                          "age": pd.Series([], dtype="float32")})
+        assert mixed_model.predict(X).shape == (0,)
+
+
+# ===========================================================================
+# String outputs
+# ===========================================================================
+# The extension read every non-numeric output as float32 bytes, so a string
+# output (Spark's IndexToString labels, tokenizer output) came back as garbage
+# numbers.
+
+def test_string_output_is_returned_as_strings():
+    from omle.ir.enums import DataType
+    from omle.ir.interface import InputSpec, OutputSpec
+    from omle.ir.model import OMLEModel
+    from omle.ir.node import Node, NodeInput, NodeOutput
+    from omle.ir.tensor import Tensor as IRTensor
+    from omle.ir.types import NameRef, TensorType
+    from omle.proto.convert import ir_to_bytes
+    import omle
+
+    node = Node(domain="omle.feature", op="MapValues",
+                inputs=[NodeInput(name=NameRef("i"))],
+                outputs=[NodeOutput(name="label")],
+                attributes=[
+                    omle.Attribute(name="keys", tensor=IRTensor(
+                        type=TensorType(dtype=DataType.FLOAT64, shape=[3]),
+                        float64_data=[0.0, 1.0, 2.0])),
+                    omle.Attribute(name="values", tensor=IRTensor(
+                        type=TensorType(dtype=DataType.STRING, shape=[3]),
+                        string_data=["cat", "dog", "bird"])),
+                ])
+    model = OMLEModel(
+        inputs=[InputSpec(name="i", type=TensorType(dtype=DataType.FLOAT64, shape=[-1]))],
+        outputs=[OutputSpec(name="label")], nodes=[node])
+    m = omr.load_bytes(ir_to_bytes(model))
+    from omle_runtime import _ext
+    out = _ext.model_predict(m._ptr, {"i": np.array([[2.0], [0.0], [7.0]])}, ["label"])["label"]
+    assert out.dtype == object
+    assert out.ravel().tolist() == ["bird", "cat", ""]
+
+
+def test_string_matrix_input_goes_in_whole():
+    """A 2-D str array (one row's items, padded with "") is one string tensor.
+    The column entry point carries 1-D string columns only, and read such an
+    array as its first len(rows) cells."""
+    from omle.ir.enums import DataType
+    from omle.ir.interface import InputSpec, OutputSpec
+    from omle.ir.model import OMLEModel
+    from omle.ir.node import Node, NodeInput, NodeOutput
+    from omle.ir.types import NameRef, TensorType
+    from omle.proto.convert import ir_to_bytes
+    import omle
+
+    # Rules: {a} -> c, {a, b} -> d, {b} -> a.
+    node = Node(domain="omle.ml", op="AssociationRules",
+                inputs=[NodeInput(name=NameRef("items"))],
+                outputs=[NodeOutput(name="prediction",
+                                    type=TensorType(dtype=DataType.STRING, shape=[-1, 3]))],
+                attributes=[
+                    omle.Attribute(name="antecedents", strings=["a", "a", "b", "b"]),
+                    omle.Attribute(name="antecedent_offsets", ints=[0, 1, 3, 4]),
+                    omle.Attribute(name="consequents", strings=["c", "d", "a"]),
+                    omle.Attribute(name="consequent_offsets", ints=[0, 1, 2, 3]),
+                ])
+    model = OMLEModel(
+        inputs=[InputSpec(name="items", type=TensorType(dtype=DataType.STRING, shape=[-1, -1]))],
+        outputs=[OutputSpec(name="prediction")], nodes=[node])
+    m = omr.load_bytes(ir_to_bytes(model))
+    items = np.array([["a", "b"], ["b", ""], ["", ""]], dtype=object)
+    assert m.predict(items).tolist() == [["c", "d", ""], ["a", "", ""], ["", "", ""]]
+
+
+# ===========================================================================
+# String expressions in Derive
+# ===========================================================================
+# The expression evaluator worked on doubles only and returned NaN for every
+# string function and string column, so SQL string expressions never worked.
+
+def _derive_model(expr, out_dtype):
+    from omle.ir.enums import DataType
+    from omle.ir.interface import InputSpec, OutputSpec
+    from omle.ir.model import OMLEModel
+    from omle.ir.node import Node, NodeInput, NodeOutput
+    from omle.ir.types import NameRef, TensorType
+    from omle.proto.convert import ir_to_bytes
+    import omle
+    node = Node(domain="omle.core", op="Derive", inputs=[NodeInput(name=NameRef("s"))],
+                outputs=[NodeOutput(name="o", type=TensorType(dtype=out_dtype, shape=[-1]))],
+                attributes=[omle.Attribute(name="expr", expr=expr)])
+    model = OMLEModel(
+        inputs=[InputSpec(name="s", type=TensorType(dtype=DataType.STRING, shape=[-1]))],
+        outputs=[OutputSpec(name="o")], nodes=[node])
+    return omr.load_bytes(ir_to_bytes(model))
+
+
+def _run_strings(m, values):
+    from omle_runtime import _ext
+    return _ext.model_predict_columns(m._ptr, ["s"], [np.array(values, dtype=object)],
+                                      ["o"])["o"].ravel().tolist()
+
+
+def test_derive_string_expressions():
+    from omle.ir.enums import DataType
+    from omle.ir.expression import Expression as E
+    from omle.ir.types import Scalar
+    s = E.from_ref("s")
+    lit = lambda v: E.from_literal(Scalar.string(v))  # noqa: E731
+    num = lambda v: E.from_literal(Scalar.int(v))  # noqa: E731
+    values = ["Hello", " ab ", "ünïcode", ""]
+    cases = [
+        (E.from_apply("omle.functions.upper", E.from_apply("omle.functions.concat", s, lit("!"))),
+         DataType.STRING, ["HELLO!", " AB !", "ÜNÏCODE!", "!"]),   # full Unicode, as Spark
+        (E.from_apply("omle.functions.trim", s), DataType.STRING, ["Hello", "ab", "ünïcode", ""]),
+        (E.from_apply("omle.functions.substring", s, num(2), num(3)), DataType.STRING,
+         ["llo", "b ", "ïco", ""]),                       # 0-based, characters not bytes
+        (E.from_apply("omle.functions.replace", s, lit("l"), lit("L")), DataType.STRING,
+         ["HeLLo", " ab ", "ünïcode", ""]),
+        (E.from_apply("omle.functions.length", s), DataType.FLOAT64, [5, 4, 7, 0]),
+        (E.from_apply("omle.functions.if",
+                      E.from_apply("omle.functions.equal", s, lit("Hello")), num(1), num(0)),
+         DataType.FLOAT64, [1, 0, 0, 0]),
+    ]
+    for expr, dtype, want in cases:
+        got = _run_strings(_derive_model(expr, dtype), values)
+        if dtype == DataType.STRING:
+            assert got == want
+        else:
+            np.testing.assert_allclose(np.asarray(got, dtype=float), want)
+
+
+# ===========================================================================
+# DataFrame columns are matched to inputs by name
+# ===========================================================================
+# A numeric DataFrame was turned into a matrix by position, so a frame whose
+# columns came in a different order than the model's named inputs silently
+# predicted from the wrong columns.
+
+def _two_input_model():
+    from omle.ir.bodies import TreeEnsemble
+    from omle.ir.enums import DataType, PostTransform, TreeAggregation
+    from omle.ir.interface import InputSpec, OutputSpec
+    from omle.ir.model import OMLEModel
+    from omle.ir.node import Node, NodeInput, NodeOutput
+    from omle.ir.types import NameRef, TensorType
+    from omle.proto.convert import ir_to_bytes
+    from conftest import _make_stump
+    te = TreeEnsemble(aggregation=TreeAggregation.SUM, post_transform=PostTransform.IDENTITY,
+                      trees=[_make_stump(0, 0.5, 1.0, -1.0)])   # reads input "first" only
+    node = Node(domain="omle.ml", op="TreeEnsemble",
+                inputs=[NodeInput(name=NameRef("first")), NodeInput(name=NameRef("second"))],
+                outputs=[NodeOutput(name="score")], tree_ensemble=te)
+    spec = lambda n: InputSpec(name=n, type=TensorType(dtype=DataType.FLOAT32, shape=[-1]))  # noqa: E731
+    return omr.load_bytes(ir_to_bytes(OMLEModel(
+        inputs=[spec("first"), spec("second")], outputs=[OutputSpec(name="score")],
+        nodes=[node])))
+
+
+def test_dataframe_columns_matched_by_name():
+    pd = pytest.importorskip("pandas")
+    m = _two_input_model()
+    in_order = pd.DataFrame({"first": [0.1, 0.9], "second": [0.9, 0.1]})
+    reordered = in_order[["second", "first"]]
+    np.testing.assert_array_equal(m.predict(reordered), m.predict(in_order))
+    np.testing.assert_array_equal(m.predict(in_order), [1.0, -1.0])
+    np.testing.assert_array_equal(m.create_session().predict(reordered), [1.0, -1.0])
+
+
+def test_dataframe_missing_an_input_raises():
+    pd = pytest.importorskip("pandas")
+    with pytest.raises(ValueError, match="missing model input"):
+        _two_input_model().predict(pd.DataFrame({"first": [0.1], "other": [0.2]}))
+
+
+# ===========================================================================
+# Precision follows the model, not the caller's array
+# ===========================================================================
+# The spec: supplied data is converted to the InputSpec's dtype, so a float32
+# array fed to a FLOAT64 model is computed in float64 (it used to drop the
+# whole model to float32), and float64 data fed to a FLOAT32 model in float32.
+
+def _centering_model(dtype):
+    import omle
+    from omle.ir.enums import DataType
+    from omle.ir.interface import InputSpec, OutputSpec
+    from omle.ir.model import OMLEModel
+    from omle.ir.node import Node, NodeInput, NodeOutput
+    from omle.ir.tensor import Tensor as IRTensor
+    from omle.ir.types import NameRef, TensorType
+    from omle.proto.convert import ir_to_bytes
+    node = Node(domain="omle.feature", op="StandardScaler", inputs=[NodeInput(name=NameRef("x"))],
+                outputs=[NodeOutput(name="y")], attributes=[
+                    omle.Attribute(name="mean", tensor=IRTensor(
+                        type=TensorType(dtype=DataType.FLOAT64, shape=[1]), float64_data=[1e-9])),
+                    omle.Attribute(name="scale", tensor=IRTensor(
+                        type=TensorType(dtype=DataType.FLOAT64, shape=[1]), float64_data=[1.0]))])
+    model = OMLEModel(inputs=[InputSpec(name="x", type=TensorType(dtype=dtype, shape=[-1, 1]))],
+                      outputs=[OutputSpec(name="y")], nodes=[node])
+    return omr.load_bytes(ir_to_bytes(model))
+
+
+def test_float64_model_computes_in_float64_whatever_the_array():
+    from omle.ir.enums import DataType
+    m = _centering_model(DataType.FLOAT64)
+    for arr in (np.array([[1.0]], np.float32), np.array([[1.0]], np.float64)):
+        assert np.asarray(m.predict(arr), float).ravel()[0] == 1.0 - 1e-9
+
+
+def test_float32_model_computes_in_float32_whatever_the_array():
+    from omle.ir.enums import DataType
+    m = _centering_model(DataType.FLOAT32)
+    for arr in (np.array([[1.0]], np.float32), np.array([[1.0]], np.float64)):
+        assert np.asarray(m.predict(arr), float).ravel()[0] == 1.0   # 1 - 1e-9 rounds to 1

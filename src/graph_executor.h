@@ -22,6 +22,13 @@ struct OutputSpec {
 class GraphExecutor final : public ModelBase {
  public:
   std::vector<std::string> input_names;
+  // The width each input computes at, from its declared dtype: 64 for FLOAT64
+  // and for integer and boolean inputs (exact up to 2^53), 32 for FLOAT32, 0
+  // when the model declares no numeric type (the caller's width is kept). The
+  // spec makes precision a property of the model: supplied data is converted
+  // to the declared type, so a float32 array cannot drop a float64 model to
+  // float32 arithmetic.
+  std::vector<int> input_width;
   std::vector<OutputSpec> output_specs;
   int total_output_cols = 0;
   std::vector<std::unique_ptr<GraphNode>> nodes;
@@ -51,6 +58,10 @@ class GraphExecutor final : public ModelBase {
                       float* output) const override;
 
  private:
+  bool declared_f64(int f) const;
+  bool wants_f64(int f, const omle::rt::Tensor& src) const;
+  static omle::rt::Tensor as_width(const omle::rt::Tensor& src, bool f64);
+
   void predict_chunk(const float* features, float* output, int row_start,
                      int row_end) const;
 

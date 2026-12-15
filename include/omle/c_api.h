@@ -177,6 +177,10 @@ void omle_free_model(omle_model_t* model);
 
 int omle_model_num_inputs(const omle_model_t* model);
 
+/* The OMLE format version this build reads, "MAJOR.MINOR.PATCH" (taken from
+ * omle.proto when the runtime was built). A static string; never free it. */
+const char* omle_format_version(void);
+
 /* Non-fatal advisories raised while loading, e.g. a schema version this build
  * does not recognise on a model carrying no verification cases to prove it runs
  * correctly. Usually zero. The returned pointer is owned by the model and valid
@@ -326,6 +330,13 @@ omle_dtype_t omle_tensor_dtype(const omle_tensor_t* tensor);
 omle_tensor_kind_t omle_tensor_kind(const omle_tensor_t* tensor);
 int omle_tensor_n_rows(const omle_tensor_t* tensor);
 int omle_tensor_n_cols(const omle_tensor_t* tensor);
+
+// The string at (row, col) of a STRING tensor, or NULL for any other dtype or
+// an index out of range. The pointer is owned by the tensor and valid until it
+// is freed. omle_tensor_data() has no meaningful layout for strings, so this is
+// the only way to read a string output (IndexToString labels, tokenizers).
+const char* omle_tensor_string_at(const omle_tensor_t* tensor, int row,
+                                  int col);
 int omle_tensor_numel(const omle_tensor_t* tensor);
 
 // Dense tensor raw data pointer (NULL for sparse tensors).

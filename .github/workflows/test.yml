@@ -225,6 +225,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install pytest numpy pybind11
+          # Optional for the package, but the sklearn-protocol tests skip
+          # without it, and skipping is how a Pipeline that raised on every
+          # scikit-learn >= 1.6 went unnoticed.
+          pip install scikit-learn
           # The sibling omle package supplies the IR the fixtures are built
           # with; install it from the checkout rather than PyPI so the proto and
           # the runtime always agree.

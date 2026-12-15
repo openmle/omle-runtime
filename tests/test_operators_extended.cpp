@@ -1,3 +1,5 @@
+#include <clocale>
+
 #include "op_test_fixture.h"
 
 using namespace omle_test;
@@ -199,6 +201,21 @@ TEST_F(OpTest, MajorityVote) {
   EXPECT_FLOAT_EQ(y.at(1, 0), 3.0f);  // 2,3,3 → 3 wins
 }
 
+TEST_F(OpTest, MajorityVoteTieGoesToTheSmallestLabel) {
+  // Two voters disagreeing, in either order: scikit-learn's hard
+  // VotingClassifier takes the smaller label (np.argmax of the counts).
+  auto vs = make_vs();
+  vs.put("v0", Tf(2, 1, {2.0f, 1.0f}));
+  vs.put("v1", Tf(2, 1, {1.0f, 2.0f}));
+  exec_n(vs, 2, "omle.core", "MajorityVote", {"v0", "v1"}, {"y"});
+  EXPECT_FLOAT_EQ(vs.get("y").at(0, 0), 1.0f);
+  EXPECT_FLOAT_EQ(vs.get("y").at(1, 0), 1.0f);
+  exec_n(vs, 2, "omle.core", "WeightedMajorityVote", {"v0", "v1"}, {"w"},
+         {{"weights", afloats({0.5, 0.5})}});
+  EXPECT_FLOAT_EQ(vs.get("w").at(0, 0), 1.0f);
+  EXPECT_FLOAT_EQ(vs.get("w").at(1, 0), 1.0f);
+}
+
 TEST_F(OpTest, WeightedMajorityVote) {
   auto vs = make_vs();
   vs.put("v0", Tf(1, 1, {1.0f}));
@@ -358,21 +375,38 @@ TEST_F(OpTest, QuantileTransformer_Uniform) {
   EXPECT_NEAR(vs.get("y").at(2, 0), 1.0f, 1e-4f);
 }
 
-TEST_F(OpTest, PolynomialFeatures_Degree2_NoBias) {
-  // 2 features [a,b], degree 2, no bias → [a, b, a^2, ab, b^2]
-  auto vs = make_vs();
-  vs.put("x", Tf(1, 2, {2.0f, 3.0f}));
-  exec_n(vs, 1, "omle.feature", "PolynomialFeatures", {"x"}, {"y"},
-         {{"max_degree", aint({2})}, {"include_bias", abool(false)}});
-  const auto& y = vs.get("y");
-  // Expected: 2, 3, 4, 6, 9
-  std::vector<float> got;
-  for (int c = 0; c < y.n_cols; ++c) got.push_back(y.at(0, c));
-  std::sort(got.begin(), got.end());
-  std::vector<float> exp = {2.0f, 3.0f, 4.0f, 6.0f, 9.0f};
-  std::sort(exp.begin(), exp.end());
-  ASSERT_EQ(got.size(), exp.size());
-  for (size_t i = 0; i < got.size(); ++i) EXPECT_NEAR(got[i], exp[i], 1e-4f);
+// Without powers: scikit-learn's terms in scikit-learn's order, the constant
+// once. Expected values are sklearn's PolynomialFeatures on [2, 3, 5].
+TEST_F(OpTest, PolynomialFeatures_ScikitLearnOrder) {
+  struct Case {
+    int min_degree, max_degree;
+    bool include_bias, interaction_only;
+    std::vector<float> expected;
+  };
+  const std::vector<Case> cases = {
+      {0, 2, true, false, {1, 2, 3, 5, 4, 6, 10, 9, 15, 25}},  // min 0: one 1
+      {1, 2, true, false, {1, 2, 3, 5, 4, 6, 10, 9, 15, 25}},
+      {1,
+       3,
+       false,
+       false,
+       {2, 3, 5, 4, 6, 10, 9, 15, 25, 8, 12, 20, 18, 30, 50, 27, 45, 75, 125}},
+      {2, 3, true, true, {1, 6, 10, 15, 30}},
+      {2, 2, true, false, {1, 4, 6, 10, 9, 15, 25}},
+  };
+  for (const auto& c : cases) {
+    auto vs = make_vs();
+    vs.put("x", Tf(1, 3, {2.0f, 3.0f, 5.0f}));
+    exec_n(vs, 1, "omle.feature", "PolynomialFeatures", {"x"}, {"y"},
+           {{"min_degree", aint({c.min_degree})},
+            {"max_degree", aint({c.max_degree})},
+            {"include_bias", abool(c.include_bias)},
+            {"interaction_only", abool(c.interaction_only)}});
+    const auto& y = vs.get("y");
+    ASSERT_EQ(y.n_cols, static_cast<int>(c.expected.size()));
+    for (int k = 0; k < y.n_cols; ++k)
+      EXPECT_FLOAT_EQ(y.at(0, k), c.expected[k]) << "column " << k;
+  }
 }
 
 TEST_F(OpTest, Bucketizer) {
@@ -424,12 +458,40 @@ TEST_F(OpTest, MissingIndicator_SelectedCols) {
   put_const("fi", 1, 2, {0.0f, 2.0f});  // indicate columns 0 and 2
   auto vs = make_vs();
   vs.put("x", Tf(1, 3, {kNaN, kNaN, 3.0f}));
+  // Column 1 had no missing value when fitted; error_on_new off lets it pass.
   exec_n(vs, 1, "omle.feature", "MissingIndicator", {"x"}, {"y"},
-         {{"feature_indices", atensor("fi")}});
+         {{"feature_indices", atensor("fi")}, {"error_on_new", abool(false)}});
   const auto& y = vs.get("y");
   ASSERT_EQ(y.n_cols, 2);
   EXPECT_FLOAT_EQ(y.at(0, 0), 1.0f);  // col 0 is NaN
   EXPECT_FLOAT_EQ(y.at(0, 1), 0.0f);  // col 2 is 3.0
+}
+
+TEST_F(OpTest, MissingIndicator_ErrorOnNew) {
+  put_const("fi", 1, 1, {0.0f});
+  auto vs = make_vs();
+  vs.put("x", Tf(1, 2, {1.0f, kNaN}));
+  OperatorNode node;
+  node.domain = "omle.feature";
+  node.op = "MissingIndicator";
+  node.in_names = {"x"};
+  node.out_names = {"y"};
+  node.attrs["feature_indices"] = atensor("fi");
+  const auto st = node.execute(vs, 1);
+  ASSERT_FALSE(st.ok());
+  EXPECT_NE(st.message().find("error_on_new"), std::string::npos);
+}
+
+TEST_F(OpTest, MissingIndicator_All) {
+  auto vs = make_vs();
+  vs.put("x", Tf(1, 3, {kNaN, 1.0f, kNaN}));
+  exec_n(vs, 1, "omle.feature", "MissingIndicator", {"x"}, {"y"},
+         {{"features_mode", astr("all")}});
+  const auto& y = vs.get("y");
+  ASSERT_EQ(y.n_cols, 3);
+  EXPECT_FLOAT_EQ(y.at(0, 0), 1.0f);
+  EXPECT_FLOAT_EQ(y.at(0, 1), 0.0f);
+  EXPECT_FLOAT_EQ(y.at(0, 2), 1.0f);
 }
 
 // =============================================================================
@@ -559,14 +621,17 @@ TEST_F(OpTest, LabelEncoder_Numeric) {
 }
 
 TEST_F(OpTest, LabelBinarizer_Binary) {
-  // No classes → threshold at 0.5
+  // Two classes: one column, pos_label where x is classes[1]. A numeric
+  // column meets the string labels a converter records ("1" for 1.0).
   auto vs = make_vs();
-  vs.put("x", Tf(3, 1, {0.0f, 0.8f, 0.3f}));
-  exec_n(vs, 3, "omle.feature", "LabelBinarizer", {"x"}, {"y"});
+  vs.put("x", Tf(3, 1, {0.0f, 1.0f, 7.0f}));
+  exec_n(vs, 3, "omle.feature", "LabelBinarizer", {"x"}, {"y"},
+         {{"classes", astrs({"0", "1"})}, {"neg_label", aint({-1})}});
   const auto& y = vs.get("y");
-  EXPECT_FLOAT_EQ(y.at(0, 0), 0.0f);
+  ASSERT_EQ(y.n_cols, 1);
+  EXPECT_FLOAT_EQ(y.at(0, 0), -1.0f);
   EXPECT_FLOAT_EQ(y.at(1, 0), 1.0f);
-  EXPECT_FLOAT_EQ(y.at(2, 0), 0.0f);
+  EXPECT_FLOAT_EQ(y.at(2, 0), -1.0f);
 }
 
 TEST_F(OpTest, LabelBinarizer_Multiclass) {
@@ -658,29 +723,69 @@ TEST_F(OpTest, FactorAnalysis) {
 }
 
 TEST_F(OpTest, NMF) {
-  // Y = max(0, X @ components.T); components: [1 comp, 2 feats]
+  // Non-negative least squares against fixed H = [[1, 2]]: w = h.x / h.h,
+  // clipped at 0. x = [1, 1]: 3/5. x = [0, 0]: 0. With l2_reg = 5:
+  // 3 / (5 + 5) = 0.3; with l1_reg = 1 as well: (3 - 1) / 10 = 0.2.
   put_const("nmf_comp", 1, 2, {1.0f, 2.0f});
-  auto vs = make_vs();
-  vs.put("x", Tf(2, 2, {1.0f, 1.0f, -1.0f, -1.0f}));
-  exec_n(vs, 2, "omle.feature", "NMF", {"x"}, {"y"},
-         {{"components", atensor("nmf_comp")}});
-  const auto& y = vs.get("y");
-  EXPECT_NEAR(y.at(0, 0), 3.0f, 1e-4f);  // max(0, 1*1+1*2) = 3
-  EXPECT_NEAR(y.at(1, 0), 0.0f, 1e-4f);  // max(0, -1-2) = 0
+  auto run = [&](AttributeMap extra) {
+    auto vs = make_vs();
+    vs.put("x", Tf(2, 2, {1.0f, 1.0f, 0.0f, 0.0f}));
+    extra["components"] = atensor("nmf_comp");
+    exec_n(vs, 2, "omle.feature", "NMF", {"x"}, {"y"}, extra);
+    return std::make_pair(vs.get("y").get(0, 0), vs.get("y").get(1, 0));
+  };
+  EXPECT_NEAR(run({}).first, 0.6, 1e-7);
+  EXPECT_EQ(run({}).second, 0.0);
+  EXPECT_NEAR(run({{"l2_reg", aflt(5.0)}}).first, 0.3, 1e-7);
+  EXPECT_NEAR(run({{"l2_reg", aflt(5.0)}, {"l1_reg", aflt(1.0)}}).first, 0.2,
+              1e-7);
 }
 
 TEST_F(OpTest, LDA) {
-  // LDA: Y = softmax(X @ components.T)
-  // 1 component, 2 features, with a very large value to test softmax
-  put_const("lda_comp", 2, 2, {1.0f, 0.0f, 0.0f, 1.0f});  // identity
+  // sklearn's variational E-step. Reference: LatentDirichletAllocation with
+  // components_ [[2, 1], [1, 3]] and doc_topic_prior 0.5 transforms [3, 1]
+  // to [0.82306915, 0.17693085]. An empty document gets the prior alone:
+  // uniform. (The operator used to return softmax(X . components^T).)
+  put_const("lda_comp", 2, 2, {2.0f, 1.0f, 1.0f, 3.0f});
   auto vs = make_vs();
-  vs.put("x", Tf(1, 2, {100.0f, 0.0f}));
-  exec_n(vs, 1, "omle.feature", "LatentDirichletAllocation", {"x"}, {"y"},
-         {{"components", atensor("lda_comp")}});
+  vs.put("x", Tf(2, 2, {3.0f, 1.0f, 0.0f, 0.0f}));
+  exec_n(vs, 2, "omle.feature", "LatentDirichletAllocation", {"x"}, {"y"},
+         {{"components", atensor("lda_comp")}, {"doc_topic_prior", aflt(0.5)}});
   const auto& y = vs.get("y");
-  // Softmax([100,0]) ≈ [1.0, 0.0]
-  EXPECT_NEAR(y.at(0, 0), 1.0f, 1e-3f);
-  EXPECT_NEAR(y.at(0, 1), 0.0f, 1e-3f);
+  EXPECT_NEAR(y.get(0, 0), 0.82306915, 1e-6);
+  EXPECT_NEAR(y.get(0, 1), 0.17693085, 1e-6);
+  EXPECT_NEAR(y.get(1, 0), 0.5, 1e-7);
+  EXPECT_NEAR(y.get(1, 1), 0.5, 1e-7);
+}
+
+TEST_F(OpTest, LDASparkSettings) {
+  // Spark's settings: a per-topic prior, a fixed starting gamma, no iteration
+  // cap, 1e-100 in the phi normaliser and zeros for an empty document.
+  // Reference values from the same iteration in numpy/scipy.
+  put_const("lda_comp", 2, 2, {2.0f, 1.0f, 1.0f, 3.0f});
+  auto run = [&](int64_t max_iter) {
+    auto vs = make_vs();
+    vs.put("x", Tf(2, 2, {3.0f, 1.0f, 0.0f, 0.0f}));
+    AttrVal iters;
+    iters.kind = AttrVal::Kind::Int;
+    iters.i = max_iter;
+    exec_n(vs, 2, "omle.feature", "LatentDirichletAllocation", {"x"}, {"y"},
+           {{"components", atensor("lda_comp")},
+            {"doc_topic_prior", afloats({0.3, 0.8})},
+            {"initial_doc_topic", afloats({1.2, 0.7})},
+            {"max_doc_update_iter", iters},
+            {"phi_norm_epsilon", aflt(1e-100)},
+            {"empty_document", astr("zeros")}});
+    return vs.get("y");
+  };
+  const auto converged = run(0);  // 0 = until the mean change is below 1e-3
+  EXPECT_NEAR(converged.get(0, 0), 0.67789734, 1e-7);
+  EXPECT_NEAR(converged.get(0, 1), 0.32210266, 1e-7);
+  EXPECT_EQ(converged.get(1, 0), 0.0);
+  EXPECT_EQ(converged.get(1, 1), 0.0);
+  const auto capped = run(2);
+  EXPECT_NEAR(capped.get(0, 0), 0.67802114, 1e-7);
+  EXPECT_NEAR(capped.get(0, 1), 0.32197886, 1e-7);
 }
 
 TEST_F(OpTest, KernelPCA_RBF) {
@@ -962,4 +1067,235 @@ TEST_F(OpTest, SelectByPrimarySecondaryScoreShapeMismatchFails) {
   node.in_names = {"primary", "secondary"};
   node.out_names = {"y"};
   EXPECT_FALSE(node.execute(vs, 2).ok());
+}
+
+TEST_F(OpTest, AssociationRules) {
+  // Rules, in order: {a} -> c, {a, b} -> d, {b} -> a, {e} -> c.
+  // Row 0 {a, b}: c (rule 1), d (rule 2); rule 3's a is already in the row.
+  // Row 1 {b, b, ""}: a. Row 2 {e, a}: c once, though two rules give it.
+  // Row 3 has no items. K = |{c, d, a}| = 3.
+  auto vs = make_vs();
+  vs.put("x",
+         Tstr(4, 3, {"a", "b", "", "b", "b", "", "e", "a", "", "", "", ""}));
+  exec_n(vs, 4, "omle.ml", "AssociationRules", {"x"}, {"y"},
+         {{"antecedents", astrs({"a", "a", "b", "b", "e"})},
+          {"antecedent_offsets", aint({0, 1, 3, 4, 5})},
+          {"consequents", astrs({"c", "d", "a", "c"})},
+          {"consequent_offsets", aint({0, 1, 2, 3, 4})}});
+  const auto& y = vs.get("y");
+  ASSERT_EQ(y.n_cols, 3);
+  const std::vector<std::vector<std::string>> want = {
+      {"c", "d", ""}, {"a", "", ""}, {"c", "", ""}, {"", "", ""}};
+  for (int r = 0; r < 4; ++r)
+    for (int c = 0; c < 3; ++c)
+      EXPECT_EQ(y.str_at(r, c), want[r][c]) << r << "," << c;
+}
+
+TEST_F(OpTest, TokenizerKeepsUtf8WholeInASingleByteLocale) {
+  // Split on ASCII whitespace, lowercasing first unless lowercase = false. In a
+  // Latin-1 locale std::tolower rewrote the bytes of "ü" (C3 BC) to E3 BC,
+  // and std::isspace split on 0xA0, the second byte of "à" (C3 A0).
+  const std::string old = std::setlocale(LC_CTYPE, nullptr);
+  const bool latin1 = std::setlocale(LC_CTYPE, "en_US.ISO8859-1") != nullptr ||
+                      std::setlocale(LC_CTYPE, "en_US.iso88591") != nullptr;
+  auto run = [&](AttributeMap attrs) {
+    auto vs = make_vs();
+    vs.put("x", Tstr(1, 1,
+                     {"\xc3\x9c"
+                      "ber \xc3\xa0"
+                      " la  Carte\tX"}));
+    exec_n(vs, 1, "omle.text", "Tokenizer", {"x"}, {"y"}, attrs);
+    std::vector<std::string> toks;
+    for (int c = 0; c < vs.get("y").n_cols; ++c)
+      toks.push_back(vs.get("y").str_at(0, c));
+    return toks;
+  };
+  const auto lowered = run({});  // lowercase defaults to true: "Ü" -> "ü"
+  const auto kept = run({{"lowercase", abool(false)}});
+  std::setlocale(LC_CTYPE, old.c_str());
+  EXPECT_EQ(lowered, (std::vector<std::string>{"\xc3\xbc"
+                                               "ber",
+                                               "\xc3\xa0", "la", "carte", "x"}))
+      << "latin1 locale: " << latin1;
+  EXPECT_EQ(kept, (std::vector<std::string>{"\xc3\x9c"
+                                            "ber",
+                                            "\xc3\xa0", "la", "Carte", "X"}));
+}
+
+TEST_F(OpTest, HashingVectorizerSeed) {
+  // murmurhash3_x86_32 buckets (non-negative remainder mod 16) and signs, from
+  // sklearn.utils.murmurhash3_32. Seed 0 is scikit-learn's, 42 Spark's; a
+  // model without a seed predates the attribute and keeps the old 42.
+  auto run = [&](std::vector<std::pair<std::string, AttrVal>> extra) {
+    auto vs = make_vs();
+    vs.put("x", Tstr(1, 4, {"abc", "hello", "world", "x"}));
+    AttributeMap attrs{{"num_features", aint({16})},
+                       {"alternate_sign", abool(true)}};
+    for (auto& [k, v] : extra) attrs[k] = v;
+    exec_n(vs, 1, "omle.text", "HashingVectorizer", {"x"}, {"y"}, attrs);
+    std::vector<float> row(16);
+    for (int c = 0; c < 16; ++c) row[c] = vs.get("y").at(0, c);
+    return row;
+  };
+  AttrVal seed0, seed42;
+  seed0.kind = seed42.kind = AttrVal::Kind::Int;
+  seed0.i = 0;
+  seed42.i = 42;
+  std::vector<float> sk(16, 0.f), spark(16, 0.f);
+  sk[10] = -1.f;  // abc
+  sk[7] = 1.f;    // hello
+  sk[11] = 0.f;   // world (-1) and x (+1) collide
+  spark[8] = 1.f;
+  spark[1] = -1.f;
+  spark[0] = 1.f;
+  spark[10] = 1.f;
+  EXPECT_EQ(run({{"seed", seed0}}), sk);
+  EXPECT_EQ(run({{"seed", seed42}}), spark);
+  EXPECT_EQ(run({}), spark);
+}
+
+TEST_F(OpTest, HashingVectorizerAbsModIndex) {
+  // scikit-learn: HashingVectorizer(n_features=16, alternate_sign=True,
+  // norm=None) on "abc hello world x" gives these; its bucket is abs(h) % 16,
+  // not the non-negative remainder Spark uses.
+  auto vs = make_vs();
+  vs.put("x", Tstr(1, 4, {"abc", "hello", "world", "x"}));
+  AttrVal seed0;
+  seed0.kind = AttrVal::Kind::Int;
+  seed0.i = 0;
+  exec_n(vs, 1, "omle.text", "HashingVectorizer", {"x"}, {"y"},
+         {{"num_features", aint({16})},
+          {"alternate_sign", abool(true)},
+          {"hash_function", astr("murmurhash3")},
+          {"seed", seed0},
+          {"index_rule", astr("abs_mod")},
+          {"output_dtype", astr("FLOAT64")}});
+  const auto& y = vs.get("y");
+  ASSERT_EQ(y.dtype, omle::rt::DataType::Float64);
+  const std::vector<double> want = {0, 0, 0, 0, 0, -1, -1, 1,
+                                    0, 0, 0, 1, 0, 0,  0,  0};
+  for (int c = 0; c < 16; ++c) EXPECT_EQ(y.get(0, c), want[c]) << c;
+}
+
+TEST_F(OpTest, LowercaseIsUnicode) {
+  // Python's str.lower(): "ÜBER Straße İSTANBUL Ǆ" ->
+  // "über straße i̇stanbul ǆ" (İ lowers to two code points).
+  auto vs = make_vs();
+  vs.put("x", Tstr(1, 1,
+                   {"\xc3\x9c"
+                    "BER Stra\xc3\x9f"
+                    "e \xc4\xb0STANBUL \xc7\x84"}));
+  exec_n(vs, 1, "omle.text", "Lowercase", {"x"}, {"y"}, {});
+  EXPECT_EQ(vs.get("y").str_at(0, 0),
+            "\xc3\xbc"
+            "ber stra\xc3\x9f"
+            "e i\xcc\x87stanbul \xc7\x86");
+}
+
+TEST_F(OpTest, RegexTokenizerUnicodeWordRuns) {
+  // re.findall(r"(?u)\b\w\w+\b", ...) == ["über", "cool", "日本語",
+  // "x2", "naïve_x"]: the combining accent in "ét" is not a word
+  // character, so "e" and "t" are runs of one.
+  auto vs = make_vs();
+  vs.put("x", Tstr(1, 1,
+                   {"\xc3\xbc"
+                    "ber-cool a \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e x2 "
+                    "\xc2\xbd e\xcc\x81t na\xc3\xaf"
+                    "ve_x"}));
+  exec_n(vs, 1, "omle.text", "RegexTokenizer", {"x"}, {"y"},
+         {{"pattern", astr("(?u)\\b\\w\\w+\\b")}, {"gaps", abool(false)}});
+  const auto& y = vs.get("y");
+  const std::vector<std::string> want = {
+      "\xc3\xbc"
+      "ber",
+      "cool", "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", "x2",
+      "na\xc3\xaf"
+      "ve_x"};
+  ASSERT_EQ(y.n_cols, static_cast<int>(want.size()));
+  for (size_t i = 0; i < want.size(); ++i) EXPECT_EQ(y.str_at(0, i), want[i]);
+}
+
+// =============================================================================
+// Spec conformance: Lowercase, Median, KernelPCA, Discretizer
+// =============================================================================
+
+TEST_F(OpTest, Lowercase_FinalSigma) {
+  auto vs = make_vs();
+  // ΣΑΣ Σ 'ΑΣ'. -- final where a word ends, case-ignorable ' and . skipped.
+  vs.put("x",
+         Tensor::strings(
+             1, 1, {"\xCE\xA3\xCE\x91\xCE\xA3 \xCE\xA3 '\xCE\x91\xCE\xA3'."}));
+  exec_n(vs, 1, "omle.text", "Lowercase", {"x"}, {"y"});
+  EXPECT_EQ(vs.get("y").str_at(0, 0),
+            "\xCF\x83\xCE\xB1\xCF\x82 \xCF\x83 '\xCE\xB1\xCF\x82'.");
+}
+
+TEST_F(OpTest, Median_EvenCountIsTheMeanOfTheMiddleTwo) {
+  auto vs = make_vs();
+  vs.put("a", Tf(1, 1, {1.0f}));
+  vs.put("b", Tf(1, 1, {4.0f}));
+  vs.put("c", Tf(1, 1, {3.0f}));
+  vs.put("d", Tf(1, 1, {10.0f}));
+  exec_n(vs, 1, "omle.core", "Median", {"a", "b", "c", "d"}, {"y"});
+  EXPECT_FLOAT_EQ(vs.get("y").get(0, 0), 3.5f);
+  exec_n(vs, 1, "omle.core", "Median", {"a", "b", "c"}, {"z"});
+  EXPECT_FLOAT_EQ(vs.get("z").get(0, 0), 3.0f);
+}
+
+TEST_F(OpTest, KernelPCA_CosineAndPrecomputed) {
+  // Two training rows; dual components the identity, so the output is the
+  // (uncentred) kernel row itself.
+  put_const("fit", 2, 2, {1.0f, 0.0f, 1.0f, 1.0f});
+  put_const("dual", 2, 2, {1.0f, 0.0f, 0.0f, 1.0f});
+  auto vs = make_vs();
+  vs.put("x", Tf(1, 2, {0.0f, 2.0f}));
+  exec_n(vs, 1, "omle.feature", "KernelPCA", {"x"}, {"y"},
+         {{"fit_samples", atensor("fit")},
+          {"dual_components", atensor("dual")},
+          {"kernel", astr("cosine")}});
+  EXPECT_NEAR(vs.get("y").get(0, 0), 0.0, 1e-7);
+  EXPECT_NEAR(vs.get("y").get(0, 1), std::sqrt(0.5), 1e-7);
+  vs.put("k", Tf(1, 2, {0.25f, 0.75f}));
+  exec_n(
+      vs, 1, "omle.feature", "KernelPCA", {"k"}, {"p"},
+      {{"dual_components", atensor("dual")}, {"kernel", astr("precomputed")}});
+  EXPECT_FLOAT_EQ(vs.get("p").get(0, 1), 0.75f);
+  OperatorNode node;
+  node.domain = "omle.feature";
+  node.op = "KernelPCA";
+  node.in_names = {"x"};
+  node.out_names = {"q"};
+  node.attrs = {{"fit_samples", atensor("fit")},
+                {"dual_components", atensor("dual")},
+                {"kernel", astr("laplacian")}};
+  EXPECT_FALSE(node.execute(vs, 1).ok());
+}
+
+TEST_F(OpTest, Discretizer_IntervalsPerColumnAndOutputPerInput) {
+  auto vs = make_vs();
+  vs.put("a", Tf(2, 1, {0.5f, kNaN}));
+  vs.put("b", Tf(2, 1, {0.5f, 9.0f}));
+  exec_n(vs, 2, "omle.feature", "Discretizer", {"a", "b"}, {"ya", "yb"},
+         {{"bin_left", afloats({0, 1, 0})},
+          {"bin_right", afloats({1, 2, 5})},
+          {"bin_values", afloats({10, 20, 30})},
+          {"bin_offsets", aint({0, 2, 3})},
+          {"default_value", aflt(-1)},
+          {"map_missing_to", aflt(-9)}});
+  EXPECT_FLOAT_EQ(vs.get("ya").get(0, 0), 10.0f);
+  EXPECT_FLOAT_EQ(vs.get("ya").get(1, 0), -9.0f);
+  EXPECT_FLOAT_EQ(vs.get("yb").get(0, 0), 30.0f);
+  EXPECT_FLOAT_EQ(vs.get("yb").get(1, 0), -1.0f);
+}
+
+TEST_F(OpTest, MultiLabelBinarizer_StringLabels) {
+  auto vs = make_vs();
+  vs.put("x", Tensor::strings(2, 2, {"a", "", "c", "zz"}));
+  exec_n(vs, 2, "omle.feature", "MultiLabelBinarizer", {"x"}, {"y"},
+         {{"classes", astrs({"a", "b", "c"})}});
+  const auto& y = vs.get("y");
+  EXPECT_FLOAT_EQ(y.at(0, 0), 1.0f);
+  EXPECT_FLOAT_EQ(y.at(0, 2), 0.0f);
+  EXPECT_FLOAT_EQ(y.at(1, 2), 1.0f);
+  EXPECT_FLOAT_EQ(y.at(1, 1), 0.0f);
 }

@@ -8,6 +8,28 @@
 
 namespace omle::rt::impl {
 
+// Whether input f computes in float64: declared FLOAT64 (or integer/boolean)
+// yes, declared FLOAT32 no, undeclared as the supplied tensor.
+bool GraphExecutor::declared_f64(int f) const {
+  return f < static_cast<int>(input_width.size()) && input_width[f] == 64;
+}
+
+bool GraphExecutor::wants_f64(int f, const omle::rt::Tensor& src) const {
+  const int w = f < static_cast<int>(input_width.size()) ? input_width[f] : 0;
+  if (w == 64) return true;
+  if (w == 32) return false;
+  return src.dtype == omle::rt::DataType::Float64 && !src.is_sparse();
+}
+
+// src as a dense tensor of the given width (the original when it already is).
+omle::rt::Tensor GraphExecutor::as_width(const omle::rt::Tensor& src,
+                                         bool f64) {
+  const auto want =
+      f64 ? omle::rt::DataType::Float64 : omle::rt::DataType::Float32;
+  if (src.dtype == want && !src.is_sparse()) return src;
+  return f64 ? src.to_float64() : src.to_float32();
+}
+
 // ----------------------------------------------------------------
 // Low-level float32 chunk path (unchanged from original).
 // ----------------------------------------------------------------
@@ -20,6 +42,14 @@ void GraphExecutor::predict_chunk(const float* features, float* output,
   ValueStore vs(constants);
 
   for (int f = 0; f < nf; ++f) {
+    if (declared_f64(f)) {  // a float64 model widens float32 data
+      Tensor col =
+          omle::rt::Tensor::dense(omle::rt::DataType::Float64, n_rows, 1);
+      for (int r = 0; r < n_rows; ++r)
+        col.f64_ptr()[r] = features[(row_start + r) * nf + f];
+      vs.put(input_names[f], std::move(col));
+      continue;
+    }
     Tensor col(n_rows, 1);
     for (int r = 0; r < n_rows; ++r)
       col.f32_ptr()[r] = features[(row_start + r) * nf + f];
@@ -109,17 +139,13 @@ void GraphExecutor::run_graph(
     // conversion: narrowing to float32 here discarded a float64 caller's
     // precision before the first operator ran, which is the same mistake the
     // per-name branch below already avoids.
-    const bool keep_f64 =
-        src.dtype == omle::rt::DataType::Float64 && !src.is_sparse();
-    const omle::rt::Tensor flat =
-        keep_f64
-            ? src
-            : ((src.dtype != omle::rt::DataType::Float32 || src.is_sparse())
-                   ? src.to_float32()
-                   : src);
     const int nf = static_cast<int>(input_names.size());
+    bool any_f64 = false;
+    for (int f = 0; f < nf; ++f) any_f64 = any_f64 || wants_f64(f, src);
+    const omle::rt::Tensor flat =
+        any_f64 ? as_width(src, true) : as_width(src, false);
     for (int f = 0; f < nf; ++f) {
-      if (keep_f64) {
+      if (wants_f64(f, src)) {
         Tensor col =
             omle::rt::Tensor::dense(omle::rt::DataType::Float64, n_rows, 1);
         for (int r = 0; r < n_rows; ++r)
@@ -128,12 +154,15 @@ void GraphExecutor::run_graph(
       } else {
         Tensor col(n_rows, 1);
         for (int r = 0; r < n_rows; ++r)
-          col.f32_ptr()[r] = flat.row(row_start + r)[f];
+          col.f32_ptr()[r] =
+              any_f64 ? static_cast<float>(flat.f64_row(row_start + r)[f])
+                      : flat.row(row_start + r)[f];
         vs.put(input_names[f], std::move(col));
       }
     }
   } else {
-    for (const auto& name : input_names) {
+    for (size_t idx = 0; idx < input_names.size(); ++idx) {
+      const auto& name = input_names[idx];
       auto it = inputs.find(name);
       if (it == inputs.end())
         throw std::runtime_error("predict: missing input '" + name + "'");
@@ -155,14 +184,10 @@ void GraphExecutor::run_graph(
           vs.put(name, std::move(slice));
         }
       } else {
-        const bool keep_f64 =
-            src.dtype == omle::rt::DataType::Float64 && !src.is_sparse();
-        const omle::rt::Tensor t =
-            keep_f64
-                ? src
-                : ((src.dtype != omle::rt::DataType::Float32 || src.is_sparse())
-                       ? src.to_float32()
-                       : src);
+        // Converted to the declared width; only an undeclared input keeps
+        // the caller's.
+        const bool keep_f64 = wants_f64(static_cast<int>(idx), src);
+        const omle::rt::Tensor t = as_width(src, keep_f64);
 
         // Always produce an owned tensor so nodes can safely modify in-place.
         // For view tensors (from_buffer) t.row() via const is valid; the slice

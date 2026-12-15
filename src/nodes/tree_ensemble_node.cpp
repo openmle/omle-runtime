@@ -901,8 +901,10 @@ static void traverse_batch_accum(const FlatTree<T>& tree,
                                  const T* OMLE_RESTRICT features, int n_samples,
                                  int n_features, T* OMLE_RESTRICT scores,
                                  int class_idx = 0) {
-  // Depth-1 stump fast path
-  if (tree.n_nodes == 3 && tree.all_less_than && tree.leaf_width == 1) {
+  // Depth-1 stump fast path. It compares without a NaN check (a NaN goes
+  // right), so it is only correct when the stump sends missing values right.
+  if (tree.n_nodes == 3 && tree.all_less_than && tree.leaf_width == 1 &&
+      tree.default_right) {
     traverse_batch_stump(tree, features, n_samples, n_features, scores);
     return;
   }
@@ -1341,7 +1343,12 @@ static void predict_impl(const TreeEnsembleModel<T>& model,
     for (const auto& tr : model.trees) {
       if (!tr.all_less_than) all_lt = false;
       if (!tr.all_less_equal) all_le = false;
-      if (tr.leaf_width != 1 || tr.has_complex) {
+      // The block kernels below compare without a NaN check, so a NaN always
+      // fails the comparison and goes right. That is only correct for a tree
+      // whose every node sends NaN right; with NaN in the batch, any other
+      // tree has to take the per-tree path, which follows default_child.
+      if (tr.leaf_width != 1 || tr.has_complex ||
+          (has_nan && !tr.default_right)) {
         all_lt = all_le = false;
         break;
       }
@@ -1432,7 +1439,12 @@ static void predict_impl(const TreeEnsembleModel<T>& model,
     for (const auto& tr : model.trees) {
       if (!tr.all_less_than) all_lt = false;
       if (!tr.all_less_equal) all_le = false;
-      if (tr.leaf_width != 1 || tr.has_complex) {
+      // The block kernels below compare without a NaN check, so a NaN always
+      // fails the comparison and goes right. That is only correct for a tree
+      // whose every node sends NaN right; with NaN in the batch, any other
+      // tree has to take the per-tree path, which follows default_child.
+      if (tr.leaf_width != 1 || tr.has_complex ||
+          (has_nan && !tr.default_right)) {
         all_lt = all_le = false;
         break;
       }
@@ -1692,6 +1704,13 @@ omle::rt::Status TreeEnsembleNode::execute(ValueStore& vs, int n_rows) const {
   const int no = impl_->n_outputs();
 
   const bool f64 = (dt == omle::rt::DataType::Float64);
+  if (f64 && round_features_f32_) {
+    // NaN survives the round trip, so missing values still route by
+    // default_child.
+    double* p = data_w<double>(features);
+    for (std::size_t i = 0, n = features.numel(); i < n; ++i)
+      p[i] = static_cast<double>(static_cast<float>(p[i]));
+  }
   omle::rt::Tensor scores = omle::rt::Tensor::dense(dt, n_rows, no);
   with_width(f64, [&](auto tag) {
     using T = decltype(tag);

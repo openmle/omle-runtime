@@ -20,6 +20,22 @@ scores = model.predict(X)         # (n_samples,)
 proba  = model.predict_proba(X)   # (n_samples, n_outputs)
 ```
 
+**Inputs and precision.** The model decides the precision it computes in: each
+input is converted to the dtype its `InputSpec` declares, so a float32 array fed
+to a float64 model is computed in float64, and the dtype of the caller's array
+never changes the result. Feed float64 data to a float64 model to keep every
+digit. Text goes in as `str` arrays: one string per row for a text column, and
+for a per-row list of tokens or basket items (an input declared `[-1, -1]`, as
+association-rules models read) a 2-D `dtype=object` array padded with `""`:
+
+```python
+baskets = np.array([["milk", "bread"], ["tea", ""]], dtype=object)
+model.predict(baskets)   # the recommended items per row, padded with ""
+```
+
+Outputs come back in their own dtype: float64 values unrounded, labels and
+recommended items as `str` arrays.
+
 `Model` implements the scikit-learn estimator interface (`predict`,
 `predict_proba`, `fit`, `get_params`, `set_params`, `n_features_in_`,
 `feature_names_in_`), so it can be the final step of a `Pipeline`:
