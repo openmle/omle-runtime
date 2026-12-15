@@ -16,6 +16,7 @@ namespace {
 AttrVal tensor_attr(std::string name) {
   AttrVal a;
   a.tensor_name = std::move(name);
+  a.kind = AttrVal::Kind::Tensor;
   return a;
 }
 
@@ -362,6 +363,7 @@ TEST_F(KnnTest, Imputer) {
 
   AttrVal ft;
   ft.tensor_name = "train_x";
+  ft.kind = AttrVal::Kind::Tensor;
   exec_n(vs, 1, "omle.feature", "KNNImputer", {"q"}, {"y"},
          {{"train_features", ft}, {"n_neighbors", aint({2})}});
   // Nearest (ignoring col 1): row0 dist≈0.14, row1 dist≈1.27, row2 large

@@ -232,8 +232,10 @@ TEST_F(OperatorTest, OneHotEncoder) {
   node.out_names = {"y"};
   AttrVal cats;
   cats.tensor_name = "ohe_cats";
+  cats.kind = AttrVal::Kind::Tensor;
   AttrVal offs;
   offs.tensor_name = "ohe_offsets";
+  offs.kind = AttrVal::Kind::Tensor;
   node.attrs["categories"] = cats;
   node.attrs["category_offsets"] = offs;
   ASSERT_TRUE(node.execute(vs, 3).ok());
