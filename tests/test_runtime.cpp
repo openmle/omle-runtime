@@ -1065,6 +1065,49 @@ TEST(CategoryTables, ConsistentPerColumnEncoderLoadsAndEncodes) {
   }
 }
 
+// A multiclass target: K = 2 values per category and per feature default.
+TEST(CategoryTables, MulticlassTargetEncoderLoadsAndEncodesKColumnsPerFeature) {
+  EncoderTables t{{"a", "b", "x", "y", "z"},
+                  {0, 2, 5},
+                  {.1, .9, .2, .8, .3, .7, .4, .6, .5, .5},
+                  {-1, -2, -3, -4}};
+  auto bytes = encoder_model("TargetEncoder", 2, t);
+  P::OMLEModel proto;
+  ASSERT_TRUE(proto.ParseFromString(bytes));
+  auto* kind = proto.mutable_nodes(0)->add_attributes();
+  kind->set_name("target_kind");
+  kind->set_s("multiclass");
+  ASSERT_TRUE(proto.SerializeToString(&bytes));
+  auto m = Model::load(bytes.data(), bytes.size());
+  ASSERT_TRUE(m.ok()) << m.status().message();
+  auto res = m.value()->predict({{"c0", Tensor::strings(2, 1, {"b", "zz"})},
+                                 {"c1", Tensor::strings(2, 1, {"z", "x"})}});
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  const Tensor& y = res.value().begin()->second;
+  ASSERT_EQ(y.n_cols, 4);
+  EXPECT_DOUBLE_EQ(y.get(0, 0), .2);  // b
+  EXPECT_DOUBLE_EQ(y.get(0, 1), .8);
+  EXPECT_DOUBLE_EQ(y.get(0, 2), .5);  // z
+  EXPECT_DOUBLE_EQ(y.get(0, 3), .5);
+  EXPECT_DOUBLE_EQ(y.get(1, 0), -1);  // unseen: feature 0's defaults
+  EXPECT_DOUBLE_EQ(y.get(1, 1), -2);
+  EXPECT_DOUBLE_EQ(y.get(1, 2), .3);  // x
+  EXPECT_DOUBLE_EQ(y.get(1, 3), .7);
+}
+
+TEST(CategoryTables, MulticlassTargetEncoderWithAShortTableIsRejected) {
+  EncoderTables t{
+      {"a", "b", "x", "y", "z"}, {0, 2, 5}, {.1, .9, .2}, {-1, -2, -3, -4}};
+  auto bytes = encoder_model("TargetEncoder", 2, t);
+  P::OMLEModel proto;
+  ASSERT_TRUE(proto.ParseFromString(bytes));
+  auto* kind = proto.mutable_nodes(0)->add_attributes();
+  kind->set_name("target_kind");
+  kind->set_s("multiclass");
+  ASSERT_TRUE(proto.SerializeToString(&bytes));
+  expect_load_error(bytes, "encoded_values has 3 entries");
+}
+
 TEST(CategoryTables, MoreInputsThanFeaturesIsRejected) {
   // The omle-convert bug: every DataFrame column fed in, tables for two.
   for (const char* op : {"OrdinalEncoder", "TargetEncoder", "OneHotEncoder"}) {

@@ -256,6 +256,53 @@ TEST_F(OpF64Test, NormContinuousKeepsFloat64) {
   EXPECT_DOUBLE_EQ(y.get(0, 0), kBeyondF32Frac);
 }
 
+// Breakpoints (0, 0) (1, 2) (3, 4): slopes 2 then 1.
+static const double kNormX[] = {
+    -1.0, 0.0, 0.5, 1.0, 3.0, 5.0, std::numeric_limits<double>::quiet_NaN()};
+
+TEST_F(OpF64Test, NormContinuousOutlierTreatments) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  struct Case {
+    const char* treatment;  // nullptr: the attribute left out
+    bool map_missing;
+    std::vector<double> want;
+  };
+  const std::vector<Case> cases = {
+      // as_is, the spec's default: the end segments extend past the ends.
+      {nullptr, false, {-2.0, 0.0, 1.0, 2.0, 4.0, 6.0, nan}},
+      {"as_is", false, {-2.0, 0.0, 1.0, 2.0, 4.0, 6.0, nan}},
+      {"as_extreme_values", false, {0.0, 0.0, 1.0, 2.0, 4.0, 4.0, nan}},
+      // The end breakpoints are inside the range, not outliers.
+      {"as_missing_values", false, {nan, 0.0, 1.0, 2.0, 4.0, nan, nan}},
+      {"as_missing_values", true, {9.0, 0.0, 1.0, 2.0, 4.0, 9.0, 9.0}},
+      {"as_is", true, {-2.0, 0.0, 1.0, 2.0, 4.0, 6.0, 9.0}},
+  };
+  for (const auto& c : cases) {
+    auto vs = make_vs();
+    put_const_f64("orig", 1, 3, {0.0, 1.0, 3.0});
+    put_const_f64("norm", 1, 3, {0.0, 2.0, 4.0});
+    put_const("offs", 1, 2, {0.f, 3.f});
+    vs.put("x",
+           Td(7, 1, std::vector<double>(std::begin(kNormX), std::end(kNormX))));
+    AttributeMap attrs = {{"orig_points", atensor("orig")},
+                          {"norm_points", atensor("norm")},
+                          {"point_offsets", atensor("offs")}};
+    if (c.treatment) attrs["outlier_treatment"] = astr(c.treatment);
+    if (c.map_missing) attrs["map_missing_to"] = aflt(9.0);
+    exec_n(vs, 7, "omle.feature", "NormContinuous", {"x"}, {"y"}, attrs);
+    const Tensor& y = vs.get("y");
+    for (int r = 0; r < 7; ++r) {
+      SCOPED_TRACE(std::string(c.treatment ? c.treatment : "(default)") +
+                   (c.map_missing ? " map_missing_to" : "") + " row " +
+                   std::to_string(r));
+      if (std::isnan(c.want[r]))
+        EXPECT_TRUE(std::isnan(y.get(r, 0)));
+      else
+        EXPECT_DOUBLE_EQ(y.get(r, 0), c.want[r]);
+    }
+  }
+}
+
 TEST_F(OpF64Test, TfIdfTransformerKeepsFloat64) {
   auto vs = make_vs();
   const double idf = 1.4054651081081644;
@@ -412,4 +459,143 @@ TEST_F(OpF64Test, OrdinalEncoderLargeNumericTableMatchesScan) {
   EXPECT_EQ(y.get(1, 0), 0.5);   // -0.0 == 0.0
   EXPECT_EQ(y.get(2, 0), -1.0);  // NaN matches nothing
   EXPECT_EQ(y.get(3, 0), -1.0);  // unseen
+}
+
+// ---- Paths the converters' models do not reach (from a coverage run) ------
+
+namespace {
+
+std::shared_ptr<Expr> times_two(const std::string& column) {
+  auto e = std::make_shared<Expr>();
+  ExprApply ap;
+  ap.function = "mul";
+  auto col = std::make_shared<Expr>();
+  col->node = ExprColumn{column};
+  auto two = std::make_shared<Expr>();
+  ScalarVal sv;
+  sv.kind = ScalarVal::Kind::Double;
+  sv.d = 2.0;
+  two->node = ExprLiteral{sv};
+  ap.args = {col, two};
+  e->node = ap;
+  return e;
+}
+
+}  // namespace
+
+TEST_F(OpF64Test, DeriveOverFloat32IsFloat32) {
+  auto vs = make_vs();
+  vs.put("x", Tf(2, 1, {1.5f, -2.0f}));
+  AttrVal expr_attr;
+  expr_attr.expr = times_two("x");
+  exec_n(vs, 2, "omle.core", "Derive", {"x"}, {"y"}, {{"expr", expr_attr}});
+  const Tensor& y = vs.get("y");
+  EXPECT_FALSE(is_f64(y));
+  EXPECT_EQ(y.get(0, 0), 3.0);
+  EXPECT_EQ(y.get(1, 0), -4.0);
+}
+
+TEST_F(OpF64Test, DeriveWithoutAnExpressionIsAnError) {
+  auto vs = make_vs();
+  vs.put("x", Td(1, 1, {1.0}));
+  OperatorNode node;
+  node.domain = "omle.core";
+  node.op = "Derive";
+  node.in_names = {"x"};
+  node.out_names = {"y"};
+  EXPECT_FALSE(node.execute(vs, 1).ok());
+}
+
+TEST_F(OpF64Test, WeightedSumOfOneInputWeighsEachColumn) {
+  // Spark's ElementwiseProduct: one input, a weight per column, as a float
+  // list or as a tensor.
+  auto vs = make_vs();
+  vs.put("x", Td(2, 3, {1, 2, 3, 4, 5, 6}));
+  exec_n(vs, 2, "omle.core", "WeightedSum", {"x"}, {"y"},
+         {{"weights", afloats({2.0, 0.5, -1.0})}});
+  const Tensor& y = vs.get("y");
+  ASSERT_EQ(y.n_cols, 3);
+  EXPECT_EQ(y.get(0, 0), 2.0);
+  EXPECT_EQ(y.get(0, 1), 1.0);
+  EXPECT_EQ(y.get(1, 2), -6.0);
+  put_const("w", 1, 3, {3.0f, 1.0f, 0.0f});
+  exec_n(vs, 2, "omle.core", "WeightedSum", {"x"}, {"z"},
+         {{"weights", atensor("w")}});
+  EXPECT_EQ(vs.get("z").get(1, 0), 12.0);
+  EXPECT_EQ(vs.get("z").get(1, 2), 0.0);
+}
+
+TEST_F(OpF64Test, SplineTransformerFloat32AgreesWithFloat64InEveryMode) {
+  // Cubic splines on knots 0 .. 4 (augmented by 3 on each side), evaluated
+  // inside the range and on both sides of it.
+  put_const(
+      "knots3", 11, 1,
+      {-3.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f});
+  const std::vector<double> xs = {-2.5, -0.25, 0.0, 1.3, 2.75, 4.0, 5.5};
+  std::vector<float> xf(xs.begin(), xs.end());
+  for (const char* mode :
+       {"constant", "linear", "continue", "periodic", "error"}) {
+    SCOPED_TRACE(mode);
+    auto vs = make_vs();
+    vs.put("xf", Tf(7, 1, xf));
+    vs.put("xd", Td(7, 1, xs));
+    const AttributeMap attrs = {{"knots", atensor("knots3")},
+                                {"degree", aint({3})},
+                                {"extrapolation", astr(mode)},
+                                {"include_bias", abool(true)}};
+    exec_n(vs, 7, "omle.feature", "SplineTransformer", {"xf"}, {"yf"}, attrs);
+    exec_n(vs, 7, "omle.feature", "SplineTransformer", {"xd"}, {"yd"}, attrs);
+    const Tensor& yf = vs.get("yf");
+    const Tensor& yd = vs.get("yd");
+    ASSERT_EQ(yf.n_cols, yd.n_cols);
+    for (int r = 0; r < 7; ++r)
+      for (int c = 0; c < yd.n_cols; ++c) {
+        if (std::isnan(yd.get(r, c))) {
+          EXPECT_TRUE(std::isnan(yf.get(r, c))) << r << "," << c;
+        } else {
+          EXPECT_NEAR(yf.get(r, c), yd.get(r, c), 1e-5) << r << "," << c;
+        }
+      }
+  }
+}
+
+TEST_F(OpF64Test, SplineTransformerMissingValues) {
+  put_const("knots1", 5, 1, {-1.0f, 0.0f, 1.0f, 2.0f, 3.0f});
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (const char* policy : {"error", "zeros"}) {
+    SCOPED_TRACE(policy);
+    auto vs = make_vs();
+    vs.put("x", Td(1, 1, {nan}));
+    exec_n(vs, 1, "omle.feature", "SplineTransformer", {"x"}, {"y"},
+           {{"knots", atensor("knots1")},
+            {"degree", aint({1})},
+            {"handle_missing", astr(policy)}});
+    const Tensor& y = vs.get("y");
+    for (int c = 0; c < y.n_cols; ++c) {
+      if (std::string(policy) == "zeros")
+        EXPECT_EQ(y.get(0, c), 0.0);
+      else
+        EXPECT_TRUE(std::isnan(y.get(0, c)));
+    }
+  }
+}
+
+TEST_F(OpF64Test, SplineTransformerRejectsMissingKnotsAndUnknownModes) {
+  put_const("knots1", 5, 1, {-1.0f, 0.0f, 1.0f, 2.0f, 3.0f});
+  auto run = [&](AttributeMap attrs) {
+    auto vs = make_vs();
+    vs.put("x", Td(1, 1, {0.5}));
+    OperatorNode node;
+    node.domain = "omle.feature";
+    node.op = "SplineTransformer";
+    node.in_names = {"x"};
+    node.out_names = {"y"};
+    node.attrs = std::move(attrs);
+    return node.execute(vs, 1);
+  };
+  EXPECT_FALSE(run({{"degree", aint({1})}}).ok());
+  EXPECT_FALSE(run({{"knots", atensor("knots1")},
+                    {"degree", aint({1})},
+                    {"extrapolation", astr("mirror")}})
+                   .ok());
 }

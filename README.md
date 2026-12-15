@@ -27,9 +27,11 @@ builds from source, which needs the native toolchain below.
 <dependency>
   <groupId>io.github.openmle</groupId>
   <artifactId>omle-runtime</artifactId>
-  <version>0.5.1</version>
+  <version>0.5.3</version>
 </dependency>
 ```
+
+The Maven Central badge above shows the latest release.
 
 The published jar carries the native library for every supported platform at
 JNA's own resource paths, so JNA extracts the right one at load time — no
@@ -39,18 +41,9 @@ native toolchain, and no `-Djna.library.path`. A jar built locally with
 ### Spark and PySpark
 
 Provided by [omle-spark](https://github.com/openmle/omle-spark), a separate
-project that depends on this one:
-
-```scala
-libraryDependencies += "io.github.openmle" %% "omle-spark" % "0.5.0"
-```
-
-```bash
-pip install omle-spark
-```
-
-See that project's README for the Scala and PySpark APIs, the Maven spelling,
-and how the jars reach a Spark class-path.
+project that depends on this one. See its README for installation (sbt,
+Maven and pip), the Scala and PySpark APIs, and how the jars reach a Spark
+class-path.
 
 ---
 

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <regex>
@@ -694,7 +695,10 @@ static omle::rt::Status op_sparse_to_dense(ValueStore& vs, int /*n_rows*/,
                                            const std::vector<std::string>& out,
                                            const AttributeMap&) {
   if (in.empty() || out.empty()) return {};
-  vs.put(out[0], vs.get(in[0]).to_float32());
+  // Densified at the stored width: a float64 sparse tensor stays float64.
+  const Tensor& src = vs.get(in[0]);
+  vs.put(out[0], src.dtype == omle::rt::DataType::Float64 ? src.to_float64()
+                                                          : src.to_float32());
   return {};
 }
 
@@ -923,7 +927,7 @@ static omle::rt::Status op_majority_vote(ValueStore& vs, int n_rows,
                                          const AttributeMap&) {
   if (in.empty() || out.empty()) return {};
   Tensor result(n_rows, 1);
-  std::unordered_map<int, int> votes;
+  std::map<int, int> votes;  // ordered: a tie goes to the smallest label
   for (int r = 0; r < n_rows; ++r) {
     votes.clear();
     for (const auto& nm : in) votes[static_cast<int>(vs.get(nm).get(r, 0))]++;
@@ -950,7 +954,7 @@ static omle::rt::Status op_weighted_majority_vote(
   while (weights.size() < in.size()) weights.push_back(1.0);
 
   Tensor result(n_rows, 1);
-  std::unordered_map<int, double> wvotes;
+  std::map<int, double> wvotes;  // ordered: a tie goes to the smallest label
   for (int r = 0; r < n_rows; ++r) {
     wvotes.clear();
     for (size_t k = 0; k < in.size(); ++k)
@@ -1518,35 +1522,78 @@ static omle::rt::Status op_quantile_transformer(
   return {};
 }
 
-// B-spline basis evaluation using the Cox-de Boor recurrence.
-// Accepts the FULL augmented knot vector (length n_t); n_basis = n_t - degree
-// - 1.
-template <typename T>
-static void bspline_basis(const T* t, int n_t, int degree, T x, T* out_basis,
-                          int n_basis) {
-  const int n_intervals = n_t - 1;
-  std::vector<T> d(n_intervals, T(0));
-  T xlast = t[n_t - 1];
-  for (int i = 0; i < n_intervals; ++i)
-    d[i] = (x >= t[i] && (x < t[i + 1] || (x == xlast && i == n_intervals - 1)))
-               ? T(1)
-               : T(0);
-
-  for (int p = 1; p <= degree; ++p) {
-    for (int i = 0; i < n_intervals - p; ++i) {
-      T left = (t[i + p] - t[i] > T(1e-10))
-                   ? (x - t[i]) / (t[i + p] - t[i]) * d[i]
-                   : T(0);
-      T right = (t[i + p + 1] - t[i + 1] > T(1e-10))
-                    ? (t[i + p + 1] - x) / (t[i + p + 1] - t[i + 1]) * d[i + 1]
-                    : T(0);
-      d[i] = left + right;
+// scipy's BSpline evaluation for the k+1 basis functions non-zero at x:
+// the interval as _bspl.find_interval finds it (t[l] <= x < t[l+1] within
+// [t[k], t[n]], x = t[n] in the last; outside, the first or last interval when
+// extrapolating, else none), then de Boor's recursion (_deBoor_D), with
+// derivative order nu in {0, 1}. Returns l, or -1 outside without
+// extrapolation; h[a] is basis function l - k + a.
+static int bspline_nonzero(const double* t, int n_t, int k, double x,
+                           bool extrapolate, int nu, double* h) {
+  const int n = n_t - k - 1;
+  if (!(x >= t[k] && x <= t[n]) && !extrapolate) return -1;
+  int l = k;
+  while (l < n - 1 && x >= t[l + 1]) ++l;
+  std::vector<double> hh(k + 1);
+  h[0] = 1.0;
+  for (int j = 1; j <= k - nu; ++j) {
+    std::copy(h, h + j, hh.begin());
+    h[0] = 0.0;
+    for (int m = 1; m <= j; ++m) {
+      const double xb = t[l + m], xa = t[l + m - j];
+      if (xb == xa) {
+        h[m] = 0.0;
+        continue;
+      }
+      const double w = hh[m - 1] / (xb - xa);
+      h[m - 1] += w * (xb - x);
+      h[m] = w * (x - xa);
     }
   }
-  for (int i = 0; i < n_basis; ++i)
-    out_basis[i] = (i < n_intervals - degree) ? d[i] : T(0);
+  for (int j = k - nu + 1; j <= k; ++j) {
+    std::copy(h, h + j, hh.begin());
+    h[0] = 0.0;
+    for (int m = 1; m <= j; ++m) {
+      const double xb = t[l + m], xa = t[l + m - j];
+      if (xb == xa) {
+        h[m] = 0.0;
+        continue;
+      }
+      const double w = j * hh[m - 1] / (xb - xa);
+      h[m - 1] -= w;
+      h[m] = w;
+    }
+  }
+  return l;
 }
 
+// All n_basis basis values (or first derivatives) at x; NaN outside without
+// extrapolation.
+static void bspline_all(const double* t, int n_t, int k, double x,
+                        bool extrapolate, int nu, double* out, int n_basis) {
+  std::vector<double> h(k + 1);
+  std::fill(out, out + n_basis, 0.0);
+  const int l = bspline_nonzero(t, n_t, k, x, extrapolate, nu, h.data());
+  if (l < 0) {
+    std::fill(out, out + n_basis, std::numeric_limits<double>::quiet_NaN());
+    return;
+  }
+  for (int a = 0; a <= k; ++a) {
+    const int b = l - k + a;
+    if (b >= 0 && b < n_basis) out[b] = h[a];
+  }
+}
+
+// scikit-learn's SplineTransformer.transform, feature by feature on the
+// fitted (augmented) knots t:
+//   inside [t[degree], t[-degree-1]] every mode evaluates the splines;
+//   outside, "constant" sets the first (last) degree columns to their values
+//   at the boundary and the rest to 0, "linear" continues those along their
+//   derivative there (degree + 1 of them for degree <= 1), "continue" extends
+//   the end polynomials, "periodic" wraps x into the period (its first degree
+//   splines absorbing the wrapped ones), and "error" gives null;
+//   a missing x gives null, or zeros with handle_missing = "zeros";
+//   include_bias = false drops each feature's last spline.
 static omle::rt::Status op_spline_transformer(
     ValueStore& vs, int n_rows, const std::vector<std::string>& in,
     const std::vector<std::string>& out, const AttributeMap& attrs) {
@@ -1557,30 +1604,33 @@ static omle::rt::Status op_spline_transformer(
   const Tensor& src = multi ? src_tmp : vs.get(in[0]);
   const int nf = src.n_cols;
 
-  // knots: [n_aug, n_features] — augmented knot vector per feature (from bs.t).
   const Tensor* knots_t =
       resolve_t(vs, in, multi ? in.size() : 1, attrs, "knots");
-  int degree = attr_i(attrs, "degree", 3);
-  bool include_bias = attr_b(attrs, "include_bias", true);
+  const int degree = attr_i(attrs, "degree", 3);
+  const bool include_bias = attr_b(attrs, "include_bias", true);
+  const std::string mode = attr_s(attrs, "extrapolation", "constant");
+  const bool zeros = attr_s(attrs, "handle_missing", "error") == "zeros";
+  if (!knots_t)
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.feature/SplineTransformer: knots are required"};
+  if (mode != "constant" && mode != "linear" && mode != "continue" &&
+      mode != "periodic" && mode != "error")
+    return {
+        omle::rt::ErrorCode::InvalidArgument,
+        "omle.feature/SplineTransformer: unknown extrapolation '" + mode + "'"};
 
-  if (!knots_t) {
-    vs.put(out[0], src);
-    return {};
-  }
-
-  // n_t = number of augmented knots per feature; n_cols should equal nf.
+  // knots: [n_t, n_features], the augmented knot vector of each feature.
   const int n_t = (knots_t->n_cols == nf)
                       ? knots_t->n_rows
                       : static_cast<int>(knots_t->numel() / nf);
-  const int n_basis = n_t - degree - 1;  // standard: length - degree - 1
-  const int n_out = include_bias ? n_basis : n_basis - 1;
+  const int n = n_t - degree - 1;  // B-splines on the knots
+  const bool periodic = (mode == "periodic");
+  const int n_splines = periodic ? n - degree : n;
+  const int n_out = include_bias ? n_splines : n_splines - 1;
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
 
-  // The de Boor recurrence divides by differences of neighbouring knots,
-  // which are small and nearly equal near a repeated knot, so it is evaluated
-  // in double at either storage width and rounded once on write-back.
   Tensor kn64;
   const double* kp = view_w<double>(knots_t, kn64);
-  const int start = include_bias ? 0 : 1;
 
   Tensor result = with_width(wants_f64(src), [&](auto tag) {
     using T = decltype(tag);
@@ -1588,15 +1638,63 @@ static omle::rt::Status op_spline_transformer(
     const T* sp = view_w<T>(src, sview);
     Tensor res = dense_w<T>(n_rows, nf * n_out);
     T* dp = data_w<T>(res);
-    std::vector<double> basis(n_basis), kk(n_t);
-    for (int r = 0; r < n_rows; ++r) {
-      for (int f = 0; f < nf; ++f) {
-        const double x = static_cast<double>(sp[r * nf + f]);
-        for (int k = 0; k < n_t; ++k) kk[k] = kp[k * nf + f];
-        bspline_basis<double>(kk.data(), n_t, degree, x, basis.data(), n_basis);
-        for (int b = start; b < n_basis; ++b)
-          dp[r * nf * n_out + f * n_out + (b - start)] =
-              static_cast<T>(basis[b]);
+    std::vector<double> kk(n_t), basis(n), spl(n_splines);
+    std::vector<double> f_min(n), f_max(n), fp_min(n), fp_max(n);
+    for (int f = 0; f < nf; ++f) {
+      for (int q = 0; q < n_t; ++q) kk[q] = kp[q * nf + f];
+      const double xmin = kk[degree], xmax = kk[n];
+      bspline_all(kk.data(), n_t, degree, xmin, true, 0, f_min.data(), n);
+      bspline_all(kk.data(), n_t, degree, xmax, true, 0, f_max.data(), n);
+      if (degree >= 1) {
+        bspline_all(kk.data(), n_t, degree, xmin, true, 1, fp_min.data(), n);
+        bspline_all(kk.data(), n_t, degree, xmax, true, 1, fp_max.data(), n);
+      } else {
+        std::fill(fp_min.begin(), fp_min.end(), 0.0);
+        std::fill(fp_max.begin(), fp_max.end(), 0.0);
+      }
+      for (int r = 0; r < n_rows; ++r) {
+        double x = static_cast<double>(sp[r * nf + f]);
+        std::fill(spl.begin(), spl.end(), 0.0);
+        if (std::isnan(x)) {
+          if (!zeros) std::fill(spl.begin(), spl.end(), kNaN);
+        } else if (mode == "continue" || mode == "error" || periodic) {
+          if (periodic)
+            x = (xmax - xmin > 0)
+                    ? xmin + std::fmod(std::fmod(x - xmin, xmax - xmin) +
+                                           (xmax - xmin),
+                                       xmax - xmin)
+                    : 0.0;
+          bspline_all(kk.data(), n_t, degree, x, mode != "error", 0,
+                      basis.data(), n);
+          for (int b = 0; b < n; ++b) {
+            if (b < n_splines)
+              spl[b] += basis[b];
+            else
+              spl[b - n_splines] += basis[b];  // periodic wrap
+          }
+        } else if (x >= xmin && x <= xmax) {
+          bspline_all(kk.data(), n_t, degree, x, true, 0, basis.data(), n);
+          std::copy(basis.begin(), basis.begin() + n_splines, spl.begin());
+        } else if (mode == "constant") {
+          for (int j = 0; j < degree && j < n_splines; ++j) {
+            if (x < xmin)
+              spl[j] = f_min[j];
+            else
+              spl[n_splines - degree + j] = f_max[n_splines - degree + j];
+          }
+        } else {  // linear
+          const int dd = degree <= 1 ? degree + 1 : degree;
+          for (int j = 0; j < dd && j < n_splines; ++j) {
+            if (x < xmin) {
+              spl[j] = f_min[j] + (x - xmin) * fp_min[j];
+            } else {
+              const int q = n_splines - 1 - j;
+              spl[q] = f_max[q] + (x - xmax) * fp_max[q];
+            }
+          }
+        }
+        for (int b = 0; b < n_out; ++b)
+          dp[r * nf * n_out + f * n_out + b] = static_cast<T>(spl[b]);
       }
     }
     return res;
@@ -2419,8 +2517,16 @@ static omle::rt::Status op_target_encoder(ValueStore& vs, int n_rows,
   // Both are clamped to the shorter of the two tables they index, as in
   // OrdinalEncoder: the offsets come from the model file, and the loader only
   // checks them when the tables are attributes.
-  const int n_cats =
-      static_cast<int>(std::min(cats_t->numel(), enc_t->numel()));
+  // A multiclass target encodes each category as K values (encoded_values
+  // [C_total, K], default_values [F, K]) and gives K columns per feature.
+  const int n_classes =
+      attr_s(attrs, "target_kind", "regression") == "multiclass"
+          ? std::max<int>(
+                1, static_cast<int>(enc_t->numel() /
+                                    std::max<size_t>(1, cats_t->numel())))
+          : 1;
+  const int n_cats = static_cast<int>(std::min(
+      cats_t->numel(), enc_t->numel() / static_cast<size_t>(n_classes)));
   auto feat_begin = [&](int f) -> int {
     if (offsets_t && offsets_t->numel() > static_cast<std::size_t>(f))
       return std::clamp(static_cast<int>(offsets_t->get(0, f)), 0, n_cats);
@@ -2431,10 +2537,14 @@ static omle::rt::Status op_target_encoder(ValueStore& vs, int n_rows,
       return std::clamp(static_cast<int>(offsets_t->get(0, f + 1)), 0, n_cats);
     return std::min((f + 1) * (n_cats / nf), n_cats);
   };
-  auto default_val = [&](int f) -> double {
-    if (default_t && default_t->numel() > static_cast<std::size_t>(f))
-      return default_t->get(0, f);
+  auto default_val = [&](int f, int j) -> double {
+    const std::size_t at = static_cast<std::size_t>(f) * n_classes + j;
+    if (default_t && default_t->numel() > at)
+      return default_t->get(0, static_cast<int>(at));
     return 0.0;
+  };
+  auto encoded = [&](int k, int j) -> double {
+    return enc_t->get(0, k * n_classes + j);
   };
 
   // Target encodings are means: continuous, and typically float64 in the
@@ -2442,7 +2552,7 @@ static omle::rt::Status op_target_encoder(ValueStore& vs, int n_rows,
   // as OrdinalEncoder's encoded_values -- these feed tree splits.
   const bool f64_out =
       any_f64(vs, in) || (enc_t->dtype == omle::rt::DataType::Float64);
-  OutBuf result(f64_out, n_rows, nf);
+  OutBuf result(f64_out, n_rows, nf * n_classes);
   const bool is_str = vs.get(in[0]).is_string();
 
   if (is_str && cats_t->is_string()) {
@@ -2451,15 +2561,17 @@ static omle::rt::Status op_target_encoder(ValueStore& vs, int n_rows,
       for (int f = 0; f < nf; ++f) {
         const std::string& x =
             per_col ? vs.get(in[f]).str_at(r, 0) : vs.get(in[0]).str_at(r, f);
-        double y = default_val(f);
+        int hit = -1;
         const int lo = feat_begin(f), hi = feat_end(f);
         for (int k = lo; k < hi; ++k) {
           if (cats_t->str_at(0, k) == x) {
-            y = enc_t->get(0, k);
+            hit = k;
             break;
           }
         }
-        result.set(r, f, y);
+        for (int j = 0; j < n_classes; ++j)
+          result.set(r, f * n_classes + j,
+                     hit < 0 ? default_val(f, j) : encoded(hit, j));
       }
     }
   } else {
@@ -2487,15 +2599,17 @@ static omle::rt::Status op_target_encoder(ValueStore& vs, int n_rows,
       for (int f = 0; f < nf; ++f) {
         const double x =
             per_col ? vs.get(in[f]).get(r, 0) : vs.get(in[0]).get(r, f);
-        double y = default_val(f);
+        int hit = -1;
         const int lo = feat_begin(f), hi = feat_end(f);
         for (int k = lo; k < hi; ++k) {
           if (cat_vals[k] == x) {
-            y = enc_t->get(0, k);
+            hit = k;
             break;
           }
         }
-        result.set(r, f, y);
+        for (int j = 0; j < n_classes; ++j)
+          result.set(r, f * n_classes + j,
+                     hit < 0 ? default_val(f, j) : encoded(hit, j));
       }
     }
   }
@@ -2615,10 +2729,15 @@ static omle::rt::Status op_norm_continuous(ValueStore& vs, int n_rows,
                          ? static_cast<int>(off_t->numel()) - 1
                          : nf;
 
-  const std::string treatment =
-      attr_s(attrs, "outlier_treatment", "as_extreme_values");
-  const bool clamp_outliers = (treatment == "as_extreme_values");
+  // The spec's default is as_is: extrapolate along the end segments.
+  const std::string treatment = attr_s(attrs, "outlier_treatment", "as_is");
   const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  double miss_val = kNaN;  // map_missing_to, for a missing input or outlier
+  if (auto it = attrs.find("map_missing_to"); it != attrs.end()) {
+    if (it->second.kind == AttrVal::Kind::Float) miss_val = it->second.f;
+    if (it->second.kind == AttrVal::Kind::Int)
+      miss_val = static_cast<double>(it->second.i);
+  }
 
   // The interpolation below already runs in double -- every operand comes
   // through get(). Only the write-back was float32, which threw that away
@@ -2632,22 +2751,36 @@ static omle::rt::Status op_norm_continuous(ValueStore& vs, int n_rows,
       bend = static_cast<int>(off_t->get(0, f + 1));
     const int n_pts = bend - bstart;
 
+    // y on the segment [lo, lo + 1], extended past its ends for as_is.
+    auto on_segment = [&](int lo, double x) {
+      const double x_lo = orig_t->get(0, lo), x_hi = orig_t->get(0, lo + 1);
+      const double y_lo = norm_t->get(0, lo), y_hi = norm_t->get(0, lo + 1);
+      return y_lo + (x - x_lo) / (x_hi - x_lo) * (y_hi - y_lo);
+    };
+
     for (int r = 0; r < n_rows; ++r) {
       const double x = src.get(r, f);
       double y;
-      if (n_pts == 0) {
+      if (std::isnan(x)) {
+        y = miss_val;
+      } else if (n_pts == 0) {
         y = x;
       } else if (n_pts == 1) {
         y = norm_t->get(0, bstart);
       } else {
         const double x0 = orig_t->get(0, bstart);
         const double xN = orig_t->get(0, bend - 1);
-        if (x <= x0) {
-          y = clamp_outliers ? norm_t->get(0, bstart) : kNaN;
-        } else if (x >= xN) {
-          y = clamp_outliers ? norm_t->get(0, bend - 1) : kNaN;
+        // The breakpoints themselves are inside the range: only a value
+        // strictly beyond an end is an outlier.
+        if (x < x0 || x > xN) {
+          if (treatment == "as_extreme_values")
+            y = norm_t->get(0, x < x0 ? bstart : bend - 1);
+          else if (treatment == "as_missing_values")
+            y = miss_val;
+          else
+            y = on_segment(x < x0 ? bstart : bend - 2, x);
         } else {
-          // Binary search for bracket [lo, lo+1]
+          // Binary search for the bracket [lo, lo + 1] holding x.
           int lo = bstart, hi = bend - 1;
           while (hi - lo > 1) {
             int mid = (lo + hi) / 2;
@@ -2656,10 +2789,7 @@ static omle::rt::Status op_norm_continuous(ValueStore& vs, int n_rows,
             else
               hi = mid;
           }
-          const double x_lo = orig_t->get(0, lo), x_hi = orig_t->get(0, hi);
-          const double y_lo = norm_t->get(0, lo), y_hi = norm_t->get(0, hi);
-          const double t = (x - x_lo) / (x_hi - x_lo);
-          y = y_lo + t * (y_hi - y_lo);
+          y = on_segment(lo, x);
         }
       }
       result.set(r, f, y);
@@ -3605,29 +3735,59 @@ static omle::rt::Status op_knn(ValueStore& vs, int n_rows,
     return {omle::rt::ErrorCode::InvalidArgument,
             "omle.ml/KNN: train_features and train_targets are required"};
 
+  // task_type is the spec's name; "task" ("regression" / "classification")
+  // is what models written before it carry.
+  std::string task = attr_s(attrs, "task_type", "");
+  if (task.empty()) task = attr_s(attrs, "task", "classification");
+  const bool regression = (task == "regression");
   const int k = attr_i(attrs, "n_neighbors", 5);
-  const std::string task = attr_s(attrs, "task", "classification");
   const std::string metric = attr_s(attrs, "metric", "euclidean");
   const std::string wt = attr_s(attrs, "weights", "uniform");
-  const double p = attr_float(attrs, "p", 2.0);
   const bool use_distance = (wt == "distance");
-  const std::string neighbor_mode = attr_s(attrs, "neighbor_mode", "knn");
-  const bool is_radius = (neighbor_mode == "radius");
+  // "k_neighbors" is the spec's name, "knn" the older one.
+  const bool is_radius =
+      (attr_s(attrs, "neighbor_mode", "k_neighbors") == "radius");
   const double radius = attr_float(attrs, "radius", 1.0);
 
-  // Gather all variadic inputs into one dense query matrix.
+  if (metric != "euclidean" && metric != "manhattan" && metric != "minkowski" &&
+      metric != "chebyshev" && metric != "cosine")
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.ml/KNN: metric '" + metric + "' is not supported"};
+  if (wt != "uniform" && wt != "distance")
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.ml/KNN: weights must be uniform or distance"};
+
+  // Minkowski p: metric_param_names / metric_param_values, or the older "p".
+  double p = attr_float(attrs, "p", 2.0);
+  {
+    auto names = attrs.find("metric_param_names");
+    if (names != attrs.end()) {
+      const Tensor* values = resolve_t(vs, {}, 0, attrs, "metric_param_values");
+      for (size_t n = 0; n < names->second.strings.size(); ++n)
+        if (names->second.strings[n] == "p" && values &&
+            static_cast<int>(n) < values->n_rows * values->n_cols)
+          p = values->get(static_cast<int>(n) / std::max(1, values->n_cols),
+                          static_cast<int>(n) % std::max(1, values->n_cols));
+    }
+  }
+
+  // An empty neighbourhood (radius mode): an error by default, else the
+  // default_target; a classifier's outlier_label also stands for one.
+  const std::string empty_policy =
+      attr_s(attrs, "empty_neighbor_policy", "error");
+  const Tensor* default_target =
+      attr_tensor(attrs, "default_target").empty()
+          ? nullptr
+          : resolve_t(vs, {}, 0, attrs, "default_target");
+  const std::string outlier_ref = attr_tensor(attrs, "outlier_label");
+  const Tensor* outlier = outlier_ref.empty()
+                              ? nullptr
+                              : resolve_t(vs, {}, 0, attrs, "outlier_label");
+
   Tensor query_in = concat_inputs(vs, in, n_rows);
   const bool f64_out = wants_f64(query_in);
-
-  // Both matrices are materialised in float64 once, up front. Distances
-  // decide the neighbour set, and two training points can sit a float32 ulp
-  // apart, so ranking them from narrowed coordinates picks a different set of
-  // neighbours entirely -- not a small numeric wobble in the output but a
-  // different answer. The copy is one pass over data that to_float32() was
-  // already copying anyway.
+  // Distances decide the neighbour set, so both sides are float64.
   Tensor query = query_in.to_float64();
-  // The constants' FLOAT64 copies: widening the narrowed float32 ones lost
-  // what this was meant to keep.
   Tensor train_x = resolve_t(vs, {}, 0, attrs, "train_features")->to_float64();
   const Tensor& train_y = *resolve_t(vs, {}, 0, attrs, "train_targets");
 
@@ -3637,135 +3797,145 @@ static omle::rt::Status op_knn(ValueStore& vs, int n_rows,
     return {omle::rt::ErrorCode::InvalidArgument,
             "omle.ml/KNN: empty training set"};
   const int kk = std::min(k, M);
+  // A regressor's targets are [M] or [M, T]: one output column per target.
+  const int T = regression ? std::max(1, train_y.n_cols) : 1;
 
   auto compute_dist = [&](const double* q, const double* t) -> double {
     if (metric == "manhattan") {
       double s = 0.0;
       for (int d = 0; d < D; ++d) s += std::fabs(q[d] - t[d]);
       return s;
-    } else if (metric == "cosine") {
+    }
+    if (metric == "chebyshev") {
+      double s = 0.0;
+      for (int d = 0; d < D; ++d) s = std::max(s, std::fabs(q[d] - t[d]));
+      return s;
+    }
+    if (metric == "cosine") {
       double dot = 0.0, nq = 0.0, nt = 0.0;
       for (int d = 0; d < D; ++d) {
         dot += q[d] * t[d];
         nq += q[d] * q[d];
         nt += t[d] * t[d];
       }
-      double denom = std::sqrt(nq) * std::sqrt(nt);
-      return denom > 1e-12 ? 1.0 - dot / denom : 1.0;
-    } else if (metric == "minkowski") {
+      const double denom = std::sqrt(nq) * std::sqrt(nt);
+      return denom > 0.0 ? 1.0 - dot / denom : 1.0;
+    }
+    if (metric == "minkowski" && p != 2.0) {
+      if (p == 1.0) {
+        double s = 0.0;
+        for (int d = 0; d < D; ++d) s += std::fabs(q[d] - t[d]);
+        return s;
+      }
       double s = 0.0;
       for (int d = 0; d < D; ++d) s += std::pow(std::fabs(q[d] - t[d]), p);
       return std::pow(s, 1.0 / p);
-    } else {
-      double s = 0.0;
-      for (int d = 0; d < D; ++d) {
-        const double diff = q[d] - t[d];
-        s += diff * diff;
-      }
-      return std::sqrt(s);
     }
+    double s = 0.0;
+    for (int d = 0; d < D; ++d) {
+      const double diff = q[d] - t[d];
+      s += diff * diff;
+    }
+    return std::sqrt(s);
   };
 
   const int n_classes = attr_i(attrs, "n_classes", 2);
-  const bool emit_prob = (out.size() > 1 && task != "regression");
-  const int prob_cols = n_classes;
+  const bool emit_prob = (out.size() > 1 && !regression);
 
-  OutBuf result(f64_out, n_rows, 1);
-  OutBuf probs(f64_out, emit_prob ? n_rows : 0, emit_prob ? prob_cols : 1);
+  OutBuf result(f64_out, n_rows, T);
+  OutBuf probs(f64_out, emit_prob ? n_rows : 0, emit_prob ? n_classes : 1);
   std::vector<std::pair<double, int>> dist_buf(M);
-
-  // outlier_label for radius mode (classification): class to use when no
-  // neighbor found
-  const std::string outlier_ref = attr_tensor(attrs, "outlier_label");
-  double outlier_val = 0.0;
-  if (!outlier_ref.empty()) {
-    const Tensor& ot = vs.get(outlier_ref);
-    if (ot.n_rows > 0) outlier_val = ot.get(0, 0);
-  }
+  std::vector<double> w;
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  auto by_distance = [](const std::pair<double, int>& a,
+                        const std::pair<double, int>& b) {
+    return a.first < b.first || (a.first == b.first && a.second < b.second);
+  };
 
   for (int s = 0; s < n_rows; ++s) {
     const double* q = query.f64_row(s);
     for (int i = 0; i < M; ++i)
       dist_buf[i] = {compute_dist(q, train_x.f64_row(i)), i};
 
-    // Determine neighbor set: k nearest OR all within radius.
-    int n_neighbors_used;
+    int used;
     if (is_radius) {
-      std::sort(
-          dist_buf.begin(), dist_buf.end(),
-          [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
-            return a.first < b.first;
-          });
-      n_neighbors_used = 0;
-      for (int i = 0; i < M; ++i) {
-        if (dist_buf[i].first <= radius)
-          ++n_neighbors_used;
-        else
-          break;
-      }
+      std::sort(dist_buf.begin(), dist_buf.end(), by_distance);
+      used = 0;
+      while (used < M && dist_buf[used].first <= radius) ++used;
     } else {
-      std::partial_sort(
-          dist_buf.begin(), dist_buf.begin() + kk, dist_buf.end(),
-          [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
-            return a.first < b.first;
-          });
-      n_neighbors_used = kk;
+      std::partial_sort(dist_buf.begin(), dist_buf.begin() + kk, dist_buf.end(),
+                        by_distance);
+      used = kk;
     }
 
-    if (task == "regression") {
-      double num = 0.0, denom = 0.0;
-      for (int j = 0; j < n_neighbors_used; ++j) {
-        const double dist = dist_buf[j].first;
-        const double yval = train_y.get(dist_buf[j].second, 0);
-        const double w =
-            use_distance ? ((dist > 1e-12) ? 1.0 / dist : 1e12) : 1.0;
-        num += w * yval;
-        denom += w;
-      }
-      result.set(s, 0, (denom > 0.0) ? num / denom : 0.0);
-    } else {
-      if (n_neighbors_used == 0) {
-        // radius mode with no neighbors: use outlier label
-        result.set(s, 0, outlier_val);
+    if (used == 0) {
+      if (!regression && outlier) {
+        const double label = outlier->get(0, 0);
+        result.set(s, 0, label);
         if (emit_prob) {
-          for (int c = 0; c < prob_cols; ++c) probs.set(s, c, 0.0);
-          int outlier_cls = static_cast<int>(outlier_val);
-          if (outlier_cls >= 0 && outlier_cls < prob_cols)
-            probs.set(s, outlier_cls, 1.0);
+          const int c = static_cast<int>(label);
+          for (int j = 0; j < n_classes; ++j)
+            probs.set(s, j, (j == c) ? 1.0 : 0.0);
         }
         continue;
       }
-      std::unordered_map<int, double> votes;
-      double total_w = 0.0;
-      for (int j = 0; j < n_neighbors_used; ++j) {
-        int cls = static_cast<int>(train_y.get(dist_buf[j].second, 0));
-        const double dist = dist_buf[j].first;
-        const double w =
-            use_distance ? ((dist > 1e-12) ? 1.0 / dist : 1e12) : 1.0;
-        votes[cls] += w;
-        total_w += w;
+      if (empty_policy == "default_value" && default_target) {
+        for (int t = 0; t < T; ++t)
+          result.set(
+              s, t,
+              default_target->get(0, std::min(t, default_target->n_cols - 1)));
+        if (emit_prob)
+          for (int j = 0; j < n_classes; ++j) probs.set(s, j, kNaN);
+        continue;
       }
-      // Ties broken by lowest class index, matching sklearn's np.argmax
-      // behavior.
-      int best_cls = -1;
-      double best_score = -1.0;
-      for (const auto& kv : votes)
-        if (kv.second > best_score ||
-            (kv.second == best_score && kv.first < best_cls)) {
-          best_score = kv.second;
-          best_cls = kv.first;
-        }
-      result.set(s, 0, static_cast<double>(best_cls));
-
-      if (emit_prob) {
-        for (int c = 0; c < n_classes; ++c) {
-          auto it = votes.find(c);
-          probs.set(s, c,
-                    (it != votes.end() && total_w > 0.0) ? it->second / total_w
-                                                         : 0.0);
-        }
-      }
+      return {omle::rt::ErrorCode::InvalidArgument,
+              "omle.ml/KNN: a row has no neighbour within the radius"};
     }
+
+    // scikit-learn's weights: 1/d, except that a row with a neighbour at
+    // distance 0 weighs those neighbours 1 and the others 0.
+    w.assign(used, 1.0);
+    if (use_distance) {
+      bool any_zero = false;
+      for (int j = 0; j < used; ++j) any_zero |= (dist_buf[j].first == 0.0);
+      for (int j = 0; j < used; ++j)
+        w[j] = any_zero ? (dist_buf[j].first == 0.0 ? 1.0 : 0.0)
+                        : 1.0 / dist_buf[j].first;
+    }
+
+    if (regression) {
+      double denom = 0.0;
+      for (int j = 0; j < used; ++j) denom += w[j];
+      for (int t = 0; t < T; ++t) {
+        double num = 0.0;
+        for (int j = 0; j < used; ++j)
+          num += w[j] * train_y.get(dist_buf[j].second, t);
+        result.set(s, t, use_distance ? num / denom : num / used);
+      }
+      continue;
+    }
+
+    std::map<int, double> votes;  // ordered: a tie goes to the smaller label
+    double total = 0.0;
+    for (int j = 0; j < used; ++j) {
+      votes[static_cast<int>(train_y.get(dist_buf[j].second, 0))] += w[j];
+      total += w[j];
+    }
+    int best = votes.begin()->first;
+    double best_w = votes.begin()->second;
+    for (const auto& [c, cw] : votes)
+      if (cw > best_w) {
+        best = c;
+        best_w = cw;
+      }
+    result.set(s, 0, static_cast<double>(best));
+    if (emit_prob)
+      for (int c = 0; c < n_classes; ++c) {
+        auto it = votes.find(c);
+        probs.set(
+            s, c,
+            (it != votes.end() && total > 0.0) ? it->second / total : 0.0);
+      }
   }
   vs.put(out[0], result.take());
   if (emit_prob) vs.put(out[1], probs.take());
@@ -4687,9 +4857,6 @@ template void power_transformer_impl<float>(float*, const double*, int,
                                             const std::string&);
 template void power_transformer_impl<double>(double*, const double*, int,
                                              const std::string&);
-
-template void bspline_basis<double>(const double*, int, int, double, double*,
-                                    int);
 
 template double probit<double>(double);
 

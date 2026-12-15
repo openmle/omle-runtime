@@ -1084,8 +1084,12 @@ static std::unique_ptr<GraphNode> convert_tree(const P::Node& node,
     const P::Tensor* tp = unwrap_tv(tv, raw);
     return tp && tensor_is_f64(*tp);
   };
+  // A float64 leaf vector (a classifier's probabilities, a multi-target
+  // regressor's values) keeps the tree in float64, as a float64 leaf value
+  // does and as the ensemble's check has it.
   const bool f64 = tree_tv_is_f64(node.tree().split_threshold()) ||
-                   tree_tv_is_f64(node.tree().leaf_value());
+                   tree_tv_is_f64(node.tree().leaf_value()) ||
+                   tree_tv_is_f64(node.tree().leaf_vector());
   auto impl = f64 ? make_tree_ensemble_impl_f64(inp)
                   : make_tree_ensemble_impl(narrow_tree_ensemble_model(inp));
   auto gn = std::make_unique<TreeEnsembleNode>(std::move(impl));
@@ -1704,13 +1708,22 @@ static void validate_category_tables(const P::Node& node,
       fail("category_offsets ends at " + std::to_string(prev) +
            " but categories has " + std::to_string(n_cats) + " entries");
   }
+  // TargetEncoder with a multiclass target holds K values per category
+  // ([C_total, K]) and per feature default ([F, K]).
+  long long per_cat = 1;
+  if (const auto it = attrs.find("target_kind");
+      it != attrs.end() && it->second.s == "multiclass") {
+    if (const Tensor* vals = find("encoded_values"); vals && n_cats > 0)
+      per_cat = std::max<long long>(
+          1, static_cast<long long>(vals->numel()) / n_cats);
+  }
   if (const Tensor* vals = find("encoded_values")) {
-    if (static_cast<long long>(vals->numel()) != n_cats)
+    if (static_cast<long long>(vals->numel()) != n_cats * per_cat)
       fail("encoded_values has " + std::to_string(vals->numel()) +
            " entries but categories has " + std::to_string(n_cats));
   }
   if (const Tensor* defs = find("default_values"); defs && n_feat >= 0) {
-    if (static_cast<long long>(defs->numel()) != n_feat)
+    if (static_cast<long long>(defs->numel()) != n_feat * per_cat)
       fail("default_values has " + std::to_string(defs->numel()) +
            " entries but category_offsets describes " + std::to_string(n_feat) +
            " features");

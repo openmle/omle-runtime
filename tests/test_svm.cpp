@@ -548,3 +548,29 @@ TEST_F(SvmTest, Float64MulticlassPredictionIsArgmax) {
   EXPECT_EQ(pred[1], 2);  // [9, 1, 10]
   EXPECT_EQ(pred[2], 1);  // [-3, 1, -2]
 }
+
+TEST_F(SvmTest, MulticlassOvoWithoutPlattGivesVotesAndScikitLearnsDecision) {
+  // Three classes, one support vector each, dual coefficients zero: each
+  // pairwise decision is its intercept. d(0,1) = 1 and d(0,2) = 1 vote for
+  // class 0, d(1,2) = -1 for class 2. scikit-learn's decision_function
+  // (one-vs-rest shape) is votes + s / (3 (|s| + 1)), s the summed
+  // confidences: s0 = d01 + d02 = 2, s1 = -d01 + d12 = -2, s2 = -d02 - d12 = 0.
+  auto node = make_svm_node(
+      SVMKind::Kernel, KernelType::Linear, {},
+      /*intercept=*/{1.0f, 1.0f, -1.0f},
+      /*support_vectors=*/{0.0f, 1.0f, 2.0f},
+      /*dual=*/std::vector<float>(6, 0.0f), 1.0, 3, 0.0, /*n_sv=*/3,
+      /*n_features=*/1, /*n_outputs=*/3, PostTransform::Identity,
+      /*prob_a=*/{}, /*prob_b=*/{}, /*n_support=*/{1, 1, 1});
+  node->in_names = {"X"};
+  node->out_names = {"y_pred", "decision"};
+  auto vs = make_vs();
+  vs.put("X", F32(1, 1, {0.0f}));
+  ASSERT_TRUE(node->execute(vs, 1).ok());
+  EXPECT_EQ(vs.get("y_pred").i64_ptr()[0], 0);
+  const auto& d = vs.get("decision");
+  ASSERT_EQ(d.n_cols, 3);
+  EXPECT_NEAR(d.at(0, 0), 2.0f + 2.0f / 9.0f, 1e-5f);
+  EXPECT_NEAR(d.at(0, 1), -2.0f / 9.0f, 1e-5f);
+  EXPECT_NEAR(d.at(0, 2), 1.0f, 1e-5f);
+}

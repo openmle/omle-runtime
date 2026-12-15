@@ -201,6 +201,21 @@ TEST_F(OpTest, MajorityVote) {
   EXPECT_FLOAT_EQ(y.at(1, 0), 3.0f);  // 2,3,3 → 3 wins
 }
 
+TEST_F(OpTest, MajorityVoteTieGoesToTheSmallestLabel) {
+  // Two voters disagreeing, in either order: scikit-learn's hard
+  // VotingClassifier takes the smaller label (np.argmax of the counts).
+  auto vs = make_vs();
+  vs.put("v0", Tf(2, 1, {2.0f, 1.0f}));
+  vs.put("v1", Tf(2, 1, {1.0f, 2.0f}));
+  exec_n(vs, 2, "omle.core", "MajorityVote", {"v0", "v1"}, {"y"});
+  EXPECT_FLOAT_EQ(vs.get("y").at(0, 0), 1.0f);
+  EXPECT_FLOAT_EQ(vs.get("y").at(1, 0), 1.0f);
+  exec_n(vs, 2, "omle.core", "WeightedMajorityVote", {"v0", "v1"}, {"w"},
+         {{"weights", afloats({0.5, 0.5})}});
+  EXPECT_FLOAT_EQ(vs.get("w").at(0, 0), 1.0f);
+  EXPECT_FLOAT_EQ(vs.get("w").at(1, 0), 1.0f);
+}
+
 TEST_F(OpTest, WeightedMajorityVote) {
   auto vs = make_vs();
   vs.put("v0", Tf(1, 1, {1.0f}));
