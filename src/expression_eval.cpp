@@ -120,8 +120,8 @@ static const std::unordered_map<std::string, EvalFn> fn_table = {
     // zero (Spark's ROUND).
     UNARY("rint", std::nearbyint(x)),
     // Infinite when either argument is, even with the other NaN, as IEEE 754
-    // and C define hypot. Stated here rather than left to std::hypot, which
-    // returns NaN for (inf, NaN) on MSVC.
+    // and C define hypot: stated here rather than left to each platform's
+    // std::hypot.
     BINARY("hypot", std::isinf(x) || std::isinf(y)
                         ? std::numeric_limits<double>::infinity()
                         : std::hypot(x, y)),

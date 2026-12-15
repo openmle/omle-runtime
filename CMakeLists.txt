@@ -18,6 +18,8 @@ endif()
 # Detect compiler and apply aggressive opts
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    # -fno-finite-math-only: null is NaN, so NaN and infinity must keep their
+    # IEEE 754 behaviour under -ffast-math.
     add_compile_options(-O3 -DNDEBUG -ffast-math -fno-finite-math-only -funroll-loops)
     add_compile_options(-fomit-frame-pointer)
 
@@ -45,7 +47,11 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
       add_compile_options(-mavx2 -mfma)
     endif()
   elseif(MSVC)
-    add_compile_options(/O2 /DNDEBUG /arch:AVX2 /fp:fast)
+    # /fp:precise, not /fp:fast: the runtime represents null as NaN and relies
+    # on NaN and infinity behaving as IEEE 754 says (isnan, isinf, comparisons).
+    # /fp:fast lets MSVC assume neither occurs, and has no counterpart to the
+    # -fno-finite-math-only that keeps them working under -ffast-math above.
+    add_compile_options(/O2 /DNDEBUG /arch:AVX2 /fp:precise)
   endif()
 endif()
 
