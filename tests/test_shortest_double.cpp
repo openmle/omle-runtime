@@ -30,12 +30,22 @@ double from_bits(uint64_t b) {
   return d;
 }
 
+// -0.0 the compiler cannot see: the build's -ffast-math implies
+// -fno-signed-zeros, under which GCC rewrites a -0.0 it knows at compile time
+// (a literal, -x of a zero, a constant built from its bits, even one then
+// stored to a volatile double) as +0.0. Only the bits pass through the
+// volatile, so no floating-point zero exists until run time, as with data.
+double negative_zero() {
+  volatile uint64_t bits = 0x8000000000000000ULL;
+  return from_bits(bits);
+}
+
 // Values where shortest-digit printing is hardest: powers of two (whose
 // rounding interval is lopsided), the extremes, subnormals, and the points
 // where plain switches between fixed and scientific.
 std::vector<double> edge_values() {
   std::vector<double> v = {0.0,
-                           -0.0,
+                           negative_zero(),
                            1.0,
                            -1.0,
                            0.1,
@@ -86,7 +96,24 @@ std::string via_to_chars(double x, ShortestFormat f) {
   return std::string(buf, r.ptr);
 }
 
+// Whether to_chars, in this process, prints subnormals as zero. The tests are
+// linked with -ffast-math, whose startup code flushes subnormals to zero (x86
+// DAZ/FTZ, ARM FZ), and libstdc++'s to_chars then prints the smallest one as
+// "0" while the search reads its bits. The runtime runs inside a host process
+// (Python, the JVM) that sets no such mode, where the two agree.
+bool to_chars_flushes_subnormals() {
+  return via_to_chars(from_bits(1), ShortestFormat::Plain) == "0";
+}
+
+// From the bits: in the same mode std::fpclassify calls a subnormal FP_ZERO.
+bool is_subnormal(double x) {
+  uint64_t b;
+  std::memcpy(&b, &x, sizeof b);
+  return (b & 0x7FF0000000000000ULL) == 0 && (b & 0x000FFFFFFFFFFFFFULL) != 0;
+}
+
 void expect_agree(double x) {
+  if (is_subnormal(x) && to_chars_flushes_subnormals()) return;
   for (ShortestFormat f : kFormats)
     ASSERT_EQ(shortest_by_search(x, f), via_to_chars(x, f))
         << "x = " << std::hexfloat << x << ", format " << static_cast<int>(f);
@@ -100,7 +127,9 @@ void expect_agree(double x) {
 TEST(ShortestDouble, SearchAgreesWithToCharsOnEdgeValues) {
   for (double x : edge_values()) {
     expect_agree(x);
-    expect_agree(-x);
+    // -x of a zero may be folded to +0.0 under -ffast-math; negative_zero()
+    // is in the list already.
+    if (x != 0.0) expect_agree(-x);
   }
 }
 
@@ -154,11 +183,12 @@ TEST(ShortestDouble, SearchRoundTrips) {
 
 TEST(ShortestDouble, KnownTexts) {
   // Negative zero keeps its sign in both paths, -ffast-math notwithstanding.
-  EXPECT_TRUE(sign_bit(-0.0));
+  const double nz = negative_zero();
+  EXPECT_TRUE(sign_bit(nz));
   EXPECT_FALSE(sign_bit(0.0));
-  EXPECT_EQ(shortest_double(-0.0), "-0");
-  EXPECT_EQ(shortest_by_search(-0.0, ShortestFormat::Plain), "-0");
-  EXPECT_EQ(shortest_by_search(-0.0, ShortestFormat::Scientific), "-0e+00");
+  EXPECT_EQ(shortest_double(nz), "-0");
+  EXPECT_EQ(shortest_by_search(nz, ShortestFormat::Plain), "-0");
+  EXPECT_EQ(shortest_by_search(nz, ShortestFormat::Scientific), "-0e+00");
   EXPECT_EQ(shortest_double(1.0), "1");
   EXPECT_EQ(shortest_double(2.5), "2.5");
   EXPECT_EQ(shortest_double(0.1), "0.1");

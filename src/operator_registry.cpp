@@ -4508,9 +4508,10 @@ static omle::rt::Status op_count_vectorizer(ValueStore& vs, int n_rows,
 // the shortest round trip, as Java 19+ prints them; earlier Java can print
 // more digits for some values.
 static std::string java_double_string(double x) {
+  const bool neg = sign_bit(x);  // not x < 0 or x == 0.0: see sign_bit
   if (std::isnan(x)) return "NaN";
-  if (std::isinf(x)) return x > 0 ? "Infinity" : "-Infinity";
-  if (x == 0.0) return sign_bit(x) ? "-0.0" : "0.0";
+  if (std::isinf(x)) return neg ? "-Infinity" : "Infinity";
+  if (is_zero_bits(x)) return neg ? "-0.0" : "0.0";
   const double ax = std::fabs(x);
   if (ax >= 1e-3 && ax < 1e7) {
     std::string s = shortest_double(x, ShortestFormat::Fixed);
