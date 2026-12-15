@@ -153,6 +153,12 @@ TEST(ShortestDouble, SearchRoundTrips) {
 #endif
 
 TEST(ShortestDouble, KnownTexts) {
+  // Negative zero keeps its sign in both paths, -ffast-math notwithstanding.
+  EXPECT_TRUE(sign_bit(-0.0));
+  EXPECT_FALSE(sign_bit(0.0));
+  EXPECT_EQ(shortest_double(-0.0), "-0");
+  EXPECT_EQ(shortest_by_search(-0.0, ShortestFormat::Plain), "-0");
+  EXPECT_EQ(shortest_by_search(-0.0, ShortestFormat::Scientific), "-0e+00");
   EXPECT_EQ(shortest_double(1.0), "1");
   EXPECT_EQ(shortest_double(2.5), "2.5");
   EXPECT_EQ(shortest_double(0.1), "0.1");

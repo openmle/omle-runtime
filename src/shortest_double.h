@@ -16,8 +16,10 @@
 #include <charconv>
 #include <clocale>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <string>
 
@@ -30,6 +32,16 @@
 #endif
 
 namespace omle::rt::impl {
+
+// The sign bit, read from the representation. std::signbit is not enough:
+// the Release build's -ffast-math implies -fno-signed-zeros, under which GCC
+// folds std::signbit(x) to false once it knows x == 0, so -0.0 would print
+// as 0.
+inline bool sign_bit(double x) {
+  uint64_t bits;
+  std::memcpy(&bits, &x, sizeof bits);
+  return (bits >> 63) != 0;
+}
 
 // |x| = 0.d1 d2 ... dk x 10^point: the digits (no leading or trailing zeros)
 // and where the decimal point goes, for a finite, nonzero x.
@@ -158,10 +170,10 @@ inline std::string format_scientific(bool negative, const DecimalDigits& d) {
 enum class ShortestFormat { Plain, Fixed, Scientific };
 
 inline std::string shortest_by_search(double x, ShortestFormat f) {
-  if (std::isnan(x)) return std::signbit(x) ? "-nan" : "nan";  // as to_chars
+  if (std::isnan(x)) return sign_bit(x) ? "-nan" : "nan";  // as to_chars
   if (std::isinf(x)) return x < 0 ? "-inf" : "inf";
   if (x == 0.0) {
-    const std::string z = std::signbit(x) ? "-0" : "0";
+    const std::string z = sign_bit(x) ? "-0" : "0";
     return f == ShortestFormat::Scientific ? z + "e+00" : z;
   }
   const DecimalDigits d = shortest_digits_search(x);

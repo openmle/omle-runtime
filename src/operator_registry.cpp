@@ -4510,7 +4510,7 @@ static omle::rt::Status op_count_vectorizer(ValueStore& vs, int n_rows,
 static std::string java_double_string(double x) {
   if (std::isnan(x)) return "NaN";
   if (std::isinf(x)) return x > 0 ? "Infinity" : "-Infinity";
-  if (x == 0.0) return std::signbit(x) ? "-0.0" : "0.0";
+  if (x == 0.0) return sign_bit(x) ? "-0.0" : "0.0";
   const double ax = std::fabs(x);
   if (ax >= 1e-3 && ax < 1e7) {
     std::string s = shortest_double(x, ShortestFormat::Fixed);
