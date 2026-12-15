@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -19,6 +18,7 @@
 #include "expression_eval.h"
 #include "math_utils.h"
 #include "omle/status.h"
+#include "shortest_double.h"
 #include "status_macros.h"
 #include "unicode_text.h"
 #include "width_dispatch.h"
@@ -132,11 +132,7 @@ static inline double flat_get_or(const Tensor* t, int i, double def) {
 // The key a categorical value is matched by: the string itself, or a number's
 // shortest round-trip decimal form (1 for 1.0, 2.5), so a numeric input meets
 // labels stored as strings ("1") as well as numeric ones.
-static std::string number_key(double v) {
-  char buf[32];
-  auto r = std::to_chars(buf, buf + sizeof(buf), v);
-  return std::string(buf, r.ptr);
-}
+static std::string number_key(double v) { return shortest_double(v); }
 static std::string cell_key(const Tensor& t, int i) {
   if (t.is_string()) return t.str_data()[i];
   return number_key(flat_get(t, i));
@@ -4515,17 +4511,13 @@ static std::string java_double_string(double x) {
   if (std::isnan(x)) return "NaN";
   if (std::isinf(x)) return x > 0 ? "Infinity" : "-Infinity";
   if (x == 0.0) return std::signbit(x) ? "-0.0" : "0.0";
-  char buf[64];
   const double ax = std::fabs(x);
   if (ax >= 1e-3 && ax < 1e7) {
-    auto r = std::to_chars(buf, buf + sizeof(buf), x, std::chars_format::fixed);
-    std::string s(buf, r.ptr);
+    std::string s = shortest_double(x, ShortestFormat::Fixed);
     if (s.find('.') == std::string::npos) s += ".0";
     return s;
   }
-  auto r =
-      std::to_chars(buf, buf + sizeof(buf), x, std::chars_format::scientific);
-  std::string s(buf, r.ptr);
+  const std::string s = shortest_double(x, ShortestFormat::Scientific);
   const size_t e = s.find('e');
   std::string mant = s.substr(0, e);
   if (mant.find('.') == std::string::npos) mant += ".0";
