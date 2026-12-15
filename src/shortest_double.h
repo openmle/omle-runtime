@@ -21,7 +21,7 @@
 #include <initializer_list>
 #include <string>
 
-#if defined(__APPLE__) && \
+#if defined(__APPLE__) &&                                     \
     defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && \
     __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 130300
 #define OMLE_HAVE_FP_TO_CHARS 0

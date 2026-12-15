@@ -131,13 +131,13 @@ TEST(ShortestDouble, SpecialValuesMatchToChars) {
 TEST(ShortestDouble, SearchIgnoresTheDecimalComma) {
   // printf and strtod follow LC_NUMERIC; the search must read its own output
   // back whatever separator the locale uses.
-  const char* names[] = {"de_DE.UTF-8", "de_DE.utf8", "de_DE", "German_Germany"};
+  const char* names[] = {"de_DE.UTF-8", "de_DE.utf8", "de_DE",
+                         "German_Germany"};
   const char* set = nullptr;
   for (const char* n : names)
     if ((set = std::setlocale(LC_NUMERIC, n))) break;
   if (!set) GTEST_SKIP() << "no locale with a decimal comma installed";
-  for (double x : {0.1, 2.5, 1.0 / 3.0, 1e-7, 1.5e21, 123.456})
-    expect_agree(x);
+  for (double x : {0.1, 2.5, 1.0 / 3.0, 1e-7, 1.5e21, 123.456}) expect_agree(x);
   std::setlocale(LC_NUMERIC, "C");
 }
 
