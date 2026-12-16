@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <cmath>
 #include <limits>
 #include <locale>
@@ -11,6 +10,7 @@
 #include <unordered_set>
 
 #include "math_utils.h"
+#include "shortest_double.h"
 #include "status_macros.h"
 #include "unicode_text.h"
 
@@ -250,10 +250,9 @@ std::string ecma_number(double x) {
   if (std::isnan(x)) return "";
   if (std::isinf(x)) return x > 0 ? "Infinity" : "-Infinity";
   if (x == 0.0) return "0";
-  char buf[64];
-  auto r = std::to_chars(buf, buf + sizeof(buf), std::fabs(x),
-                         std::chars_format::scientific);
-  const std::string sci(buf, r.ptr);  // d[.ddd]e[+-]XX
+  // d[.ddd]e[+-]XX
+  const std::string sci =
+      shortest_double(std::fabs(x), ShortestFormat::Scientific);
   const size_t e = sci.find('e');
   std::string digits = sci.substr(0, e);
   digits.erase(std::remove(digits.begin(), digits.end(), '.'), digits.end());

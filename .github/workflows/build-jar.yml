@@ -4,9 +4,9 @@ name: Build the fat jar
 # runtime for every supported platform, so a consumer adds a single dependency
 # and needs neither a native toolchain nor -Djna.library.path.
 #
-# Callable so that release.yml can deploy the same artifact it verifies,
-# without the jar being built twice from the same tag. omle-spark consumes the
-# published result from Maven Central rather than building it.
+# Called by publish-runtime.yml, which deploys to Maven Central the same
+# artifact it verified here, once the wheels have built too. omle-spark
+# consumes the published result from Maven Central rather than building it.
 #
 # Two stages, because no single runner can produce all the libraries:
 #
@@ -58,9 +58,12 @@ jobs:
             lib: libomleruntime.so
           # Apple silicon only, matching the wheel matrix in
           # publish-runtime.yml. An Intel Mac has to build from source.
+          # macOS 11, as the wheel targets: without a deployment target the
+          # library would only load on the runner's macOS version or newer.
           - os: macos-latest
             target: darwin-aarch64
             lib: libomleruntime.dylib
+            macos_target: "11.0"
           - os: windows-latest
             target: win32-x86-64
             lib: omleruntime.dll
@@ -84,6 +87,9 @@ jobs:
 
       - name: Build the self-contained runtime
         shell: bash
+        env:
+          # CMake reads it for CMAKE_OSX_DEPLOYMENT_TARGET; empty elsewhere.
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_target }}
         # No protobuf is installed on the runner on purpose: the vendored build
         # must not be able to fall back to a system copy. Building protobuf,
         # protoc and Abseil from source is what makes this job slow.
