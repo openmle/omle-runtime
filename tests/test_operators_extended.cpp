@@ -423,6 +423,42 @@ TEST_F(OpTest, Bucketizer) {
   EXPECT_FLOAT_EQ(y.at(4, 0), 3.0f);  // 5 > 4
 }
 
+TEST_F(OpTest, Binarizer_PerColumnThresholds_OneOutput) {
+  // Two columns into one [n, 2] output, each against its own threshold.
+  put_const("bin_thr", 1, 2, {1.5f, 4.0f});
+  auto vs = make_vs();
+  vs.put("a", Tf(2, 1, {1.0f, 2.0f}));
+  vs.put("b", Tf(2, 1, {4.0f, 5.0f}));
+  exec_n(vs, 2, "omle.feature", "Binarizer", {"a", "b"}, {"y"},
+         {{"thresholds", atensor("bin_thr")}});
+  const auto& y = vs.get("y");
+  ASSERT_EQ(y.n_cols, 2);
+  EXPECT_FLOAT_EQ(y.at(0, 0), 0.0f);  // a=1 vs 1.5
+  EXPECT_FLOAT_EQ(y.at(1, 0), 1.0f);  // a=2 vs 1.5
+  EXPECT_FLOAT_EQ(y.at(0, 1), 0.0f);  // b=4 vs 4: not greater
+  EXPECT_FLOAT_EQ(y.at(1, 1), 1.0f);  // b=5 vs 4
+}
+
+TEST_F(OpTest, Bucketizer_PerColumnInputs_OneOutput) {
+  // Two columns, each with its own boundaries (offsets [0, 1, 3]), into one
+  // [n, 2] output: column i is input i bucketed by its own boundaries.
+  put_const("bk_offsets", 1, 3, {0.0f, 1.0f, 3.0f});
+  auto vs = make_vs();
+  vs.put("a", Tf(3, 1, {-1.0f, 0.5f, 9.0f}));
+  vs.put("b", Tf(3, 1, {1.0f, 3.0f, 6.0f}));
+  exec_n(vs, 3, "omle.feature", "Bucketizer", {"a", "b"}, {"y"},
+         {{"boundaries", afloats({0.0, 2.0, 5.0})},
+          {"boundary_offsets", atensor("bk_offsets")}});
+  const auto& y = vs.get("y");
+  ASSERT_EQ(y.n_cols, 2);
+  EXPECT_FLOAT_EQ(y.at(0, 0), 0.0f);  // a=-1 < 0
+  EXPECT_FLOAT_EQ(y.at(1, 0), 1.0f);  // a=0.5 >= 0
+  EXPECT_FLOAT_EQ(y.at(2, 0), 1.0f);
+  EXPECT_FLOAT_EQ(y.at(0, 1), 0.0f);  // b=1 < 2
+  EXPECT_FLOAT_EQ(y.at(1, 1), 1.0f);  // b=3 in [2, 5)
+  EXPECT_FLOAT_EQ(y.at(2, 1), 2.0f);  // b=6 >= 5
+}
+
 // =============================================================================
 // omle.feature — imputers
 // =============================================================================
@@ -577,6 +613,52 @@ TEST_F(OpTest, OrdinalEncoder_MultiFeature) {
   EXPECT_FLOAT_EQ(y.at(0, 1), 1.0f);  // 20 → cat[1] in f1
   EXPECT_FLOAT_EQ(y.at(1, 0), 1.0f);  // 2 → cat[1] in f0
   EXPECT_FLOAT_EQ(y.at(1, 1), 0.0f);  // 10 → cat[0] in f1
+}
+
+TEST_F(OpTest, OrdinalEncoder_PerColumnInputs_OneOutputEach) {
+  // Two string columns, two outputs: ys[i] is column i, as the spec defines
+  // ys. With unseen labels taking default_values (StringIndexer 'keep').
+  put_const_str("oe_cats", {"a", "b", "x", "y", "z"});
+  put_const("oe_offsets", 1, 3, {0.0f, 2.0f, 5.0f});
+  put_const("oe_vals", 1, 5, {0.0f, 1.0f, 0.0f, 1.0f, 2.0f});
+  put_const("oe_unseen", 1, 2, {2.0f, 3.0f});
+  auto vs = make_vs();
+  vs.put("s", Tstr(3, 1, {"b", "a", "q"}));
+  vs.put("t", Tstr(3, 1, {"z", "q", "x"}));
+  exec_n(vs, 3, "omle.feature", "OrdinalEncoder", {"s", "t"},
+         {"s_idx", "t_idx"},
+         {{"categories", atensor("oe_cats")},
+          {"category_offsets", atensor("oe_offsets")},
+          {"encoded_values", atensor("oe_vals")},
+          {"default_values", atensor("oe_unseen")}});
+  const auto& s_idx = vs.get("s_idx");
+  const auto& t_idx = vs.get("t_idx");
+  ASSERT_EQ(s_idx.n_cols, 1);
+  ASSERT_EQ(t_idx.n_cols, 1);
+  EXPECT_DOUBLE_EQ(s_idx.get(0, 0), 1.0);  // "b"
+  EXPECT_DOUBLE_EQ(s_idx.get(1, 0), 0.0);  // "a"
+  EXPECT_DOUBLE_EQ(s_idx.get(2, 0), 2.0);  // unseen → default_values[0]
+  EXPECT_DOUBLE_EQ(t_idx.get(0, 0), 2.0);  // "z"
+  EXPECT_DOUBLE_EQ(t_idx.get(1, 0), 3.0);  // unseen → default_values[1]
+  EXPECT_DOUBLE_EQ(t_idx.get(2, 0), 0.0);  // "x"
+}
+
+TEST_F(OpTest, OrdinalEncoder_PerColumnInputs_OneOutput) {
+  // The same two columns into a single output: [n, 2], columns in order.
+  put_const_str("oe_cats", {"a", "b", "x", "y", "z"});
+  put_const("oe_offsets", 1, 3, {0.0f, 2.0f, 5.0f});
+  auto vs = make_vs();
+  vs.put("s", Tstr(2, 1, {"b", "a"}));
+  vs.put("t", Tstr(2, 1, {"z", "x"}));
+  exec_n(vs, 2, "omle.feature", "OrdinalEncoder", {"s", "t"}, {"y"},
+         {{"categories", atensor("oe_cats")},
+          {"category_offsets", atensor("oe_offsets")}});
+  const auto& y = vs.get("y");
+  ASSERT_EQ(y.n_cols, 2);
+  EXPECT_DOUBLE_EQ(y.get(0, 0), 1.0);
+  EXPECT_DOUBLE_EQ(y.get(0, 1), 2.0);
+  EXPECT_DOUBLE_EQ(y.get(1, 0), 0.0);
+  EXPECT_DOUBLE_EQ(y.get(1, 1), 0.0);
 }
 
 TEST_F(OpTest, OrdinalEncoder_Unknown_Returns_NaN) {

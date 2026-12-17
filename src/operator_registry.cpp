@@ -1315,17 +1315,22 @@ static omle::rt::Status op_binarizer(ValueStore& vs, int n_rows,
     return {};
   }
 
-  // Single output: use first threshold from tensor attr (or scalar
-  // "threshold").
+  // Single output, every column side by side: column c against thresholds[c],
+  // or one threshold (the tensor's only entry, or scalar "threshold") for
+  // all. Up to 0.5.5 every column took thresholds[0].
   Tensor src = (in.size() > 1) ? concat_inputs(vs, in, n_rows) : vs.get(in[0]);
-  const double threshold =
-      thr_t ? thr_t->get(0, 0) : attr_float(attrs, "threshold", 0.0);
+  const int nc = src.n_cols;
+  std::vector<double> thr_col(
+      nc, thr_t ? thr_t->get(0, 0) : attr_float(attrs, "threshold", 0.0));
+  if (thr_t && static_cast<int>(thr_t->numel()) >= nc)
+    for (int c = 0; c < nc; ++c) thr_col[c] = thr_t->get(0, c);
   with_width(wants_f64(src), [&](auto tag) {
     using T = decltype(tag);
-    const T thr = static_cast<T>(threshold);
-    T* bp = data_w<T>(src);
-    for (int i = 0, n = static_cast<int>(src.numel()); i < n; ++i)
-      bp[i] = (bp[i] > thr) ? T(1) : T(0);
+    for (int r = 0; r < n_rows; ++r) {
+      T* row = row_w<T>(src, r);
+      for (int c = 0; c < nc; ++c)
+        row[c] = (row[c] > static_cast<T>(thr_col[c])) ? T(1) : T(0);
+    }
   });
   vs.put(out[0], std::move(src));
   return {};
@@ -1846,7 +1851,7 @@ static omle::rt::Status op_bucketizer(ValueStore& vs, int n_rows,
     return static_cast<double>(bucket);
   };
 
-  if (multi) {
+  if (multi && out.size() > 1) {
     for (int i = 0; i < (int)in.size() && i < (int)out.size(); ++i) {
       const Tensor& col_src = vs.get(in[i]);
       Tensor col_out(n_rows, 1);
@@ -1854,6 +1859,20 @@ static omle::rt::Status op_bucketizer(ValueStore& vs, int n_rows,
         col_out.at(r, 0) = static_cast<float>(bucket_for(col_src.get(r, 0), i));
       vs.put(out[i], std::move(col_out));
     }
+    return {};
+  }
+  if (multi) {
+    // Several inputs, one output: [n_rows, in.size()], column i bucketed by
+    // input i's boundaries. Up to 0.5.5 this wrote input 0 alone into a
+    // one-column output and dropped the rest.
+    const int nf = static_cast<int>(in.size());
+    Tensor result(n_rows, nf);
+    for (int i = 0; i < nf; ++i) {
+      const Tensor& col_src = vs.get(in[i]);
+      for (int r = 0; r < n_rows; ++r)
+        result.at(r, i) = static_cast<float>(bucket_for(col_src.get(r, 0), i));
+    }
+    vs.put(out[0], std::move(result));
     return {};
   }
 
@@ -2403,7 +2422,18 @@ static omle::rt::Status op_ordinal_encoder(ValueStore& vs, int n_rows,
       }
     }
   }
-  vs.put(out[0], result.take());
+  // One output per input, ys[i] = column i, as the spec defines ys; a single
+  // output holds every column, [n_rows, nf]. Up to 0.5.5 only out[0] was
+  // written, so a node naming more outputs left the rest unset.
+  if (out.size() > 1) {
+    for (int i = 0; i < (int)out.size() && i < nf; ++i) {
+      OutBuf col(result.is_f64(), n_rows, 1);
+      for (int r = 0; r < n_rows; ++r) col.set(r, 0, result.get(r, i));
+      vs.put(out[i], col.take());
+    }
+  } else {
+    vs.put(out[0], result.take());
+  }
   return {};
 }
 
