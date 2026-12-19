@@ -207,6 +207,15 @@ static PostTransform convert_pt(P::PostTransform pt) {
   }
 }
 
+// StringList.null_indices: the null (missing) strings of a string tensor.
+static void apply_null_strings(const P::StringList& sl, Tensor& t) {
+  const int64_t n = static_cast<int64_t>(t.n_rows) * t.n_cols;
+  for (const int64_t i : sl.null_indices())
+    if (i >= 0 && i < n)
+      t.set_str_null(static_cast<int>(i / t.n_cols),
+                     static_cast<int>(i % t.n_cols));
+}
+
 static ScalarVal scalar_val(const P::Scalar& s) {
   switch (s.value_case()) {
     case P::Scalar::kIntValue:
@@ -344,6 +353,7 @@ static void register_tensor_in_cstore(const P::Tensor& t,
                                 t.string_data().values().end());
     rt = std::make_shared<Tensor>(Tensor::strings(
         static_cast<int>(rows), static_cast<int>(cols), std::move(sv)));
+    apply_null_strings(t.string_data(), *rt);
   } else {
     std::vector<float> data;
     extract_floats(t, data);
@@ -1728,13 +1738,13 @@ static void validate_category_tables(const P::Node& node,
            " entries but category_offsets describes " + std::to_string(n_feat) +
            " features");
   }
-  // More than one input means per-column mode: one input per feature, with
-  // the tables taken from attributes (as here).
+  // Every input holds at least one logical column (an [N, D] input holds D,
+  // which is known only when it runs), so the tables cover at least as many
+  // columns as there are inputs.
   const long long n_in = node.inputs_size();
-  if (n_in > 1 && n_feat >= 0 && n_in != n_feat)
-    fail("has " + std::to_string(n_in) +
-         " input columns but its tables cover " + std::to_string(n_feat) +
-         " features");
+  if (n_in > 1 && n_feat >= 0 && n_in > n_feat)
+    fail("has " + std::to_string(n_in) + " inputs but its tables cover only " +
+         std::to_string(n_feat) + " columns");
 }
 
 // Main per-node dispatch
@@ -1779,7 +1789,6 @@ static std::unique_ptr<GraphNode> convert_node_impl(const P::Node& node,
           for (const auto& o : node.outputs())
             ohe->out_names.push_back(o.name());
           ohe->node_name = node.name();
-          ohe->per_col = ohe->in_names.size() > 1;
 
           const Tensor* cats_t = cit->second.get();
 
@@ -1790,12 +1799,12 @@ static std::unique_ptr<GraphNode> convert_node_impl(const P::Node& node,
             if (oit != cstore.end()) offs_t = oit->second.get();
           }
 
+          // One logical column per category list.
           const int actual_nf =
-              ohe->per_col
-                  ? static_cast<int>(ohe->in_names.size())
-                  : (offs_t ? static_cast<int>(offs_t->numel()) - 1 : 1);
+              offs_t ? static_cast<int>(offs_t->numel()) - 1 : 1;
 
           ohe->cat_maps.resize(actual_nf);
+          ohe->null_cat.assign(actual_nf, -1);
           ohe->feat_widths.resize(actual_nf, 0);
           ohe->total_output_cols = 0;
 
@@ -1812,8 +1821,12 @@ static std::unique_ptr<GraphNode> convert_node_impl(const P::Node& node,
             ohe->feat_widths[f] = w;
             ohe->total_output_cols += w;
             ohe->cat_maps[f].reserve(w);
-            for (int k = lo; k < hi; ++k)
-              ohe->cat_maps[f].emplace(cats_t->str_at(0, k), k - lo);
+            for (int k = lo; k < hi; ++k) {
+              if (cats_t->str_is_null(0, k))
+                ohe->null_cat[f] = k - lo;  // a null category
+              else
+                ohe->cat_maps[f].emplace(cats_t->str_at(0, k), k - lo);
+            }
           }
           return ohe;
         }
@@ -1855,8 +1868,10 @@ static CompiledDomain build_domain(const P::ValueDomain& pd) {
     dom.kind = CompiledDomain::Kind::Continuous;
     for (const auto& iv : pd.continuous().intervals()) {
       CompiledInterval ci;
-      ci.left = static_cast<float>(scalar_val(iv.left_margin()).as_double());
-      ci.right = static_cast<float>(scalar_val(iv.right_margin()).as_double());
+      if (iv.has_left_margin())
+        ci.left = scalar_val(iv.left_margin()).as_double();
+      if (iv.has_right_margin())
+        ci.right = scalar_val(iv.right_margin()).as_double();
       switch (iv.closure()) {
         case P::Interval::OPEN_CLOSED:
           ci.left_open = true;
@@ -1880,16 +1895,20 @@ static CompiledDomain build_domain(const P::ValueDomain& pd) {
   } else if (pd.has_discrete()) {
     dom.kind = CompiledDomain::Kind::Discrete;
     for (const auto& dv : pd.discrete().values()) {
-      const float fv = static_cast<float>(scalar_val(dv.value()).as_double());
+      const bool str = dv.value().value_case() == P::Scalar::kStringValue;
+      const double fv = str ? 0.0 : scalar_val(dv.value()).as_double();
+      const std::string& sv = dv.value().string_value();
       switch (dv.property()) {
         case P::DomainValue::INVALID:
-          dom.invalid_set.insert(fv);
+          str ? (void)dom.invalid_str.insert(sv)
+              : (void)dom.invalid_set.insert(fv);
           break;
         case P::DomainValue::MISSING:
-          dom.missing_set.insert(fv);
+          str ? (void)dom.missing_str.insert(sv)
+              : (void)dom.missing_set.insert(fv);
           break;
         default:
-          dom.valid_set.insert(fv);
+          str ? (void)dom.valid_str.insert(sv) : (void)dom.valid_set.insert(fv);
           break;
       }
     }
@@ -1897,9 +1916,11 @@ static CompiledDomain build_domain(const P::ValueDomain& pd) {
   return dom;
 }
 
-// Compile one proto Feature into one or more SchemaFeature entries.
-static void compile_feature(const P::Feature& pf,
+// Compile one feature of an input into one or more SchemaFeature entries. An
+// [N] input's feature sets no name: it is the input's.
+static void compile_feature(const P::Feature& pf, const P::InputSpec& input,
                             std::vector<SchemaFeature>& out) {
+  const bool column = input.type().shape_size() <= 1;
   auto fill_policies = [&](SchemaFeature& sf) {
     switch (pf.missing_value_policy()) {
       case P::Feature::MISSING_AS_VALUE:
@@ -1912,8 +1933,9 @@ static void compile_feature(const P::Feature& pf,
         sf.missing_policy = MissingPolicy::Propagate;
         break;
     }
-    sf.missing_replacement = static_cast<float>(
-        scalar_val(pf.missing_replacement_value()).as_double());
+    sf.missing_replacement =
+        scalar_val(pf.missing_replacement_value()).as_double();
+    sf.missing_replacement_str = pf.missing_replacement_value().string_value();
 
     switch (pf.invalid_value_policy()) {
       case P::Feature::INVALID_AS_IS:
@@ -1929,8 +1951,9 @@ static void compile_feature(const P::Feature& pf,
         sf.invalid_policy = InvalidPolicy::ReturnInvalid;
         break;
     }
-    sf.invalid_replacement = static_cast<float>(
-        scalar_val(pf.invalid_replacement_value()).as_double());
+    sf.invalid_replacement =
+        scalar_val(pf.invalid_replacement_value()).as_double();
+    sf.invalid_replacement_str = pf.invalid_replacement_value().string_value();
 
     switch (pf.outlier_value_policy()) {
       case P::Feature::OUTLIER_AS_MISSING:
@@ -1953,41 +1976,50 @@ static void compile_feature(const P::Feature& pf,
     for (int i = r.start(); i < r.end(); ++i, ++col_idx) {
       SchemaFeature sf;
       sf.name = expand_range_name(r, i);
-      sf.source = pf.source();
+      sf.source = input.name();
       sf.col = col_idx;
       fill_policies(sf);
       out.push_back(std::move(sf));
     }
   } else {
     SchemaFeature sf;
-    sf.name = pf.name();
-    sf.source = pf.source();
-    sf.col = pf.index();
+    sf.name = column ? input.name() : pf.name();
+    sf.source = input.name();
+    sf.col = column ? 0 : pf.index();
     fill_policies(sf);
     out.push_back(std::move(sf));
   }
 }
 
 static std::unique_ptr<ModelSchemaNode> build_schema_node(
-    const P::ModelSchema& ms) {
+    const P::OMLEModel& proto) {
   auto node = std::make_unique<ModelSchemaNode>();
   // Named for diagnostics: this node is synthesised by the loader rather than
   // read from the model, and an unnamed node is indistinguishable from a
   // converter bug when it shows up in a trace or an error.
-  node->node_name = "model_schema";
+  node->node_name = "input_features";
   bool any_string_feature = false;
-  for (const auto& pf : ms.features()) {
-    if (pf.type().dtype() == P::STRING) any_string_feature = true;
-    compile_feature(pf, node->features);
-  }
+  for (const auto& input : proto.inputs())
+    for (const auto& pf : input.features()) {
+      if (input.type().dtype() == P::STRING) any_string_feature = true;
+      compile_feature(pf, input, node->features);
+    }
 
-  // Enable batch mode when all features share the same source and are in
-  // sequential column order. Then execute() emits one wide tensor instead
-  // of n_features individual [n_rows,1] tensors, eliminating O(n_features)
-  // allocations and hash-map inserts per inference call.
+  // Enable batch mode when all features share the same source and cover all of
+  // its columns, in order. Then execute() emits only the processed source,
+  // under its own name, instead of n_features individual [n_rows,1] tensors,
+  // eliminating O(n_features) allocations and hash-map inserts per call; the
+  // loader points consumers that list every feature in order at it.
   if (!node->features.empty()) {
     const std::string& src0 = node->features[0].source;
-    bool can_batch = true;
+    int width = -1;
+    for (const auto& input : proto.inputs())
+      if (input.name() == src0)
+        width = input.type().shape_size() <= 1
+                    ? 1
+                    : static_cast<int>(
+                          input.type().shape(input.type().shape_size() - 1));
+    bool can_batch = width == static_cast<int>(node->features.size());
     for (int f = 0; f < static_cast<int>(node->features.size()); ++f) {
       const auto& feat = node->features[f];
       if (feat.source != src0 || feat.col != f) {
@@ -2001,7 +2033,7 @@ static std::unique_ptr<ModelSchemaNode> build_schema_node(
     // produced, and the model failed to load with "graph value not found".
     if (can_batch && !any_string_feature) {
       node->batch_mode = true;
-      node->batch_key = src0 + "__batch__";
+      node->batch_key = src0;
     }
   }
 
@@ -2118,6 +2150,7 @@ static TensorEntryMap build_tensor_entry_map(const P::OMLEModel& proto) {
         std::vector<std::string> sv(dt.string_data().values().begin(),
                                     dt.string_data().values().end());
         t = Tensor::strings(rows, cols, std::move(sv));
+        apply_null_strings(dt.string_data(), t);
       } else if (tensor_is_f64(dt)) {
         // Keep float64 entries in float64. These tensors are fed to the graph
         // as inputs by run_verification and run_warmup, and run_graph's
@@ -2293,6 +2326,7 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
                                     t.string_data().values().end());
         rt = std::make_shared<Tensor>(Tensor::strings(
             static_cast<int>(rows), static_cast<int>(cols), std::move(sv)));
+        apply_null_strings(t.string_data(), *rt);
       } else {
         std::vector<float> data;
         extract_floats(t, data);
@@ -2388,10 +2422,13 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
     exec->user_functions[df.name()] = std::move(uf);
   }
 
-  // Schema preprocessing node runs first if the model declares features.
+  // The inputs' features (InputSpec.features), if any, are applied first.
   ModelSchemaNode* schema_ptr = nullptr;
-  if (proto.model_schema().features_size() > 0) {
-    auto schema = build_schema_node(proto.model_schema());
+  bool any_features = false;
+  for (const auto& input : proto.inputs())
+    any_features = any_features || input.features_size() > 0;
+  if (any_features) {
+    auto schema = build_schema_node(proto);
     schema_ptr = schema.get();
     exec->nodes.push_back(std::move(schema));
   }
@@ -2532,12 +2569,12 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
 // header, which CMake reads into omle_format_version.h. The omle package's
 // FORMAT_VERSION is checked against the same line by that repository's tests.
 //
-// The rule omle.proto states: a model is read when it declares this MAJOR and
-// a MINOR no newer than this build's. An older model is read with its original
-// meaning -- where a later MINOR changed what a field means, the document is
-// upgraded on load (upgrade_document below) -- so it loads without a warning.
-// A newer MINOR may use fields this build cannot see, and a different MAJOR is
-// not compatible: those warn unless verification cases settle the question.
+// The rule omle.proto states. Before 1.0 (MAJOR 0) every MINOR may renumber
+// fields, so a model is read only when it declares this build's MINOR; any
+// other is refused before it is used, since decoding it against these field
+// numbers can put values in the wrong fields without an error. From 1.0: this
+// MAJOR and a MINOR no newer than this build's, a mismatch warning unless
+// verification cases settle the question.
 constexpr int kFormatMajor = OMLE_FORMAT_VERSION_MAJOR;
 constexpr int kFormatMinor = OMLE_FORMAT_VERSION_MINOR;
 
@@ -2565,7 +2602,7 @@ enum class FormatStatus { Absent, Supported, Unsupported, Malformed };
 
 static std::string supported_format_string() {
   return std::to_string(kFormatMajor) + "." + std::to_string(kFormatMinor) +
-         ".x and earlier";
+         (kFormatMajor == 0 ? ".x" : ".x and earlier");
 }
 
 static FormatStatus format_status(const P::OMLEModel& proto,
@@ -2578,78 +2615,10 @@ static FormatStatus format_status(const P::OMLEModel& proto,
 
   int n[3];
   if (!parse_format_version(v, n)) return FormatStatus::Malformed;
-  const bool ok = n[0] == kFormatMajor && n[1] <= kFormatMinor;
+  const bool ok = kFormatMajor == 0
+                      ? n[0] == 0 && n[1] == kFormatMinor
+                      : n[0] == kFormatMajor && n[1] <= kFormatMinor;
   return ok ? FormatStatus::Supported : FormatStatus::Unsupported;
-}
-
-// ── Reading older documents ──────────────────────────────────────────────────
-//
-// Each step rewrites a document of one MINOR into the next, keeping what it
-// means, so the rest of the loader only ever sees the current format.
-
-static void for_each_node(P::OMLEModel& proto,
-                          const std::function<void(P::Node&)>& fn) {
-  std::function<void(google::protobuf::RepeatedPtrField<P::Node>&)> walk =
-      [&](google::protobuf::RepeatedPtrField<P::Node>& nodes) {
-        for (auto& n : nodes) {
-          fn(n);
-          if (n.has_composite()) walk(*n.mutable_composite()->mutable_nodes());
-        }
-      };
-  walk(*proto.mutable_nodes());
-}
-
-// 0.1 -> 0.2. GaussianMixtureClustering.covariances did not hold the
-// covariances in 0.1 files: for FULL (and tied, written as FULL) it held each
-// component's precision Cholesky factor, the data 0.2 keeps in
-// precisions_cholesky; for SPHERICAL it held each component's variance
-// repeated across the features, [K, F] where 0.2 has [K]. Everything else a 0.1
-// file can contain means the same in 0.2 (HashingVectorizer without
-// hash_function is read with the 0.1 hashing by the operator itself).
-static void upgrade_0_1_to_0_2(P::OMLEModel& proto) {
-  ConstantMap raw;
-  for (const auto& c : proto.tensor_entries())
-    if (c.has_dense() && !c.id().empty()) raw[c.id()] = &c.dense();
-  for_each_node(proto, [&](P::Node& node) {
-    if (!node.has_clustering() || !node.clustering().has_gaussian_mixture())
-      return;
-    auto* gm = node.mutable_clustering()->mutable_gaussian_mixture();
-    switch (gm->covariance_type()) {
-      case P::GaussianMixtureClustering::DIAGONAL:
-        return;
-      case P::GaussianMixtureClustering::SPHERICAL: {
-        std::vector<double> tiled, weights;
-        if (const P::Tensor* t = unwrap_tv(gm->covariances(), raw))
-          extract_doubles(*t, tiled);
-        if (const P::Tensor* t = unwrap_tv(gm->weights(), raw))
-          extract_doubles(*t, weights);
-        const std::size_t k = weights.size();
-        if (k == 0 || tiled.size() <= k || tiled.size() % k != 0) return;
-        const std::size_t f = tiled.size() / k;
-        P::Tensor variances;
-        variances.mutable_type()->set_dtype(P::FLOAT64);
-        variances.mutable_type()->add_shape(static_cast<int64_t>(k));
-        for (std::size_t c = 0; c < k; ++c)
-          variances.mutable_float64_data()->add_values(tiled[c * f]);
-        *gm->mutable_covariances()->mutable_tensor() = std::move(variances);
-        return;
-      }
-      default:
-        if (gm->has_precisions_cholesky() || !gm->has_covariances()) return;
-        *gm->mutable_precisions_cholesky() = gm->covariances();
-        gm->clear_covariances();
-        return;
-    }
-  });
-}
-
-// Bring a document declaring an older MINOR of this MAJOR up to this build's.
-static void upgrade_document(P::OMLEModel& proto) {
-  if (!proto.has_metadata()) return;
-  int n[3];
-  if (!parse_format_version(proto.metadata().format_version(), n)) return;
-  if (n[0] != kFormatMajor || n[1] >= kFormatMinor) return;
-  if (n[0] == 0 && n[1] < 2) upgrade_0_1_to_0_2(proto);
 }
 
 }  // anonymous namespace
@@ -2660,11 +2629,18 @@ LoadedModel build_graph_executor(const void* data, std::size_t size,
   if (!proto.ParseFromArray(data, static_cast<int>(size)))
     throw std::runtime_error("omle: failed to parse protobuf model");
 
-  // The schema version is only consulted if verification cannot settle the
-  // question; see the decision below.
   std::string declared_version;
   const FormatStatus fstatus = format_status(proto, &declared_version);
-  upgrade_document(proto);
+  // Before 1.0 another MINOR may number its fields differently: nothing in it
+  // can be trusted, verification cases included, so it is refused here.
+  if (kFormatMajor == 0 && fstatus == FormatStatus::Unsupported)
+    throw std::runtime_error(
+        "omle: model declares schema version " + declared_version +
+        " and this runtime reads " + supported_format_string() +
+        " only; before 1.0 another minor version may number its fields "
+        "differently. Re-export the model with a matching omle-convert");
+  // From 1.0 the version is only consulted if verification cannot settle
+  // the question; see the decision below.
 
   LoadedModel result = build_from_proto(proto);
 

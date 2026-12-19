@@ -25,7 +25,8 @@ class StringOutputsTest extends TestBase {
 
     @Test
     void labelOutputIsReadAsStrings() {
-        // MapValues {0: cat, 1: dog, 2: bird}; an index with no label maps to "".
+        // MapValues {0: cat, 1: dog, 2: bird}; an index with no label maps to
+        // null, a missing string (it was "").
         try (Model m = Model.loadBytes(fixture("test_model_label.omle"))) {
             Output[] outs = m.predictColumnsOutputs(
                 new String[] {"idx"}, new int[] {Model.COL_FLOAT64},
@@ -34,7 +35,7 @@ class StringOutputsTest extends TestBase {
             Output label = outs[0];
             assertEquals(DataType.STRING, label.dtype());
             assertTrue(label.isString());
-            assertArrayEquals(new String[] {"bird", "cat", ""}, label.stringData());
+            assertArrayEquals(new String[] {"bird", "cat", null}, label.stringData());
             assertEquals("cat", label.getString(1, 0));
             assertThrows(IllegalStateException.class, label::data);
         }

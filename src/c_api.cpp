@@ -578,6 +578,10 @@ extern "C" omle_tensor_t* omle_tensor_create_strings(
     }
     auto* h = new omle_tensor_s;
     h->tensor = omle::rt::Tensor::strings(n_rows, n_cols, std::move(sv));
+    // A NULL entry is a null (missing) string, not "".
+    if (strings)
+      for (int i = 0; i < count; ++i)
+        if (!strings[i]) h->tensor.set_str_null(i / n_cols, i % n_cols);
     return h;
   } catch (...) {
     translate_exception();
@@ -645,6 +649,7 @@ extern "C" const char* omle_tensor_string_at(const omle_tensor_t* t, int row,
   if (!t || !t->tensor.is_string() || row < 0 || col < 0 ||
       row >= t->tensor.n_rows || col >= t->tensor.n_cols)
     return nullptr;
+  if (t->tensor.str_is_null(row, col)) return nullptr;  // a null string
   return t->tensor.str_at(row, col).c_str();
 }
 
@@ -719,7 +724,10 @@ static std::unordered_map<std::string, omle::rt::Tensor> build_columns_map(
       const char* const* strs = static_cast<const char* const*>(col_data[c]);
       omle::rt::Tensor t = omle::rt::Tensor::strings(n_rows, 1);
       for (int r = 0; r < n_rows; ++r)
-        t.str_at(r, 0) = (strs && strs[r]) ? strs[r] : "";
+        if (strs && !strs[r])
+          t.set_str_null(r, 0);  // a NULL entry is a null string
+        else
+          t.str_at(r, 0) = strs ? strs[r] : "";
       inputs.emplace(col_names[c], std::move(t));
     } else if (col_types[c] == OMLE_COL_FLOAT64) {
       const double* data = static_cast<const double*>(col_data[c]);
@@ -791,7 +799,10 @@ static void bind_columns_impl(omle_session_s* session, int n_rows, int n_cols,
       const char* const* strs = static_cast<const char* const*>(col_data[c]);
       t = omle::rt::Tensor::strings(n_rows, 1);
       for (int r = 0; r < n_rows; ++r)
-        t.str_at(r, 0) = (strs && strs[r]) ? strs[r] : "";
+        if (strs && !strs[r])
+          t.set_str_null(r, 0);  // a NULL entry is a null string
+        else
+          t.str_at(r, 0) = strs ? strs[r] : "";
     } else if (col_types[c] == OMLE_COL_FLOAT64) {
       const double* data = static_cast<const double*>(col_data[c]);
       t = omle::rt::Tensor::dense(omle::rt::DataType::Float64, n_rows, 1);
@@ -940,7 +951,10 @@ extern "C" omle_status_t omle_session_predict_registered_f32(
           const char* const* strs =
               static_cast<const char* const*>(col_data[c]);
           for (int r = 0; r < n_rows; ++r)
-            t.str_at(r, 0) = (strs && strs[r]) ? strs[r] : "";
+            if (strs && !strs[r])
+              t.set_str_null(r, 0);  // a NULL entry is a null string
+            else
+              t.str_at(r, 0) = strs ? strs[r] : "";
         } else if (rc.types[c] == OMLE_COL_FLOAT64) {
           // The caller declared this column float64, so its buffer holds
           // doubles. Reading it as const float* did not narrow the values, it
@@ -971,7 +985,10 @@ extern "C" omle_status_t omle_session_predict_registered_f32(
           const char* const* strs =
               static_cast<const char* const*>(col_data[c]);
           for (int r = 0; r < n_rows; ++r)
-            t.str_at(r, 0) = (strs && strs[r]) ? strs[r] : "";
+            if (strs && !strs[r])
+              t.set_str_null(r, 0);  // a NULL entry is a null string
+            else
+              t.str_at(r, 0) = strs ? strs[r] : "";
         } else if (rc.types[c] == OMLE_COL_FLOAT64) {
           t = omle::rt::Tensor::dense(omle::rt::DataType::Float64, n_rows, 1);
           const double* d = static_cast<const double*>(col_data[c]);

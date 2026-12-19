@@ -634,7 +634,8 @@ def test_string_output_is_returned_as_strings():
     from omle_runtime import _ext
     out = _ext.model_predict(m._ptr, {"i": np.array([[2.0], [0.0], [7.0]])}, ["label"])["label"]
     assert out.dtype == object
-    assert out.ravel().tolist() == ["bird", "cat", ""]
+    # No label and no default_value: None, a missing string (it was "").
+    assert out.ravel().tolist() == ["bird", "cat", None]
 
 
 def test_string_matrix_input_goes_in_whole():

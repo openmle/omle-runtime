@@ -255,13 +255,10 @@ def _prepare_col_data(df, col_str_mask=None):
             # an Arrow-backed StringDtype whose .values is an ArrowStringArray,
             # not the numpy object array the C++ side reads PyObject* out of.
             arr = s.to_numpy(dtype=object)
-            # Missing values arrive as a float nan, which the C++ reader hands
-            # to PyUnicode_AsUTF8 and fails on with a bare TypeError. Converters
-            # stringify categories with str(), so a NaN category is stored in
-            # the model as "nan" -- spell it the same way here so the lookup
-            # matches instead of crashing.
-            if s.isna().any():
-                arr = np.where(pd.isna(arr), "nan", arr)
+            # A missing value (None, NaN or pandas.NA) goes to the runtime as a
+            # null string, distinct from "": the extension reads it as one.
+            # It matches a null category, which is how converters record a
+            # category learned from missing values.
             col_data.append(arr)
         else:
             # Keep float64 columns at full width. Narrowing here and scaling

@@ -419,6 +419,29 @@ struct Tensor {
     return extras_ ? extras_->str_data : kEmpty;
   }
 
+  // A null (missing) string, distinct from the empty string, which is an
+  // ordinary value. Its text is "". Operators read it as missing.
+  bool str_is_null(int r, int c) const noexcept {
+    return extras_ && !extras_->str_null.empty() &&
+           extras_->str_null[static_cast<std::size_t>(r) * n_cols + c] != 0;
+  }
+  bool has_null_strings() const noexcept {
+    if (!extras_) return false;
+    for (uint8_t n : extras_->str_null)
+      if (n) return true;
+    return false;
+  }
+  void set_str_null(int r, int c, bool is_null = true) {
+    auto* x = _ensure_extras();
+    const std::size_t i = static_cast<std::size_t>(r) * n_cols + c;
+    if (x->str_null.empty()) {
+      if (!is_null) return;
+      x->str_null.assign(x->str_data.size(), 0);
+    }
+    x->str_null[i] = is_null ? 1 : 0;
+    if (is_null) x->str_data[i].clear();
+  }
+
   void set_strings(std::vector<std::string> v) {
     dtype = DataType::String;
     kind = Kind::Dense;
@@ -947,12 +970,15 @@ struct Tensor {
   struct Extras {
     const void* view_ptr = nullptr;
     std::vector<std::string> str_data;
+    // Per string element, 1 where it is null; empty when none is.
+    std::vector<uint8_t> str_null;
     std::unique_ptr<SparseStore> sparse;
 
     Extras() = default;
     Extras(const Extras& o)
         : view_ptr(o.view_ptr),
           str_data(o.str_data),
+          str_null(o.str_null),
           sparse(o.sparse ? std::make_unique<SparseStore>(*o.sparse)
                           : nullptr) {}
     Extras& operator=(const Extras&) = delete;

@@ -774,11 +774,143 @@ TEST(CApiStrings, MapValuesStringValuesReadByStringAt) {
   EXPECT_EQ(omle_tensor_dtype(outs[0]), OMLE_DTYPE_STRING);
   EXPECT_STREQ(omle_tensor_string_at(outs[0], 0, 0), "bird");
   EXPECT_STREQ(omle_tensor_string_at(outs[0], 1, 0), "cat");
-  EXPECT_STREQ(omle_tensor_string_at(outs[0], 2, 0), "");    // no label
+  // No label and no default_value: null, a missing result (it was "").
+  EXPECT_EQ(omle_tensor_string_at(outs[0], 2, 0), nullptr);
   EXPECT_EQ(omle_tensor_string_at(outs[0], 3, 0), nullptr);  // out of range
   EXPECT_EQ(omle_tensor_string_at(in, 0, 0), nullptr);  // not a string tensor
   omle_free_strings(out_names, n_out);
   omle_free_tensors(outs, n_out);
   omle_free_tensor(in);
   omle_free_model(model);
+}
+
+// A null string crosses the C API as a NULL entry, distinct from "".
+static std::string string_passthrough_model(bool with_verification) {
+  P::OMLEModel proto;
+  auto* in = proto.add_inputs();
+  in->set_name("s");
+  in->mutable_type()->set_dtype(P::STRING);
+  in->mutable_type()->add_shape(-1);
+  proto.add_outputs()->set_name("s_out");
+  proto.add_outputs()->set_name("code");
+  auto* id = proto.add_nodes();
+  id->set_name("id");
+  id->set_domain("omle.core");
+  id->set_op("Identity");
+  id->add_inputs()->mutable_name()->set_value("s");
+  id->add_outputs()->set_name("s_out");
+  // "" is a category; a null is not: it takes the unseen value 9.
+  auto* enc = proto.add_nodes();
+  enc->set_name("enc");
+  enc->set_domain("omle.feature");
+  enc->set_op("OrdinalEncoder");
+  enc->add_inputs()->mutable_name()->set_value("s");
+  enc->add_outputs()->set_name("code");
+  auto tensor_attr = [&](const char* name, P::DataType dt,
+                         std::initializer_list<double> nums,
+                         std::initializer_list<const char*> strs) {
+    auto* a = enc->add_attributes();
+    a->set_name(name);
+    auto* t = a->mutable_tensor();
+    t->mutable_type()->set_dtype(dt);
+    t->mutable_type()->add_shape(
+        static_cast<int64_t>(dt == P::STRING ? strs.size() : nums.size()));
+    for (const char* s : strs) t->mutable_string_data()->add_values(s);
+    for (double v : nums) {
+      if (dt == P::INT64)
+        t->mutable_int64_data()->add_values(static_cast<int64_t>(v));
+      else
+        t->mutable_float64_data()->add_values(v);
+    }
+  };
+  tensor_attr("categories", P::STRING, {}, {"", "a"});
+  tensor_attr("category_offsets", P::INT64, {0, 2}, {});
+  tensor_attr("encoded_values", P::FLOAT64, {0, 1}, {});
+  tensor_attr("default_values", P::FLOAT64, {9}, {});
+  if (with_verification) {
+    // Input ["a", "", null]: codes [1, 0, 9]. Decoding the null as "" would
+    // give 0 and fail the check.
+    auto* ie = proto.add_tensor_entries();
+    ie->set_id("v_s");
+    auto* it = ie->mutable_dense();
+    it->set_name("s");
+    it->mutable_type()->set_dtype(P::STRING);
+    it->mutable_type()->add_shape(3);
+    for (const char* v : {"a", "", ""})
+      it->mutable_string_data()->add_values(v);
+    it->mutable_string_data()->add_null_indices(2);
+    auto* oe = proto.add_tensor_entries();
+    oe->set_id("v_code");
+    auto* ot = oe->mutable_dense();
+    ot->set_name("code");
+    ot->mutable_type()->set_dtype(P::FLOAT64);
+    ot->mutable_type()->add_shape(3);
+    for (double v : {1.0, 0.0, 9.0}) ot->mutable_float64_data()->add_values(v);
+    auto* c = proto.mutable_verification()->add_cases();
+    c->add_inputs()->set_id("v_s");
+    c->add_expected_outputs()->set_id("v_code");
+  }
+  std::string bytes;
+  EXPECT_TRUE(proto.SerializeToString(&bytes));
+  return bytes;
+}
+
+TEST(CApiStrings, NullStringIsNotTheEmptyString) {
+  const std::string bytes = string_passthrough_model(false);
+  omle_model_t* model = nullptr;
+  ASSERT_EQ(omle_model_load_memory(bytes.data(), bytes.size(), nullptr, &model),
+            OMLE_OK);
+  const char* cells[] = {"a", "", nullptr};
+  omle_tensor_t* in = omle_tensor_create_strings(3, 1, cells);
+  EXPECT_EQ(omle_tensor_string_at(in, 2, 0), nullptr);
+  EXPECT_STREQ(omle_tensor_string_at(in, 1, 0), "");
+  const char* in_names[] = {"s"};
+  omle_tensor_t* in_arr[] = {in};
+  int n_out = 0;
+  char** out_names = nullptr;
+  omle_tensor_t** outs = nullptr;
+  ASSERT_EQ(omle_model_predict(model, 1, in_names, in_arr, 0, nullptr, &n_out,
+                               &out_names, &outs),
+            OMLE_OK);
+  for (int k = 0; k < n_out; ++k) {
+    if (std::string(out_names[k]) == "s_out") {
+      EXPECT_STREQ(omle_tensor_string_at(outs[k], 1, 0), "");
+      EXPECT_EQ(omle_tensor_string_at(outs[k], 2, 0), nullptr) << "null out";
+    } else {
+      const double* d = static_cast<const double*>(omle_tensor_data(outs[k]));
+      if (omle_tensor_dtype(outs[k]) == OMLE_DTYPE_FLOAT64) {
+        EXPECT_DOUBLE_EQ(d[1], 0.0);
+        EXPECT_DOUBLE_EQ(d[2], 9.0) << "null: the unseen value";
+      }
+    }
+  }
+  omle_free_strings(out_names, n_out);
+  omle_free_tensors(outs, n_out);
+
+  // The column path: a NULL entry in a STRING column is null too.
+  const char* col[] = {"a", "", nullptr};
+  const void* col_data[] = {col};
+  const int col_types[] = {OMLE_COL_STRING};
+  ASSERT_EQ(
+      omle_model_predict_columns(model, 3, 1, in_names, col_types, col_data, 0,
+                                 nullptr, &n_out, &out_names, &outs),
+      OMLE_OK);
+  for (int k = 0; k < n_out; ++k)
+    if (std::string(out_names[k]) == "s_out")
+      EXPECT_EQ(omle_tensor_string_at(outs[k], 2, 0), nullptr);
+  omle_free_strings(out_names, n_out);
+  omle_free_tensors(outs, n_out);
+  omle_free_tensor(in);
+  omle_free_model(model);
+}
+
+TEST(CApiStrings, VerificationDecodesNullStrings) {
+  // StringList.null_indices: the case only passes if row 2 reaches the
+  // encoder as null (the unseen value), not as "" (category 0).
+  const std::string bytes = string_passthrough_model(true);
+  omle_model_t* model = nullptr;
+  EXPECT_EQ(omle_model_load_memory(bytes.data(), bytes.size(), nullptr, &model),
+            OMLE_OK)
+      << omle_last_error();
+  if (model) omle_free_model(model);
 }

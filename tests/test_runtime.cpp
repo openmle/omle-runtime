@@ -821,6 +821,38 @@ omle::rt::StatusOr<std::unique_ptr<Model>> load_proto(
 
 }  // namespace
 
+// The features of an input (InputSpec.features) are applied before any node:
+// an [N] input's one feature, which sets no name, stands for the input itself.
+TEST(InputFeatures, ColumnInputFeatureProcessesTheInput) {
+  P::OMLEModel proto;
+  proto.mutable_metadata()->set_format_version(OMLE_FORMAT_VERSION);
+  auto* in = proto.add_inputs();
+  in->set_name("x");
+  in->mutable_type()->set_dtype(P::FLOAT32);
+  in->mutable_type()->add_shape(-1);
+  auto* f = in->add_features();  // no name: it is the input's
+  f->set_missing_value_policy(P::Feature::MISSING_AS_VALUE);
+  f->mutable_missing_replacement_value()->set_double_value(7.0);
+  proto.add_outputs()->set_name("y");
+  auto* node = proto.add_nodes();
+  node->set_name("id");
+  node->set_domain("omle.core");
+  node->set_op("Identity");
+  node->add_inputs()->mutable_name()->set_value("x");
+  node->add_outputs()->set_name("y");
+
+  auto m = load_proto(proto);
+  ASSERT_TRUE(m.ok()) << m.status().message();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  auto res =
+      m.value()->predict({{"x", Tensor::from_floats(2, 1, {nan, 2.0f})}});
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  const Tensor& y = res.value().at("y");
+  EXPECT_FLOAT_EQ(y.get(0, 0), 7.0f)
+      << "missing replaced by the feature's policy";
+  EXPECT_FLOAT_EQ(y.get(1, 0), 2.0f);
+}
+
 // Versions relative to the one this build reads (from omle.proto's header), so
 // a format bump needs no edit here. This MAJOR at the same or an older MINOR
 // is read; a newer MINOR or another MAJOR warns.
@@ -844,7 +876,8 @@ TEST(FormatVersion, CppAndCApisReportTheProtoVersion) {
   EXPECT_EQ(std::string(omle_format_version()), kCurrent);
 }
 
-// Every older MINOR of this MAJOR, read with its original meaning.
+// Every older MINOR of this MAJOR: read with its original meaning from 1.0,
+// refused before it (any MINOR may renumber fields then).
 static std::vector<std::string> older_minors() {
   std::vector<std::string> v;
   for (int m = 0; m < OMLE_FORMAT_VERSION_MINOR; ++m)
@@ -855,7 +888,8 @@ static std::vector<std::string> older_minors() {
 TEST(FormatVersion, SupportedVersionLoadsWithoutWarnings) {
   std::vector<std::string> supported = {kCurrent, kCurrentLaterPatch,
                                         kCurrentShort, std::string()};
-  for (const auto& v : older_minors()) supported.push_back(v);
+  if (OMLE_FORMAT_VERSION_MAJOR != 0)
+    for (const auto& v : older_minors()) supported.push_back(v);
   for (const std::string& v : supported) {
     P::OMLEModel proto;
     if (!v.empty()) proto.mutable_metadata()->set_format_version(v);
@@ -868,7 +902,32 @@ TEST(FormatVersion, SupportedVersionLoadsWithoutWarnings) {
   }
 }
 
+TEST(FormatVersion, AnotherMinorIsRefusedBeforeOne) {
+  // Before 1.0 another MINOR may number its fields differently: the model is
+  // refused, verification cases or not, and the error names its version.
+  if (OMLE_FORMAT_VERSION_MAJOR != 0)
+    GTEST_SKIP() << "from 1.0 older minors load";
+  std::vector<std::string> others = older_minors();
+  others.push_back(kNewerMinor);
+  others.push_back(kNewerMajor);
+  for (const std::string& v : others) {
+    for (const bool verified : {false, true}) {
+      P::OMLEModel proto;
+      proto.mutable_metadata()->set_format_version(v);
+      add_version_stump(proto);
+      if (verified) add_version_verification(proto, -1.0f);
+      auto m = load_proto(proto);
+      ASSERT_FALSE(m.ok()) << v << " must be refused";
+      const std::string msg = m.status().message();
+      EXPECT_NE(msg.find(v), std::string::npos) << msg;
+      EXPECT_NE(msg.find(kCurrentShort + ".x only"), std::string::npos) << msg;
+    }
+  }
+}
+
 TEST(FormatVersion, PassingVerificationSilencesAVersionMismatch) {
+  if (OMLE_FORMAT_VERSION_MAJOR == 0)
+    GTEST_SKIP() << "before 1.0 a mismatch is refused";
   // The model proves itself, so the declared version stops mattering.
   for (const std::string& v :
        {kNewerMinor, kNewerMajor, std::string("99.9.9")}) {
@@ -884,6 +943,8 @@ TEST(FormatVersion, PassingVerificationSilencesAVersionMismatch) {
 }
 
 TEST(FormatVersion, UnsupportedVersionWarnsWhenNothingProvesTheModel) {
+  if (OMLE_FORMAT_VERSION_MAJOR == 0)
+    GTEST_SKIP() << "before 1.0 a mismatch is refused";
   for (const std::string& v :
        {kNewerMinor, kNewerMajor, std::string("99.1.0")}) {
     P::OMLEModel proto;
@@ -914,6 +975,8 @@ TEST(FormatVersion, MalformedVersionWarnsRatherThanRefusing) {
 }
 
 TEST(FormatVersion, FailingVerificationNamesTheVersionAsLikelyCause) {
+  if (OMLE_FORMAT_VERSION_MAJOR == 0)
+    GTEST_SKIP() << "before 1.0 a mismatch is refused";
   P::OMLEModel proto;
   proto.mutable_metadata()->set_format_version(kNewerMinor);
   add_version_stump(proto);
@@ -1116,8 +1179,28 @@ TEST(CategoryTables, MoreInputsThanFeaturesIsRejected) {
     if (std::string(op) == "OneHotEncoder")
       t.encoded_values.clear(), t.default_values.clear();
     expect_load_error(encoder_model(op, 3, t),
-                      "has 3 input columns but its tables cover 2 features");
+                      "has 3 inputs but its tables cover only 2 columns");
   }
+}
+
+// The OneHotEncoder fast path: several inputs give one output, their logical
+// columns in order -- one per [N] input, every column of an [N, D] input. A
+// null matches no category.
+TEST(CategoryTables, OneHotEncoderReadsAColumnBesideAMatrix) {
+  EncoderTables t{{"a", "b", "x", "y", "p", "q"}, {0, 2, 4, 6}, {}, {}};
+  const auto bytes = encoder_model("OneHotEncoder", 2, t);
+  auto m = Model::load(bytes.data(), bytes.size());
+  ASSERT_TRUE(m.ok()) << m.status().message();
+  Tensor c0 = Tensor::strings(2, 1, {"b", ""});
+  c0.set_str_null(1, 0);
+  Tensor c1 = Tensor::strings(2, 2, {"y", "p", "x", "q"});
+  auto res = m.value()->predict({{"c0", c0}, {"c1", c1}});
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  const Tensor& y = res.value().at("y");
+  ASSERT_EQ(y.n_cols, 6);
+  const float want[2][6] = {{0, 1, 0, 1, 1, 0}, {0, 0, 1, 0, 0, 1}};
+  for (int r = 0; r < 2; ++r)
+    for (int k = 0; k < 6; ++k) EXPECT_FLOAT_EQ(y.get(r, k), want[r][k]);
 }
 
 TEST(CategoryTables, OffsetsMustCoverTheCategories) {

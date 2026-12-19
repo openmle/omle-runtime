@@ -62,7 +62,7 @@ public final class Output {
     /** Row-major strings, length {@code rows * cols}. STRING outputs only. */
     public String[] stringData() { return text().clone(); }
 
-    /** The string at {@code (row, col)}. STRING outputs only. */
+    /** The string at {@code (row, col)}, or null for a null (missing) one. STRING outputs only. */
     public String getString(int row, int col) { return text()[row * cols + col]; }
 
     /**

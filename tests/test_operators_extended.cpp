@@ -29,15 +29,41 @@ TEST_F(OpTest, Cast_FloatPassthrough) {
   EXPECT_NEAR(y.at(0, 1), -2.3f, 1e-5f);
 }
 
-TEST_F(OpTest, Cast_IntRounding) {
+TEST_F(OpTest, Cast_IntTruncatesTowardZero) {
+  // numpy astype and Spark CAST truncate; up to 0.5.6 this rounded.
   auto vs = make_vs();
-  vs.put("x", Tf(1, 3, {1.7f, -2.3f, 0.5f}));
+  vs.put("x", Tf(1, 4, {1.7f, -2.3f, 0.5f, kNaN}));
   exec_n(vs, 1, "omle.core", "Cast", {"x"}, {"y"},
-         {{"output_dtype", astr("int32")}});
+         {{"output_dtype", astr("INT32")}});
   const auto& y = vs.get("y");
-  EXPECT_FLOAT_EQ(y.at(0, 0), 2.0f);   // round(1.7)
-  EXPECT_FLOAT_EQ(y.at(0, 1), -2.0f);  // round(-2.3)
-  EXPECT_FLOAT_EQ(y.at(0, 2), 1.0f);   // round(0.5)
+  EXPECT_FLOAT_EQ(y.at(0, 0), 1.0f);
+  EXPECT_FLOAT_EQ(y.at(0, 1), -2.0f);
+  EXPECT_FLOAT_EQ(y.at(0, 2), 0.0f);
+  EXPECT_TRUE(std::isnan(y.at(0, 3)));  // missing stays missing
+}
+
+TEST_F(OpTest, Cast_DtypeNameInEitherCase) {
+  // "FLOAT64" used to fall through to float32.
+  auto vs = make_vs();
+  vs.put("x", Tf(1, 1, {1.5f}));
+  exec_n(vs, 1, "omle.core", "Cast", {"x"}, {"y"},
+         {{"output_dtype", astr("FLOAT64")}});
+  EXPECT_EQ(vs.get("y").dtype, omle::rt::DataType::Float64);
+}
+
+TEST_F(OpTest, Cast_StringAndUnknownDtypeAreRefused) {
+  auto vs = make_vs();
+  vs.put("s", Tstr(1, 1, {"1"}));
+  vs.put("x", Tf(1, 1, {1.0f}));
+  for (auto [in, dt] : {std::pair{"s", "FLOAT64"}, std::pair{"x", "STRING"}}) {
+    OperatorNode node;
+    node.domain = "omle.core";
+    node.op = "Cast";
+    node.in_names = {in};
+    node.out_names = {"y"};
+    node.attrs = {{"output_dtype", astr(dt)}};
+    EXPECT_FALSE(node.execute(vs, 1).ok()) << in << " -> " << dt;
+  }
 }
 
 TEST_F(OpTest, Reshape) {
@@ -476,6 +502,55 @@ TEST_F(OpTest, SimpleImputer_FillTensor) {
   EXPECT_FLOAT_EQ(y.at(1, 1), 5.0f);
 }
 
+// STRING inputs: a null takes its column's fill; "" is an ordinary value.
+TEST_F(OpTest, Imputer_StringColumnsFillNulls) {
+  put_const_str("fills", {"S", "male"});
+  auto vs = make_vs();
+  Tensor a = Tstr(3, 1, {"C", "", ""});
+  a.set_str_null(2, 0);  // row 1 is "", row 2 null
+  Tensor b = Tstr(3, 1, {"", "female", ""});
+  b.set_str_null(0, 0);
+  vs.put("a", std::move(a));
+  vs.put("b", std::move(b));
+  exec_n(vs, 3, "omle.feature", "Imputer", {"a", "b"}, {"y"},
+         {{"fill_tensor", atensor("fills")}});
+  const auto& y = vs.get("y");
+  ASSERT_TRUE(y.is_string());
+  ASSERT_EQ(y.n_cols, 2);
+  EXPECT_EQ(y.str_at(0, 0), "C");
+  EXPECT_EQ(y.str_at(1, 0), "");
+  EXPECT_FALSE(y.str_is_null(1, 0));
+  EXPECT_EQ(y.str_at(2, 0), "S");
+  EXPECT_EQ(y.str_at(0, 1), "male");
+  EXPECT_EQ(y.str_at(1, 1), "female");
+  EXPECT_FALSE(y.has_null_strings());
+}
+
+TEST_F(OpTest, Imputer_StringFillValue) {
+  auto vs = make_vs();
+  Tensor a = Tstr(2, 1, {"x", ""});
+  a.set_str_null(1, 0);
+  vs.put("a", std::move(a));
+  exec_n(vs, 2, "omle.feature", "Imputer", {"a"}, {"y"},
+         {{"fill_value", astr("missing")}});
+  EXPECT_EQ(vs.get("y").str_at(0, 0), "x");
+  EXPECT_EQ(vs.get("y").str_at(1, 0), "missing");
+}
+
+TEST_F(OpTest, Imputer_StringBesideNumericIsRefused) {
+  put_const_str("fills", {"S", "male"});
+  auto vs = make_vs();
+  vs.put("a", Tstr(1, 1, {"C"}));
+  vs.put("b", Tf(1, 1, {1.0f}));
+  OperatorNode node;
+  node.domain = "omle.feature";
+  node.op = "Imputer";
+  node.in_names = {"a", "b"};
+  node.out_names = {"y"};
+  node.attrs = {{"fill_tensor", atensor("fills")}};
+  EXPECT_FALSE(node.execute(vs, 1).ok());
+}
+
 TEST_F(OpTest, MissingIndicator_AllCols) {
   auto vs = make_vs();
   vs.put("x", Tf(2, 3, {1.0f, kNaN, 3.0f, kNaN, 2.0f, kNaN}));
@@ -615,34 +690,6 @@ TEST_F(OpTest, OrdinalEncoder_MultiFeature) {
   EXPECT_FLOAT_EQ(y.at(1, 1), 0.0f);  // 10 → cat[0] in f1
 }
 
-TEST_F(OpTest, OrdinalEncoder_PerColumnInputs_OneOutputEach) {
-  // Two string columns, two outputs: ys[i] is column i, as the spec defines
-  // ys. With unseen labels taking default_values (StringIndexer 'keep').
-  put_const_str("oe_cats", {"a", "b", "x", "y", "z"});
-  put_const("oe_offsets", 1, 3, {0.0f, 2.0f, 5.0f});
-  put_const("oe_vals", 1, 5, {0.0f, 1.0f, 0.0f, 1.0f, 2.0f});
-  put_const("oe_unseen", 1, 2, {2.0f, 3.0f});
-  auto vs = make_vs();
-  vs.put("s", Tstr(3, 1, {"b", "a", "q"}));
-  vs.put("t", Tstr(3, 1, {"z", "q", "x"}));
-  exec_n(vs, 3, "omle.feature", "OrdinalEncoder", {"s", "t"},
-         {"s_idx", "t_idx"},
-         {{"categories", atensor("oe_cats")},
-          {"category_offsets", atensor("oe_offsets")},
-          {"encoded_values", atensor("oe_vals")},
-          {"default_values", atensor("oe_unseen")}});
-  const auto& s_idx = vs.get("s_idx");
-  const auto& t_idx = vs.get("t_idx");
-  ASSERT_EQ(s_idx.n_cols, 1);
-  ASSERT_EQ(t_idx.n_cols, 1);
-  EXPECT_DOUBLE_EQ(s_idx.get(0, 0), 1.0);  // "b"
-  EXPECT_DOUBLE_EQ(s_idx.get(1, 0), 0.0);  // "a"
-  EXPECT_DOUBLE_EQ(s_idx.get(2, 0), 2.0);  // unseen → default_values[0]
-  EXPECT_DOUBLE_EQ(t_idx.get(0, 0), 2.0);  // "z"
-  EXPECT_DOUBLE_EQ(t_idx.get(1, 0), 3.0);  // unseen → default_values[1]
-  EXPECT_DOUBLE_EQ(t_idx.get(2, 0), 0.0);  // "x"
-}
-
 TEST_F(OpTest, OrdinalEncoder_PerColumnInputs_OneOutput) {
   // The same two columns into a single output: [n, 2], columns in order.
   put_const_str("oe_cats", {"a", "b", "x", "y", "z"});
@@ -659,6 +706,81 @@ TEST_F(OpTest, OrdinalEncoder_PerColumnInputs_OneOutput) {
   EXPECT_DOUBLE_EQ(y.get(0, 1), 2.0);
   EXPECT_DOUBLE_EQ(y.get(1, 0), 0.0);
   EXPECT_DOUBLE_EQ(y.get(1, 1), 0.0);
+}
+
+// A null string is a value the encoders do not know; "" is an ordinary value
+// that can be a category.
+TEST_F(OpTest, Encoders_NullStringIsUnseen) {
+  put_const_str("cats", {"", "a"});  // "" is a category here
+  put_const("offs", 1, 2, {0.0f, 2.0f});
+  put_const("vals", 1, 2, {0.0f, 1.0f});
+  put_const("unseen", 1, 1, {2.0f});
+  auto make = [&] {
+    Tensor x = Tstr(3, 1, {"", "a", ""});
+    x.set_str_null(2, 0);  // row 2 is null, row 0 the empty string
+    return x;
+  };
+  {
+    auto vs = make_vs();
+    vs.put("x", make());
+    exec_n(vs, 3, "omle.feature", "OrdinalEncoder", {"x"}, {"y"},
+           {{"categories", atensor("cats")},
+            {"category_offsets", atensor("offs")},
+            {"encoded_values", atensor("vals")},
+            {"default_values", atensor("unseen")}});
+    EXPECT_DOUBLE_EQ(vs.get("y").get(0, 0), 0.0);  // "" is category 0
+    EXPECT_DOUBLE_EQ(vs.get("y").get(1, 0), 1.0);
+    EXPECT_DOUBLE_EQ(vs.get("y").get(2, 0), 2.0) << "null: the unseen value";
+  }
+  {
+    auto vs = make_vs();
+    vs.put("x", make());
+    exec_n(vs, 3, "omle.feature", "OneHotEncoder", {"x"}, {"y"},
+           {{"categories", atensor("cats")},
+            {"category_offsets", atensor("offs")}});
+    const auto& y = vs.get("y");
+    EXPECT_FLOAT_EQ(y.at(0, 0), 1.0f);
+    EXPECT_FLOAT_EQ(y.at(2, 0) + y.at(2, 1), 0.0f) << "null: no indicator";
+  }
+  {
+    auto vs = make_vs();
+    vs.put("x", make());
+    exec_n(vs, 3, "omle.feature", "LabelEncoder", {"x"}, {"y"},
+           {{"labels", atensor("cats")}, {"label_offsets", atensor("offs")}});
+    EXPECT_DOUBLE_EQ(vs.get("y").get(0, 0), 0.0);
+    EXPECT_TRUE(std::isnan(vs.get("y").get(2, 0))) << "null: no label";
+  }
+}
+
+// A framework that learns missing as a category (scikit-learn's encoders on
+// NaN) records it as a null category: a null input matches it, "" does not.
+TEST_F(OpTest, Encoders_NullMatchesANullCategory) {
+  Tensor ncats = Tensor::strings(1, 2, {"a", ""});
+  ncats.set_str_null(0, 1);  // categories: "a", null
+  cs["ncats"] = std::make_shared<Tensor>(std::move(ncats));
+  put_const("noffs", 1, 2, {0.0f, 2.0f});
+  auto vs = make_vs();
+  Tensor x = Tstr(3, 1, {"a", "", ""});
+  x.set_str_null(2, 0);  // "a", "" (not a category), null
+  vs.put("x", std::move(x));
+  exec_n(vs, 3, "omle.feature", "OrdinalEncoder", {"x"}, {"y"},
+         {{"categories", atensor("ncats")},
+          {"category_offsets", atensor("noffs")}});
+  EXPECT_DOUBLE_EQ(vs.get("y").get(0, 0), 0.0);
+  EXPECT_TRUE(std::isnan(vs.get("y").get(1, 0)))
+      << "\"\" is not the null category";
+  EXPECT_DOUBLE_EQ(vs.get("y").get(2, 0), 1.0)
+      << "null matches the null category";
+
+  auto ovs = make_vs();
+  Tensor ox = Tstr(2, 1, {"", ""});
+  ox.set_str_null(1, 0);
+  ovs.put("x", std::move(ox));
+  exec_n(ovs, 2, "omle.feature", "OneHotEncoder", {"x"}, {"y"},
+         {{"categories", atensor("ncats")},
+          {"category_offsets", atensor("noffs")}});
+  EXPECT_FLOAT_EQ(ovs.get("y").at(0, 0) + ovs.get("y").at(0, 1), 0.0f);
+  EXPECT_FLOAT_EQ(ovs.get("y").at(1, 1), 1.0f);
 }
 
 TEST_F(OpTest, OrdinalEncoder_Unknown_Returns_NaN) {
@@ -1353,21 +1475,87 @@ TEST_F(OpTest, KernelPCA_CosineAndPrecomputed) {
   EXPECT_FALSE(node.execute(vs, 1).ok());
 }
 
-TEST_F(OpTest, Discretizer_IntervalsPerColumnAndOutputPerInput) {
+TEST_F(OpTest, Discretizer_IntervalsPerColumnIntoOneOutput) {
   auto vs = make_vs();
   vs.put("a", Tf(2, 1, {0.5f, kNaN}));
   vs.put("b", Tf(2, 1, {0.5f, 9.0f}));
-  exec_n(vs, 2, "omle.feature", "Discretizer", {"a", "b"}, {"ya", "yb"},
+  exec_n(vs, 2, "omle.feature", "Discretizer", {"a", "b"}, {"y"},
          {{"bin_left", afloats({0, 1, 0})},
           {"bin_right", afloats({1, 2, 5})},
           {"bin_values", afloats({10, 20, 30})},
           {"bin_offsets", aint({0, 2, 3})},
           {"default_value", aflt(-1)},
           {"map_missing_to", aflt(-9)}});
-  EXPECT_FLOAT_EQ(vs.get("ya").get(0, 0), 10.0f);
-  EXPECT_FLOAT_EQ(vs.get("ya").get(1, 0), -9.0f);
-  EXPECT_FLOAT_EQ(vs.get("yb").get(0, 0), 30.0f);
-  EXPECT_FLOAT_EQ(vs.get("yb").get(1, 0), -1.0f);
+  const auto& y = vs.get("y");
+  ASSERT_EQ(y.n_cols, 2);
+  EXPECT_FLOAT_EQ(y.get(0, 0), 10.0f);
+  EXPECT_FLOAT_EQ(y.get(1, 0), -9.0f);
+  EXPECT_FLOAT_EQ(y.get(0, 1), 30.0f);
+  EXPECT_FLOAT_EQ(y.get(1, 1), -1.0f);
+}
+
+// Several inputs give one output holding their logical columns in order: one
+// per [N] input, every column of an [N, D] input.
+TEST_F(OpTest, OrdinalEncoder_ColumnBesideAMatrixIntoOneOutput) {
+  put_const_str("cats", {"a", "b", "x", "y", "p", "q"});
+  put_const("offs", 1, 4, {0.0f, 2.0f, 4.0f, 6.0f});
+  auto vs = make_vs();
+  vs.put("s", Tstr(1, 1, {"b"}));
+  vs.put("m", Tstr(1, 2, {"y", "p"}));
+  exec_n(
+      vs, 1, "omle.feature", "OrdinalEncoder", {"s", "m"}, {"y"},
+      {{"categories", atensor("cats")}, {"category_offsets", atensor("offs")}});
+  const auto& y = vs.get("y");
+  ASSERT_EQ(y.n_cols, 3);
+  EXPECT_DOUBLE_EQ(y.get(0, 0), 1.0);  // "b" in column 0
+  EXPECT_DOUBLE_EQ(y.get(0, 1), 1.0);  // "y" in column 1
+  EXPECT_DOUBLE_EQ(y.get(0, 2), 0.0);  // "p" in column 2
+}
+
+TEST_F(OpTest, OneHotEncoder_ColumnBesideAMatrixIntoOneOutput) {
+  put_const_str("cats", {"a", "b", "x", "y", "p", "q"});
+  put_const("offs", 1, 4, {0.0f, 2.0f, 4.0f, 6.0f});
+  auto vs = make_vs();
+  vs.put("s", Tstr(1, 1, {"b"}));
+  vs.put("m", Tstr(1, 2, {"y", "p"}));
+  exec_n(
+      vs, 1, "omle.feature", "OneHotEncoder", {"s", "m"}, {"y"},
+      {{"categories", atensor("cats")}, {"category_offsets", atensor("offs")}});
+  const auto& y = vs.get("y");
+  ASSERT_EQ(y.n_cols, 6);
+  const float want[6] = {0, 1, 0, 1, 1, 0};
+  for (int k = 0; k < 6; ++k) EXPECT_FLOAT_EQ(y.get(0, k), want[k]) << k;
+}
+
+TEST_F(OpTest, NormContinuous_SeveralInputsAreAllData) {
+  // Up to 0.5.6, in[1..3] were read as the parameters.
+  put_const("nc_orig", 1, 4, {0.0f, 1.0f, 2.0f, 4.0f});
+  put_const("nc_norm", 1, 4, {0.0f, 10.0f, 0.0f, 1.0f});
+  put_const("nc_offs", 1, 3, {0.0f, 2.0f, 4.0f});
+  auto vs = make_vs();
+  vs.put("a", Tf(1, 1, {0.5f}));
+  vs.put("b", Tf(1, 1, {3.0f}));
+  exec_n(vs, 1, "omle.feature", "NormContinuous", {"a", "b"}, {"y"},
+         {{"orig_points", atensor("nc_orig")},
+          {"norm_points", atensor("nc_norm")},
+          {"point_offsets", atensor("nc_offs")}});
+  const auto& y = vs.get("y");
+  ASSERT_EQ(y.n_cols, 2);
+  EXPECT_FLOAT_EQ(y.get(0, 0), 5.0f);
+  EXPECT_FLOAT_EQ(y.get(0, 1), 0.5f);
+}
+
+TEST_F(OpTest, MissingIndicator_NullStringIsMissing) {
+  auto vs = make_vs();
+  Tensor s = Tstr(3, 1, {"a", "", ""});
+  s.set_str_null(2, 0);  // row 1 is "", an ordinary value
+  vs.put("s", std::move(s));
+  exec_n(vs, 3, "omle.feature", "MissingIndicator", {"s"}, {"y"},
+         {{"features_mode", astr("all")}});
+  const auto& y = vs.get("y");
+  EXPECT_FLOAT_EQ(y.get(0, 0), 0.0f);
+  EXPECT_FLOAT_EQ(y.get(1, 0), 0.0f);
+  EXPECT_FLOAT_EQ(y.get(2, 0), 1.0f);
 }
 
 TEST_F(OpTest, MultiLabelBinarizer_StringLabels) {
@@ -1380,4 +1568,118 @@ TEST_F(OpTest, MultiLabelBinarizer_StringLabels) {
   EXPECT_FLOAT_EQ(y.at(0, 2), 0.0f);
   EXPECT_FLOAT_EQ(y.at(1, 2), 1.0f);
   EXPECT_FLOAT_EQ(y.at(1, 1), 0.0f);
+}
+
+// ── STRING inputs and null strings in the structural and lookup operators ──
+
+namespace {
+Tensor abc_with_null() {
+  Tensor s = Tensor::strings(3, 1, {"Ab", "", ""});
+  s.set_str_null(1, 0);  // row 1 is null, row 2 the empty string
+  return s;
+}
+}  // namespace
+
+TEST_F(OpTest, NormDiscrete_StringValueAndNull) {
+  auto vs = make_vs();
+  vs.put("s", abc_with_null());
+  exec_n(vs, 3, "omle.feature", "NormDiscrete", {"s"}, {"y"},
+         {{"value", astr("Ab")}, {"map_missing_to", aflt(7)}});
+  const auto& y = vs.get("y");
+  EXPECT_DOUBLE_EQ(y.get(0, 0), 1.0);
+  EXPECT_DOUBLE_EQ(y.get(1, 0), 7.0);  // null: map_missing_to
+  EXPECT_DOUBLE_EQ(y.get(2, 0), 0.0);  // "" is a value, not "Ab"
+}
+
+TEST_F(OpTest, MapValues_StringKeysAndNull) {
+  put_const_str("keys", {"Ab", ""});
+  put_const("vals", 1, 2, {1.0f, 2.0f});
+  auto vs = make_vs();
+  vs.put("s", abc_with_null());
+  exec_n(vs, 3, "omle.feature", "MapValues", {"s"}, {"y"},
+         {{"keys", atensor("keys")},
+          {"values", atensor("vals")},
+          {"default_value", aflt(-1)}});
+  const auto& y = vs.get("y");
+  EXPECT_DOUBLE_EQ(y.get(0, 0), 1.0);
+  EXPECT_TRUE(std::isnan(y.get(1, 0)));  // null, no map_missing_to: missing
+  EXPECT_DOUBLE_EQ(y.get(2, 0), 2.0);    // "" is a key
+}
+
+TEST_F(OpTest, MapValues_StringValuesMissingResultIsNull) {
+  put_const("keys", 1, 2, {0.0f, 1.0f});
+  put_const_str("labels", {"cat", "dog"});
+  auto vs = make_vs();
+  vs.put("i", Tf(3, 1, {1.0f, 7.0f, kNaN}));
+  exec_n(vs, 3, "omle.feature", "MapValues", {"i"}, {"y"},
+         {{"keys", atensor("keys")},
+          {"values", atensor("labels")},
+          {"map_missing_to", astr("?")}});
+  const auto& y = vs.get("y");
+  EXPECT_EQ(y.str_at(0, 0), "dog");
+  EXPECT_TRUE(y.str_is_null(1, 0));  // no match, no default_value
+  EXPECT_EQ(y.str_at(2, 0), "?");    // missing input: map_missing_to
+}
+
+TEST_F(OpTest, StructuralOperatorsCarryStringsAndNulls) {
+  auto vs = make_vs();
+  vs.put("s", abc_with_null());
+  Tensor t = Tensor::strings(3, 2, {"p", "q", "r", "", "", "u"});
+  t.set_str_null(1, 1);
+  vs.put("t", std::move(t));
+  exec_n(vs, 3, "omle.core", "Concat", {"s", "t"}, {"c"});
+  const auto& c = vs.get("c");
+  ASSERT_TRUE(c.is_string());
+  ASSERT_EQ(c.n_cols, 3);
+  EXPECT_EQ(c.str_at(0, 2), "q");
+  EXPECT_TRUE(c.str_is_null(1, 0));
+  EXPECT_TRUE(c.str_is_null(1, 2));
+  EXPECT_FALSE(c.str_is_null(2, 0));
+
+  exec_n(vs, 3, "omle.core", "TakeSlots", {"s", "t"}, {"k"},
+         {{"indices", aint({2, 0})}});
+  const auto& k = vs.get("k");
+  ASSERT_EQ(k.n_cols, 2);
+  EXPECT_EQ(k.str_at(0, 0), "q");
+  EXPECT_TRUE(k.str_is_null(1, 0));
+  EXPECT_TRUE(k.str_is_null(1, 1));
+
+  exec_n(vs, 3, "omle.core", "Split", {"t"}, {"t0", "t1"},
+         {{"sections", aint({1, 1})}});
+  EXPECT_EQ(vs.get("t0").str_at(2, 0), "");
+  EXPECT_TRUE(vs.get("t1").str_is_null(1, 0));
+  EXPECT_EQ(vs.get("t1").str_at(2, 0), "u");
+
+  vs.put("sel", Tf(3, 1, {1.0f, 0.0f, 1.0f}));
+  vs.put("u", Tensor::strings(3, 1, {"x", "y", "z"}));
+  exec_n(vs, 3, "omle.core", "Select", {"sel", "s", "u"}, {"o"});
+  EXPECT_EQ(vs.get("o").str_at(0, 0), "x");
+  EXPECT_TRUE(vs.get("o").str_is_null(1, 0));
+  EXPECT_EQ(vs.get("o").str_at(2, 0), "z");
+}
+
+TEST_F(OpTest, Normalizer_MaxNormOfARowWithNaNIsNaN) {
+  // std::max skipped the NaN, so the max norm ignored it; the other norms
+  // made the row NaN.
+  auto vs = make_vs();
+  vs.put("x", Tf(1, 2, {kNaN, 3.0f}));
+  exec_n(vs, 1, "omle.feature", "Normalizer", {"x"}, {"y"},
+         {{"norm", astr("max")}});
+  EXPECT_TRUE(std::isnan(vs.get("y").get(0, 1)));
+}
+
+TEST_F(OpTest, MapValues_IntegerOutputDtypeGivesIntegers) {
+  // A classifier's integer labels, mapped from their positions, are int64 as
+  // scikit-learn's predict gives them (they came out as float32).
+  put_const("pos", 1, 3, {0.0f, 1.0f, 2.0f});
+  put_const("labels", 1, 3, {3.0f, 5.0f, 7.0f});
+  auto vs = make_vs();
+  vs.put("i", Tf(2, 1, {2.0f, 0.0f}));
+  exec_n(vs, 2, "omle.feature", "MapValues", {"i"}, {"y"},
+         {{"keys", atensor("pos")},
+          {"values", atensor("labels")},
+          {"output_dtype", astr("INT64")}});
+  EXPECT_EQ(vs.get("y").dtype, omle::rt::DataType::Int64);
+  EXPECT_EQ(vs.get("y").get(0, 0), 7.0);
+  EXPECT_EQ(vs.get("y").get(1, 0), 3.0);
 }
