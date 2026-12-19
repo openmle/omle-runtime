@@ -523,7 +523,15 @@ cd java  && mvn test     # JUnit 5: loading, schema, tensors, sessions
 
 **Anomaly-detection outputs** — these models expose a `score` / `decision_value` / `prediction` contract: `score` is the detector's normalized score where higher means more normal, `decision_value` is `score - offset`, and `prediction` is `+1` for an inlier and `-1` for an outlier. A node gets whichever of the three it declares, so a score-only model stays a single output.
 
-**Verification** — model files may embed reference input/output pairs. When `LoadOptions::run_verification = true` (the default), these are run immediately after loading and the load fails if results fall outside the declared tolerance.
+**Verification** — model files may embed reference input/output pairs. With
+`LoadOptions::run_verification = true` (the default), the runtime checks numeric
+outputs at load time. Finite values must agree within the declared tolerance.
+NaN matches only NaN, and infinities must have the same sign. A mismatch
+reports the output name and element index.
+
+The loader checks composite scopes even when verification is disabled. Each
+composite can read its declared inputs under their local names and the outputs
+of earlier nodes in that scope. Only declared outputs leave the composite.
 
 ## Contributing
 

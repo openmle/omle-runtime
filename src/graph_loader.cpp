@@ -1,11 +1,13 @@
 #include "graph_loader.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 
 #include "ast_types.h"
 #include "expression_eval.h"
@@ -430,9 +432,13 @@ static AttributeMap convert_attributes(
         val.tensor_name = a.tensor_ref().id();
         break;
       case P::Attribute::kTensor: {
-        // Inline tensor: register in cstore with a unique key, then reference
-        // by name.
+        // Node names are local to a composite, but inline constants share a
+        // model-wide store. Sibling nodes can have identically named weights.
         std::string key = node_name + "::" + a.name();
+        if (cstore.count(key)) {
+          key += "#" + std::to_string(cstore.size());
+          while (cstore.count(key)) key += '_';
+        }
         register_tensor_in_cstore(a.tensor(), key, cstore);
         val.kind = AttrVal::Kind::Tensor;
         val.tensor_name = std::move(key);
@@ -866,10 +872,75 @@ static std::unique_ptr<GraphNode> convert_clustering(const P::Node& node,
   return gn;
 }
 
-// Forward declaration for recursive composite conversion.
-static std::unique_ptr<GraphNode> convert_node_impl(const P::Node& node,
-                                                    const ConstantStore& cstore,
-                                                    const ConstantMap& raw);
+using Names = std::unordered_set<std::string>;
+
+// Check references before execution, even for models without verification
+// cases. A name in the constant store (including recorded examples) does not
+// declare a graph input. TensorRef attributes access constants independently.
+static void validate_node_scope(const P::Node& node, const Names& visible,
+                                const std::string& scope) {
+  const std::string where = scope + " / " + node.name();
+  auto require = [&](const std::string& name) {
+    if (name.empty() || !visible.count(name))
+      throw std::runtime_error(where + ": unknown input '" + name + "'");
+  };
+  for (const auto& input : node.inputs()) require(input.name().value());
+
+  // Derive and predicate attributes can reference values by name directly.
+  auto expr = [&](auto& self, const P::Expression& e) -> void {
+    if (e.has_ref()) require(e.ref().value());
+    if (e.has_apply())
+      for (const auto& arg : e.apply().arguments()) self(self, arg);
+  };
+  auto pred = [&](auto& self, const P::Predicate& p) -> void {
+    if (p.has_simple()) require(p.simple().column().value());
+    if (p.has_simple_set()) require(p.simple_set().column().value());
+    if (p.has_compound())
+      for (const auto& child : p.compound().predicates()) self(self, child);
+  };
+  for (const auto& attr : node.attributes()) {
+    if (attr.has_expr()) expr(expr, attr.expr());
+    if (attr.has_predicate()) pred(pred, attr.predicate());
+  }
+  if (!node.has_composite()) return;
+
+  const auto& comp = node.composite();
+  Names inputs, outputs, local;
+  for (const auto& in : node.inputs()) inputs.insert(in.name().value());
+  for (const auto& out : node.outputs()) {
+    if (!outputs.insert(out.name()).second)
+      throw std::runtime_error(where + ": duplicate output '" + out.name() +
+                               "'");
+  }
+  auto declare = [&](const std::string& name) {
+    if (name.empty()) throw std::runtime_error(where + ": empty local name");
+    if (!local.insert(name).second)
+      throw std::runtime_error(where + ": duplicate local name '" + name + "'");
+  };
+  // Only unaliased inputs retain their external names.
+  for (const auto& alias : comp.input_aliases()) {
+    if (!inputs.erase(alias.from_name()))
+      throw std::runtime_error(where + ": invalid input alias for '" +
+                               alias.from_name() + "'");
+    declare(alias.to_name());
+  }
+  for (const auto& name : inputs) declare(name);
+  for (const auto& child : comp.nodes()) {
+    validate_node_scope(child, local, where);
+    for (const auto& out : child.outputs()) declare(out.name());
+  }
+  auto publish = [&](const std::string& name) {
+    if (!local.count(name))
+      throw std::runtime_error(where + ": unknown local output '" + name + "'");
+  };
+  for (const auto& alias : comp.output_aliases()) {
+    if (!outputs.erase(alias.to_name()))
+      throw std::runtime_error(where + ": invalid output alias for '" +
+                               alias.to_name() + "'");
+    publish(alias.from_name());
+  }
+  for (const auto& name : outputs) publish(name);
+}
 
 static std::unique_ptr<GraphNode> convert_composite(const P::Node& node,
                                                     const ConstantStore& cstore,
@@ -2259,29 +2330,30 @@ static bool run_verification(const P::OMLEModel& proto,
         throw std::runtime_error("verification case " + std::to_string(ci) +
                                  ": output '" + name + "' was not produced");
 
-      const Tensor act_f = ait->second.to_float32();
-      const Tensor exp_f = exp_t.to_float32();
-      int n = act_f.n_rows * act_f.n_cols;
-      if (n != exp_f.n_rows * exp_f.n_cols)
+      const Tensor& act = ait->second;
+      if (act.is_string())
+        throw std::runtime_error("verification case " + std::to_string(ci) +
+                                 ": expected numeric output '" + name + "'");
+      if (act.numel() != exp_t.numel())
         throw std::runtime_error(
             "verification case " + std::to_string(ci) + ": output '" + name +
-            "' shape mismatch: got " + std::to_string(act_f.n_rows) + "x" +
-            std::to_string(act_f.n_cols) + " expected " +
-            std::to_string(exp_f.n_rows) + "x" + std::to_string(exp_f.n_cols));
+            "' shape mismatch: got " + std::to_string(act.n_rows) + "x" +
+            std::to_string(act.n_cols) + " expected " +
+            std::to_string(exp_t.n_rows) + "x" + std::to_string(exp_t.n_cols));
 
-      const float* a = act_f.f32_ptr();
-      const float* e = exp_f.f32_ptr();
-      for (int i = 0; i < n; ++i) {
-        double diff =
-            std::fabs(static_cast<double>(a[i]) - static_cast<double>(e[i]));
-        double tol = atol + rtol * std::fabs(static_cast<double>(e[i]));
-        if (diff > tol)
+      for (std::size_t i = 0; i < act.numel(); ++i) {
+        // Narrowing to float32 could turn a finite double into infinity.
+        const double a = act.get(i / act.n_cols, i % act.n_cols);
+        const double e = exp_t.get(i / exp_t.n_cols, i % exp_t.n_cols);
+        if (a == e || (std::isnan(a) && std::isnan(e))) continue;
+        const double diff = std::fabs(a - e);
+        const double tol = atol + rtol * std::fabs(e);
+        if (!std::isfinite(a) || !std::isfinite(e) || !(diff <= tol))
           throw std::runtime_error(
               "verification case " + std::to_string(ci) + ": output '" + name +
               "' mismatch at element " + std::to_string(i) + ": actual=" +
-              std::to_string(a[i]) + " expected=" + std::to_string(e[i]) +
-              " (diff=" + std::to_string(diff) + " tol=" + std::to_string(tol) +
-              ")");
+              std::to_string(a) + " expected=" + std::to_string(e) + " (diff=" +
+              std::to_string(diff) + " tol=" + std::to_string(tol) + ")");
       }
     }
   }
@@ -2414,6 +2486,20 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
     exec->input_width.push_back(width);
   }
 
+  // Keep composites as scoped nodes. Inlining their children into the parent
+  // would let a private intermediate overwrite a value in the enclosing graph.
+  if (std::any_of(proto.nodes().begin(), proto.nodes().end(),
+                  [](const P::Node& n) { return n.has_composite(); })) {
+    Names visible(exec->input_names.begin(), exec->input_names.end());
+    for (const auto& node : proto.nodes()) {
+      validate_node_scope(node, visible, "graph");
+      for (const auto& out : node.outputs()) visible.insert(out.name());
+    }
+    for (const auto& out : proto.outputs())
+      if (!visible.count(out.name()))
+        throw std::runtime_error("graph: unknown output '" + out.name() + "'");
+  }
+
   // Compile user-defined functions declared in the model.
   for (const auto& df : proto.functions()) {
     UserFunction uf;
@@ -2446,7 +2532,8 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
   // gather_slots.
   for (const auto& node : proto.nodes()) {
     auto gn = convert_node_impl(node, exec->constants, raw);
-    if (schema_ptr && schema_ptr->batch_mode && !gn->in_names.empty() &&
+    if (!node.has_composite() && schema_ptr && schema_ptr->batch_mode &&
+        !gn->in_names.empty() &&
         gn->in_names.size() == schema_ptr->features.size()) {
       bool all_in_order = true;
       for (int i = 0; i < static_cast<int>(gn->in_names.size()); ++i) {
@@ -2461,42 +2548,6 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
     exec->nodes.push_back(std::move(gn));
   }
 
-  // Flatten CompositeNodes: inline inner nodes into the parent graph, applying
-  // alias substitutions so inner tensor names resolve in the parent ValueStore.
-  // This eliminates the per-call child-scope creation, map copies, and
-  // ref-count bumps that CompositeNode::execute() otherwise incurs on every
-  // inference call.
-  {
-    std::vector<std::unique_ptr<GraphNode>> flat;
-    flat.reserve(exec->nodes.size());
-    for (auto& node : exec->nodes) {
-      auto* cn = dynamic_cast<CompositeNode*>(node.get());
-      if (!cn) {
-        flat.push_back(std::move(node));
-        continue;
-      }
-
-      // Build rename map: internal_name → parent_name
-      std::unordered_map<std::string, std::string> rename;
-      // input_aliases: (from=external, to=internal) — internal becomes external
-      for (const auto& [frm, to] : cn->input_aliases)
-        if (frm != to) rename[to] = frm;
-      // output_aliases: (from=internal, to=external) — internal becomes
-      // external
-      for (const auto& [frm, to] : cn->output_aliases)
-        if (frm != to) rename[frm] = to;
-
-      for (auto& child : cn->nodes) {
-        for (auto& nm : child->in_names)
-          if (auto it = rename.find(nm); it != rename.end()) nm = it->second;
-        for (auto& nm : child->out_names)
-          if (auto it = rename.find(nm); it != rename.end()) nm = it->second;
-        flat.push_back(std::move(child));
-      }
-    }
-    exec->nodes = std::move(flat);
-  }
-
   // Resolve TakeSlots "names" attribute (list of feature names) → "indices"
   // (column ints). This allows the graph to carry readable column names while
   // the operator still uses integer indices at runtime.
@@ -2505,25 +2556,32 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
     for (const auto& feat : schema_ptr->features)
       feat_col_idx[feat.name] = feat.col;
 
-    for (auto& gn : exec->nodes) {
-      auto* op = dynamic_cast<OperatorNode*>(gn.get());
-      if (!op || op->op != "TakeSlots") continue;
-      auto it = op->attrs.find("names");
-      if (it == op->attrs.end() || it->second.kind != AttrVal::Kind::Strings)
-        continue;
+    auto resolve_slots = [&](auto& self, const auto& nodes) -> void {
+      for (const auto& gn : nodes) {
+        if (auto* cn = dynamic_cast<CompositeNode*>(gn.get())) {
+          self(self, cn->nodes);
+          continue;
+        }
+        auto* op = dynamic_cast<OperatorNode*>(gn.get());
+        if (!op || op->op != "TakeSlots") continue;
+        auto it = op->attrs.find("names");
+        if (it == op->attrs.end() || it->second.kind != AttrVal::Kind::Strings)
+          continue;
 
-      AttrVal idx_val;
-      idx_val.kind = AttrVal::Kind::Ints;
-      for (const auto& nm : it->second.strings) {
-        auto col_it = feat_col_idx.find(nm);
-        if (col_it == feat_col_idx.end())
-          throw std::runtime_error("TakeSlots: unknown feature name '" + nm +
-                                   "'");
-        idx_val.ints.push_back(col_it->second);
+        AttrVal idx_val;
+        idx_val.kind = AttrVal::Kind::Ints;
+        for (const auto& nm : it->second.strings) {
+          auto col_it = feat_col_idx.find(nm);
+          if (col_it == feat_col_idx.end())
+            throw std::runtime_error("TakeSlots: unknown feature name '" + nm +
+                                     "'");
+          idx_val.ints.push_back(col_it->second);
+        }
+        op->attrs["indices"] = std::move(idx_val);
+        op->attrs.erase("names");
       }
-      op->attrs["indices"] = std::move(idx_val);
-      op->attrs.erase("names");
-    }
+    };
+    resolve_slots(resolve_slots, exec->nodes);
   }
 
   // Populate output specs.

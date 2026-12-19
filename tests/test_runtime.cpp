@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -442,7 +443,8 @@ TEST_F(SessionTest, ClearAndRebind) {
 // -----------------------------------------------------------------------
 
 // Helper: append a generic operator node (no structured body, uses attributes).
-static P::Node* add_op_node(P::OMLEModel& proto, const std::string& domain,
+template <class Graph>
+static P::Node* add_op_node(Graph& proto, const std::string& domain,
                             const std::string& op,
                             const std::vector<std::string>& in_names,
                             const std::vector<std::string>& out_names) {
@@ -820,6 +822,148 @@ omle::rt::StatusOr<std::unique_ptr<Model>> load_proto(
 }
 
 }  // namespace
+
+TEST(Verification, NonFiniteValuesMustMatch) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  auto check = [](double actual, double expected, bool pass) {
+    SCOPED_TRACE(::testing::Message() << actual << " vs " << expected);
+    P::OMLEModel proto;
+    proto.add_inputs()->set_name("x");
+    proto.add_outputs()->set_name("y");
+    add_op_node(proto, "omle.core", "Identity", {"x"}, {"y"});
+    auto record = [&](const char* name, double value) {
+      auto* entry = proto.add_tensor_entries();
+      entry->set_id(name);
+      auto* t = entry->mutable_dense();
+      t->set_name(name);
+      t->mutable_type()->set_dtype(P::FLOAT64);
+      t->mutable_type()->add_shape(1);
+      t->mutable_float64_data()->add_values(value);
+    };
+    record("x", actual);
+    record("y", expected);
+    auto* vc = proto.mutable_verification()->add_cases();
+    vc->add_inputs()->set_id("x");
+    vc->add_expected_outputs()->set_id("y");
+    auto m = load_proto(proto);
+    ASSERT_EQ(m.ok(), pass) << m.status().message();
+    if (!pass)
+      EXPECT_NE(m.status().message().find("output 'y' mismatch at element 0"),
+                std::string::npos);
+  };
+  check(nan, nan, true);
+  check(0, nan, false);
+  check(nan, 2, false);
+  check(inf, inf, true);
+  check(-inf, -inf, true);
+  check(inf, -inf, false);
+  check(inf, 1, false);
+  check(1e100, inf, false);
+  check(1.000001, 1, true);
+  check(1.1, 1, false);
+}
+
+TEST(CompositeLoader, OnlyDeclaredInputsAreVisibleUnderTheirLocalNames) {
+  P::OMLEModel proto;
+  proto.add_inputs()->set_name("X");
+  proto.add_outputs()->set_name("y");
+  add_op_node(proto, "omle.core", "Identity", {"X"}, {"X_f64"});
+  auto* outer = add_op_node(proto, "omle.core", "Composite", {"X_f64"}, {"y"});
+  outer->set_name("pipeline");
+  auto* comp = outer->mutable_composite();
+  auto* child = add_op_node(*comp, "omle.core", "Identity", {"X"}, {"y"});
+  child->set_name("select");
+
+  // The original input exists in the parent but is not imported. The loader
+  // must detect this even when there are no verification or warmup cases.
+  auto bad = load_proto(proto);
+  ASSERT_FALSE(bad.ok());
+  EXPECT_NE(bad.status().message().find("unknown input 'X'"),
+            std::string::npos);
+  auto* alias = comp->add_input_aliases();
+  alias->set_from_name("X_f64");
+  alias->set_to_name("X");
+  auto good = load_proto(proto);
+  ASSERT_TRUE(good.ok()) << good.status().message();
+  child->mutable_inputs(0)->mutable_name()->set_value("X_f64");
+  EXPECT_FALSE(load_proto(proto).ok());
+}
+
+TEST(CompositeLoader, NestedScopesDoNotOverwriteOuterValues) {
+  P::OMLEModel proto;
+  proto.add_inputs()->set_name("x");
+  proto.add_inputs()->set_name("other");
+  proto.add_outputs()->set_name("y");
+  proto.add_outputs()->set_name("saved");
+  auto* comp = add_op_node(proto, "omle.core", "Composite", {"x"}, {"y"})
+                   ->mutable_composite();
+  add_op_node(*comp, "omle.core", "Identity", {"x"}, {"other"});
+  auto* inner = add_op_node(*comp, "omle.core", "Composite", {"other"}, {"y"})
+                    ->mutable_composite();
+  auto* alias = inner->add_output_aliases();
+  alias->set_from_name("other");
+  alias->set_to_name("y");
+  add_op_node(proto, "omle.core", "Identity", {"other"}, {"saved"});
+
+  auto m = load_proto(proto);
+  ASSERT_TRUE(m.ok()) << m.status().message();
+  auto result = m.value()->predict({{"x", Tensor::from_floats(1, 1, {2})},
+                                    {"other", Tensor::from_floats(1, 1, {7})}});
+  ASSERT_TRUE(result.ok()) << result.status().message();
+  EXPECT_EQ(result.value().at("y").get(0, 0), 2);
+  EXPECT_EQ(result.value().at("saved").get(0, 0), 7);
+
+  alias->set_from_name("x");  // visible only in the enclosing composite
+  EXPECT_FALSE(load_proto(proto).ok());
+}
+
+TEST(CompositeLoader, SiblingsCanReuseNodeNamesWithDifferentThresholds) {
+  P::OMLEModel proto;
+  proto.add_inputs()->set_name("x");
+  auto branch = [&](const char* name, float threshold) {
+    proto.add_outputs()->set_name(name);
+    auto* outer = add_op_node(proto, "omle.core", "Composite", {"x"}, {name});
+    outer->set_name(name);
+    auto* bin = add_op_node(*outer->mutable_composite(), "omle.feature",
+                            "Binarizer", {"x"}, {name});
+    bin->set_name("bin");
+    auto* attr = bin->add_attributes();
+    attr->set_name("thresholds");
+    auto* tensor = attr->mutable_tensor();
+    tensor->mutable_type()->set_dtype(P::FLOAT32);
+    tensor->mutable_type()->add_shape(1);
+    tensor->mutable_float32_data()->add_values(threshold);
+  };
+  branch("low", 1);
+  branch("high", 3);
+  auto m = load_proto(proto);
+  ASSERT_TRUE(m.ok()) << m.status().message();
+  auto result = m.value()->predict({{"x", Tensor::from_floats(1, 1, {2})}});
+  ASSERT_TRUE(result.ok()) << result.status().message();
+  EXPECT_EQ(result.value().at("low").get(0, 0), 1);
+  EXPECT_EQ(result.value().at("high").get(0, 0), 0);
+}
+
+TEST(CompositeLoader, RejectsShadowingForwardReferencesAndInvalidAliases) {
+  P::OMLEModel proto;
+  proto.add_inputs()->set_name("x");
+  proto.add_outputs()->set_name("y");
+  auto* comp = add_op_node(proto, "omle.core", "Composite", {"x"}, {"y"})
+                   ->mutable_composite();
+  auto* first = add_op_node(*comp, "omle.core", "Identity", {"y"}, {"mid"});
+  add_op_node(*comp, "omle.core", "Identity", {"mid"}, {"y"});
+  EXPECT_FALSE(load_proto(proto).ok());
+  first->mutable_inputs(0)->mutable_name()->set_value("x");
+  ASSERT_TRUE(load_proto(proto).ok());
+  first->mutable_outputs(0)->set_name("x");
+  EXPECT_FALSE(load_proto(proto).ok());
+  first->mutable_outputs(0)->set_name("mid");
+  auto* alias = comp->add_output_aliases();
+  alias->set_from_name("mid");
+  alias->set_to_name("undeclared");
+  EXPECT_FALSE(load_proto(proto).ok());
+}
 
 // The features of an input (InputSpec.features) are applied before any node:
 // an [N] input's one feature, which sets no name, stands for the input itself.
