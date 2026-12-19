@@ -1,11 +1,9 @@
-"""Loader advisories reach Python as warnings, not as stderr noise.
+"""Schema versions at load: refusals and advisories as Python sees them.
 
-The loader does not refuse a model whose schema version it does not recognise.
-It first lets the model speak for itself: a model carrying verification cases
-states what its producer computed, and reproducing those outputs demonstrates
-this build executes it correctly — better evidence than a version string. Only
-when there is nothing to verify does the version become the sole evidence, and
-then a mismatch is an advisory.
+Before 1.0 every MINOR may renumber fields, so a model declaring another one is
+refused: decoded against this build's field numbers it can hold values in the
+wrong fields, verification cases included. What remains an advisory (a version
+that is not MAJOR.MINOR.PATCH) reaches Python as a warning.
 
 The C++ tests pin that decision. These pin the plumbing that carries it into
 Python, which matters because the alternative — a library writing to stderr —
@@ -23,11 +21,12 @@ import omle_runtime as omr
 from conftest import make_model_bytes
 
 # Versions relative to the one this build reads, so a format bump needs no edit
-# here. This MAJOR at the same or an older MINOR is read; a newer MINOR warns.
+# here. Before 1.0 only this MINOR is read.
 _MAJ, _MIN, _ = (int(x) for x in omr.FORMAT_VERSION.split("."))
 CURRENT = omr.FORMAT_VERSION
-OLDER = [f"{_MAJ}.{m}.0" for m in range(_MIN)]  # read with their original meaning
+OLDER = [f"{_MAJ}.{m}.0" for m in range(_MIN)]
 NEWER = f"{_MAJ}.{_MIN + 1}.0"
+pytestmark = pytest.mark.skipif(_MAJ != 0, reason="these pin the pre-1.0 rule")
 
 
 def _stump_ir():
@@ -58,7 +57,7 @@ def _load_capturing(data: bytes):
                    and "omle-runtime" in str(c.message)]
 
 
-@pytest.mark.parametrize("version", [CURRENT, *OLDER])
+@pytest.mark.parametrize("version", [CURRENT, f"{_MAJ}.{_MIN}.7"])
 def test_supported_version_loads_without_warning(version):
     model, msgs = _load_capturing(_with_version(version))
     assert model.num_inputs == 1
@@ -72,34 +71,30 @@ def test_absent_version_loads_without_warning():
     assert msgs == []
 
 
-@pytest.mark.parametrize("version", [NEWER, f"{_MAJ + 1}.0.0", "99.9.9"])
-def test_unsupported_version_warns_but_loads(version):
-    model, msgs = _load_capturing(_with_version(version))
-    # Loads: the runtime reports, it does not decide for the caller.
-    assert model.num_inputs == 1
-    assert len(msgs) == 1, msgs
-    assert version in msgs[0]
-    assert "verification" in msgs[0], (
-        "the advisory should say why the version had to be trusted"
-    )
+@pytest.mark.parametrize("version", [*OLDER, NEWER, f"{_MAJ + 1}.0.0", "99.9.9"])
+def test_another_version_is_refused(version):
+    with pytest.raises(Exception, match=version.replace(".", r"\.")):
+        omr.Model.load_bytes(_with_version(version))
 
 
 def test_the_advisory_is_a_warning_and_so_can_be_escalated():
     """Routed through the warnings module, so -W error works on it.
 
     This is the property that a write to stderr would not have: a deployment
-    that wants a version mismatch to be fatal can make it fatal without the
+    that wants a malformed version to be fatal can make it fatal without the
     library offering an option for it.
     """
-    data = _with_version(NEWER)
+    data = _with_version("abc")
+    model, msgs = _load_capturing(data)
+    assert model.num_inputs == 1 and len(msgs) == 1 and "abc" in msgs[0]
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        with pytest.raises(RuntimeWarning, match=NEWER):
+        with pytest.raises(RuntimeWarning, match="abc"):
             omr.Model.load_bytes(data)
 
 
-def test_a_verified_model_is_not_second_guessed():
-    """With verification present and passing, the version stops mattering."""
+def test_verification_does_not_rescue_another_version():
+    """Before 1.0 the cases were decoded against the wrong field numbers too."""
     import omle
     from omle.ir.verification import (
         ModelVerification,
@@ -133,9 +128,5 @@ def test_a_verified_model_is_not_second_guessed():
                                    rtol=omle.Scalar(float_value=1e-5)),
     )
 
-    loaded, msgs = _load_capturing(ir_to_bytes(model))
-    assert loaded.num_inputs == 1
-    assert msgs == [], (
-        "a model that reproduces its recorded outputs should load silently, "
-        f"whatever version it declares: {msgs}"
-    )
+    with pytest.raises(Exception, match=NEWER.replace(".", r"\.")):
+        omr.Model.load_bytes(ir_to_bytes(model))

@@ -57,29 +57,21 @@ class FormatVersionTest extends TestBase {
         }
     }
 
+    /** Before 1.0 another MINOR may number its fields differently: refused. */
     @Test
-    void olderMinorsLoadWithoutWarnings() {
-        // An older MINOR is read with its original meaning, so nothing to warn about.
+    void anotherMinorIsRefusedBeforeOne() {
         Matcher cur = SEMVER.matcher(Model.formatVersion());
         assertTrue(cur.matches());
         int major = Integer.parseInt(cur.group(1)), minor = Integer.parseInt(cur.group(2));
-        for (int m = 0; m < minor; m++) {
-            try (Model model = Model.loadBytes(stumpDeclaring(major + "." + m + ".0"), 1)) {
-                assertEquals(java.util.List.of(), model.warnings(), major + "." + m + ".0");
-            }
-        }
-    }
-
-    @Test
-    void newerMinorLoadsWithAWarning() {
-        Matcher cur = SEMVER.matcher(Model.formatVersion());
-        assertTrue(cur.matches());
-        int major = Integer.parseInt(cur.group(1)), minor = Integer.parseInt(cur.group(2));
-        String newer = major + "." + (minor + 1) + ".0";
-        try (Model m = Model.loadBytes(stumpDeclaring(newer), 1)) {
-            assertEquals(1, m.warnings().size(), m.warnings().toString());
-            assertTrue(m.warnings().get(0).contains(newer), m.warnings().get(0));
-            assertTrue(m.warnings().get(0).contains(major + "." + minor + ".x"), m.warnings().get(0));
+        Assumptions.assumeTrue(major == 0, "from 1.0 older minors load");
+        java.util.List<String> others = new java.util.ArrayList<>();
+        for (int m = 0; m < minor; m++) others.add(major + "." + m + ".0");
+        others.add(major + "." + (minor + 1) + ".0");
+        for (String v : others) {
+            OMLEException e = org.junit.jupiter.api.Assertions.assertThrows(
+                    OMLEException.class, () -> Model.loadBytes(stumpDeclaring(v), 1), v);
+            assertTrue(e.getMessage().contains(v), e.getMessage());
+            assertTrue(e.getMessage().contains(major + "." + minor + ".x only"), e.getMessage());
         }
     }
 }

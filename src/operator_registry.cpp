@@ -138,7 +138,72 @@ static std::string cell_key(const Tensor& t, int i) {
   return number_key(flat_get(t, i));
 }
 static bool cell_missing(const Tensor& t, int i) {
-  return !t.is_string() && std::isnan(flat_get(t, i));
+  if (t.is_string()) return t.str_is_null(i / t.n_cols, i % t.n_cols);
+  return std::isnan(flat_get(t, i));
+}
+
+// Whether a string input cell is null (missing): input f's row r in the
+// per-column layout, or column f of the single wide input.
+// The logical columns of an operator's inputs, in order: one per [N] input,
+// every column of an [N, D] input. Logical column f is column c[f] of t[f].
+struct LogicalCols {
+  std::vector<const Tensor*> t;
+  std::vector<int> c;
+  LogicalCols(const ValueStore& vs, const std::vector<std::string>& in) {
+    for (const auto& name : in) {
+      const Tensor& x = vs.get(name);
+      for (int k = 0; k < std::max(x.n_cols, 1); ++k) {
+        t.push_back(&x);
+        c.push_back(k);
+      }
+    }
+  }
+  int size() const { return static_cast<int>(t.size()); }
+  bool is_string(int f) const { return t[f]->is_string(); }
+  const std::string& str(int r, int f) const { return t[f]->str_at(r, c[f]); }
+  bool null(int r, int f) const { return t[f]->str_is_null(r, c[f]); }
+  double num(int r, int f) const { return t[f]->get(r, c[f]); }
+};
+
+// STRING logical columns side by side, or the ones `pick` lists, nulls kept.
+static omle::rt::StatusOr<Tensor> gather_strings(
+    const ValueStore& vs, const std::vector<std::string>& in, int n_rows,
+    const std::vector<int>* pick, const char* op) {
+  for (const auto& name : in)
+    if (!vs.get(name).is_string())
+      return {omle::rt::ErrorCode::InvalidArgument,
+              std::string("omle.core/") + op +
+                  ": its inputs must all be strings or all numeric"};
+  const LogicalCols lc(vs, in);
+  std::vector<int> all;
+  if (!pick) {
+    for (int f = 0; f < lc.size(); ++f) all.push_back(f);
+    pick = &all;
+  }
+  for (int f : *pick)
+    if (f < 0 || f >= lc.size())
+      return {omle::rt::ErrorCode::InvalidArgument,
+              std::string("omle.core/") + op + ": slot " + std::to_string(f) +
+                  " is out of range"};
+  const int w = static_cast<int>(pick->size());
+  Tensor res = Tensor::strings(n_rows, w);
+  for (int r = 0; r < n_rows; ++r)
+    for (int j = 0; j < w; ++j) {
+      const int f = (*pick)[j];
+      res.str_at(r, j) = lc.str(r, f);
+      if (lc.null(r, f)) res.set_str_null(r, j);
+    }
+  return res;
+}
+
+// Whether entry k of a string category table matches a cell (its text, null
+// or not). A null matches only a null category -- how a framework that learns
+// missing as a category records it -- and is otherwise a value the encoder
+// does not know; "" is an ordinary category.
+static bool cat_matches(const Tensor& cats, int k, const std::string& x,
+                        bool null) {
+  if (cats.str_is_null(0, k)) return null;
+  return !null && cats.str_at(0, k) == x;
 }
 
 // A tensor-like attribute's values as label keys (see cell_key): inline
@@ -342,6 +407,12 @@ static omle::rt::Status op_concat(ValueStore& vs, int n_rows,
                                   const std::vector<std::string>& out,
                                   const AttributeMap&) {
   if (in.empty() || out.empty()) return {};
+  if (vs.get(in[0]).is_string()) {
+    auto res = gather_strings(vs, in, n_rows, nullptr, "Concat");
+    if (!res.ok()) return res.status();
+    vs.put(out[0], std::move(res).value());
+    return {};
+  }
   vs.put(out[0], concat_inputs(vs, in, n_rows));
   return {};
 }
@@ -470,27 +541,39 @@ static omle::rt::Status op_cast(ValueStore& vs, int n_rows,
                                 const std::vector<std::string>& out,
                                 const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
-  const std::string dtype = attr_s(attrs, "output_dtype", "float32");
+  // A DataType name; the capitals are the spec's, lowercase is still read.
+  std::string dtype = attr_s(attrs, "output_dtype", "FLOAT32");
+  for (auto& ch : dtype)
+    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
   const Tensor& src = vs.get(in[0]);
+  if (src.is_string())
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.core/Cast: a STRING input is not cast"};
+  if (dtype != "FLOAT32" && dtype != "FLOAT64" && dtype != "INT32" &&
+      dtype != "INT64")
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.core/Cast: output_dtype '" + dtype +
+                "' is not FLOAT32, FLOAT64, INT32 or INT64"};
 
   // Cast used to funnel every request through to_float32(), so the one thing
   // the operator exists to do -- change width -- it could not do. Asking for
   // float64 gave float32, and asking for an integer type rounded in float32:
   // above 2^24 consecutive integers are not representable, so the rounding
   // landed on a neighbour of the intended value.
-  if (dtype == "float64") {
+  if (dtype == "FLOAT64") {
     vs.put(out[0], src.to_float64());
     return {};
   }
-  if (dtype == "int32" || dtype == "int64") {
-    // Quantise the value, keep the width: narrowing here would undo the
-    // exactness that made the integer cast meaningful.
+  if (dtype == "INT32" || dtype == "INT64") {
+    // Truncate toward zero (numpy astype, Spark CAST), keeping the width:
+    // narrowing here would undo the exactness that made the integer cast
+    // meaningful. NaN (missing) stays NaN. Up to 0.5.6 this rounded.
     Tensor result = with_width(wants_f64(src), [&](auto tag) {
       using T = decltype(tag);
       Tensor res = owned_of(src, Width<T>::kDtype);
       T* p = data_w<T>(res);
       for (int i = 0, n = static_cast<int>(res.numel()); i < n; ++i)
-        p[i] = std::round(p[i]);
+        p[i] = std::trunc(p[i]);
       return res;
     });
     vs.put(out[0], std::move(result));
@@ -554,6 +637,19 @@ static omle::rt::Status op_split(ValueStore& vs, int n_rows,
     return {};
   }
 
+  if (src.is_string()) {
+    int off = 0;
+    for (size_t s = 0; s < secs.size() && s < out.size(); ++s) {
+      std::vector<int> pick;
+      for (int c = 0; c < secs[s]; ++c) pick.push_back(off + c);
+      auto seg = gather_strings(vs, {in[0]}, n_rows, &pick, "Split");
+      if (!seg.ok()) return seg.status();
+      vs.put(out[s], std::move(seg).value());
+      off += secs[s];
+    }
+    return {};
+  }
+
   // Splitting is slicing, not arithmetic: each segment keeps the source's
   // width. The byte-wise memcpy through row() read float64 storage as float.
   const bool f64 = wants_f64(src);
@@ -574,12 +670,19 @@ static omle::rt::Status op_take_slots(ValueStore& vs, int n_rows,
                                       const std::vector<std::string>& out,
                                       const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
-  Tensor wide = concat_inputs(vs, in, n_rows);
-
   std::vector<int> cols;
   auto it = attrs.find("indices");
   if (it != attrs.end() && it->second.kind == AttrVal::Kind::Ints)
     for (auto v : it->second.ints) cols.push_back(static_cast<int>(v));
+
+  if (vs.get(in[0]).is_string()) {
+    auto res = gather_strings(vs, in, n_rows, cols.empty() ? nullptr : &cols,
+                              "TakeSlots");
+    if (!res.ok()) return res.status();
+    vs.put(out[0], std::move(res).value());
+    return {};
+  }
+  Tensor wide = concat_inputs(vs, in, n_rows);
 
   if (cols.empty()) {
     vs.put(out[0], std::move(wide));
@@ -638,8 +741,12 @@ static omle::rt::Status op_derive(ValueStore& vs, int n_rows,
 
   if (is_string_expr(*it->second.expr, vs)) {
     ASSIGN_OR_RETURN(auto strs, eval_string_expr(*it->second.expr, vs, n_rows));
-    if (!out.empty())
-      vs.put(out[0], Tensor::strings(n_rows, 1, std::move(strs)));
+    if (!out.empty()) {
+      Tensor t = Tensor::strings(n_rows, 1, std::move(strs.v));
+      for (int r = 0; r < n_rows; ++r)
+        if (strs.is_null(r)) t.set_str_null(r, 0);
+      vs.put(out[0], std::move(t));
+    }
     return {};
   }
   ASSIGN_OR_RETURN(auto values, eval_expr(*it->second.expr, vs, n_rows));
@@ -670,6 +777,23 @@ static omle::rt::Status op_select(ValueStore& vs, int n_rows,
   const Tensor& sel = vs.get(in[0]);
   const int n_cands = static_cast<int>(in.size()) - 1;
   const int n_cols = vs.get(in[1]).n_cols;
+  if (vs.get(in[1]).is_string()) {
+    Tensor res = Tensor::strings(n_rows, n_cols);
+    for (int r = 0; r < n_rows; ++r) {
+      const int idx =
+          std::clamp(static_cast<int>(sel.get(r, 0)), 0, n_cands - 1);
+      const Tensor& cand = vs.get(in[1 + idx]);
+      if (!cand.is_string() || cand.n_cols != n_cols)
+        return {omle::rt::ErrorCode::InvalidArgument,
+                "omle.core/Select: the candidates must share dtype and width"};
+      for (int c = 0; c < n_cols; ++c) {
+        res.str_at(r, c) = cand.str_at(r, c);
+        if (cand.str_is_null(r, c)) res.set_str_null(r, c);
+      }
+    }
+    vs.put(out[0], std::move(res));
+    return {};
+  }
   // The row-wise memcpy assumed every candidate was float32 and so was the
   // result. Candidates can differ in width -- one branch of a pipeline may
   // have stayed in double while another did not -- and a raw byte copy out of
@@ -1292,40 +1416,22 @@ static omle::rt::Status op_binarizer(ValueStore& vs, int n_rows,
   if (in.empty() || out.empty()) return {};
   const Tensor* thr_t = resolve_t(vs, in, in.size(), attrs, "thresholds");
 
-  // Multi-output: one output per input column, one threshold per column.
-  if (out.size() > 1 && in.size() > 1) {
-    for (int i = 0; i < (int)out.size() && i < (int)in.size(); ++i) {
-      const Tensor& src = vs.get(in[i]);
-      const double thr = (thr_t && i < (int)thr_t->numel())
-                             ? thr_t->get(0, i)
-                             : attr_float(attrs, "threshold", 0.0);
-      Tensor result = with_width(wants_f64(src), [&](auto tag) {
-        using T = decltype(tag);
-        Tensor sview;
-        const T* sp = view_w<T>(src, sview);
-        Tensor res = dense_w<T>(n_rows, src.n_cols);
-        T* dp = data_w<T>(res);
-        const T thr_t2 = static_cast<T>(thr);
-        for (int k = 0, n = static_cast<int>(src.numel()); k < n; ++k)
-          dp[k] = sp[k] > thr_t2 ? T(1) : T(0);
-        return res;
-      });
-      vs.put(out[i], std::move(result));
-    }
-    return {};
-  }
-
-  // Single output: use first threshold from tensor attr (or scalar
-  // "threshold").
+  // One output, every logical column side by side: column c against
+  // thresholds[c], or one threshold (the tensor's only entry, or scalar
+  // "threshold") for all. Up to 0.5.5 every column took thresholds[0].
   Tensor src = (in.size() > 1) ? concat_inputs(vs, in, n_rows) : vs.get(in[0]);
-  const double threshold =
-      thr_t ? thr_t->get(0, 0) : attr_float(attrs, "threshold", 0.0);
+  const int nc = src.n_cols;
+  std::vector<double> thr_col(
+      nc, thr_t ? thr_t->get(0, 0) : attr_float(attrs, "threshold", 0.0));
+  if (thr_t && static_cast<int>(thr_t->numel()) >= nc)
+    for (int c = 0; c < nc; ++c) thr_col[c] = thr_t->get(0, c);
   with_width(wants_f64(src), [&](auto tag) {
     using T = decltype(tag);
-    const T thr = static_cast<T>(threshold);
-    T* bp = data_w<T>(src);
-    for (int i = 0, n = static_cast<int>(src.numel()); i < n; ++i)
-      bp[i] = (bp[i] > thr) ? T(1) : T(0);
+    for (int r = 0; r < n_rows; ++r) {
+      T* row = row_w<T>(src, r);
+      for (int c = 0; c < nc; ++c)
+        row[c] = (row[c] > static_cast<T>(thr_col[c])) ? T(1) : T(0);
+    }
   });
   vs.put(out[0], std::move(src));
   return {};
@@ -1352,8 +1458,11 @@ static void normalizer_impl(T* row, int nf, const std::string& norm,
     }
     n = std::sqrt(n);
   } else if (std::isinf(p)) {
-    for (int f = 0; f < nf; ++f)
-      n = std::max(n, std::fabs(static_cast<double>(row[f])));
+    // A NaN makes the norm NaN, as in the other norms (std::max skipped it).
+    for (int f = 0; f < nf; ++f) {
+      const double v = std::fabs(static_cast<double>(row[f]));
+      n = std::isnan(v) || std::isnan(n) ? v + n : std::max(n, v);
+    }
   } else {
     for (int f = 0; f < nf; ++f)
       n += std::pow(std::fabs(static_cast<double>(row[f])), p);
@@ -1846,18 +1955,9 @@ static omle::rt::Status op_bucketizer(ValueStore& vs, int n_rows,
     return static_cast<double>(bucket);
   };
 
-  if (multi) {
-    for (int i = 0; i < (int)in.size() && i < (int)out.size(); ++i) {
-      const Tensor& col_src = vs.get(in[i]);
-      Tensor col_out(n_rows, 1);
-      for (int r = 0; r < n_rows; ++r)
-        col_out.at(r, 0) = static_cast<float>(bucket_for(col_src.get(r, 0), i));
-      vs.put(out[i], std::move(col_out));
-    }
-    return {};
-  }
-
-  const Tensor& src = vs.get(in[0]);
+  // One output, the inputs' logical columns side by side, column c bucketed
+  // by its own boundaries. Up to 0.5.5 several inputs wrote input 0 alone.
+  const Tensor src = multi ? concat_inputs(vs, in, n_rows) : vs.get(in[0]);
   const int nf = src.n_cols;
   Tensor result(n_rows, nf);
   for (int r = 0; r < n_rows; ++r)
@@ -1867,16 +1967,65 @@ static omle::rt::Status op_bucketizer(ValueStore& vs, int n_rows,
   return {};
 }
 
+// With several inputs, the string and numeric branches of the category
+// encoders read every logical column the way in[0] is read.
+// A numeric column beside a string one would have str_at() called on it, which
+// dereferences string storage it does not have. OneHotEncoder handles mixed
+// columns per feature; these two do not, so they refuse the mix outright.
+static omle::rt::Status require_uniform_string_inputs(
+    const ValueStore& vs, const std::vector<std::string>& in, const char* op) {
+  const bool first = vs.get(in[0]).is_string();
+  for (std::size_t f = 1; f < in.size(); ++f)
+    if (vs.get(in[f]).is_string() != first)
+      return {omle::rt::ErrorCode::InvalidArgument,
+              std::string("omle.feature/") + op + ": input '" + in[f] +
+                  "' is " + (first ? "numeric" : "a string") + " but input '" +
+                  in[0] + "' is " + (first ? "a string" : "numeric") +
+                  "; its inputs must all be strings or all numeric"};
+  return {};
+}
+
 static omle::rt::Status op_simple_imputer(ValueStore& vs, int n_rows,
                                           const std::vector<std::string>& in,
                                           const std::vector<std::string>& out,
                                           const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
   const bool multi = in.size() > 1;
-  Tensor src = multi ? concat_inputs(vs, in, n_rows) : vs.get(in[0]);
-  const int nf = src.n_cols;
   const Tensor* stats =
       resolve_t(vs, in, multi ? in.size() : 1, attrs, "fill_tensor");
+
+  // STRING inputs: a null (missing) string takes its column's fill, "" being
+  // an ordinary value. A null fill leaves it null.
+  if (vs.get(in[0]).is_string()) {
+    auto st = require_uniform_string_inputs(vs, in, "Imputer");
+    if (!st.ok()) return st;
+    const LogicalCols lc(vs, in);
+    const int nf = lc.size();
+    if (stats && !stats->is_string())
+      return {omle::rt::ErrorCode::InvalidArgument,
+              "omle.feature/Imputer: STRING inputs need a STRING fill_tensor"};
+    const std::string fill_value = attr_s(attrs, "fill_value");
+    const bool has_fill_value = attrs.count("fill_value") > 0;
+    Tensor res = Tensor::strings(n_rows, nf);
+    for (int r = 0; r < n_rows; ++r)
+      for (int f = 0; f < nf; ++f) {
+        if (!lc.null(r, f)) {
+          res.str_at(r, f) = lc.str(r, f);
+        } else if (stats && static_cast<int>(stats->numel()) > f) {
+          res.str_at(r, f) = stats->str_at(0, f);
+          if (stats->str_is_null(0, f)) res.set_str_null(r, f);
+        } else if (has_fill_value) {
+          res.str_at(r, f) = fill_value;
+        } else {
+          res.set_str_null(r, f);
+        }
+      }
+    vs.put(out[0], std::move(res));
+    return {};
+  }
+
+  Tensor src = multi ? concat_inputs(vs, in, n_rows) : vs.get(in[0]);
+  const int nf = src.n_cols;
 
   const double fill_value = attr_float(attrs, "fill_value", 0.0);
   Tensor s64;
@@ -1890,23 +2039,7 @@ static omle::rt::Status op_simple_imputer(ValueStore& vs, int n_rows,
           row[f] = static_cast<T>(sp ? sp[f] : fill_value);
     }
   });
-  // When there are multiple outputs (e.g. Spark Imputer with per-column
-  // outputCols), split the wide imputed tensor back into one scalar column per
-  // output.
-  if (out.size() > 1) {
-    const int n_out = static_cast<int>(out.size());
-    with_width(wants_f64(src), [&](auto tag) {
-      using T = decltype(tag);
-      for (int i = 0; i < n_out && i < nf; ++i) {
-        Tensor col = dense_w<T>(n_rows, 1);
-        T* dst = data_w<T>(col);
-        for (int r = 0; r < n_rows; ++r) dst[r] = row_w<T>(src, r)[i];
-        vs.put(out[i], std::move(col));
-      }
-    });
-  } else {
-    vs.put(out[0], std::move(src));
-  }
+  vs.put(out[0], std::move(src));
   return {};
 }
 
@@ -1914,17 +2047,12 @@ static omle::rt::Status op_missing_indicator(
     ValueStore& vs, int n_rows, const std::vector<std::string>& in,
     const std::vector<std::string>& out, const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
-  // The logical columns of every input, in order; a string column's missing
-  // value is none (strings carry no null).
-  std::vector<std::pair<const Tensor*, int>> cols;
-  for (const auto& nm : in) {
-    const Tensor& t = vs.get(nm);
-    for (int c = 0; c < std::max(t.n_cols, 1); ++c) cols.emplace_back(&t, c);
-  }
-  const int nf = static_cast<int>(cols.size());
+  // The logical columns of every input, in order. A missing value is NaN, or
+  // a null string ("" is an ordinary value).
+  const LogicalCols lc(vs, in);
+  const int nf = lc.size();
   auto missing = [&](int r, int f) {
-    const Tensor& t = *cols[f].first;
-    return !t.is_string() && std::isnan(t.get(r, cols[f].second));
+    return lc.is_string(f) ? lc.null(r, f) : std::isnan(lc.num(r, f));
   };
   const std::string mode = attr_s(attrs, "features_mode", "missing_only");
   if (mode != "missing_only" && mode != "all")
@@ -1971,16 +2099,16 @@ static omle::rt::Status op_label_encoder(ValueStore& vs, int n_rows,
                                          const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
 
-  // Per-column mode: multiple inputs, one per feature column.
-  // Labels/offsets must come from attrs (in-slots are all data).
-  // Single-tensor mode: in[0] is a wide string tensor; in[1]/in[2] may be
-  // labels/offsets.
-  const bool per_col = in.size() > 1;
+  // The inputs' logical columns are encoded into one output, in order. With
+  // several inputs every slot is data, so labels/offsets come from attrs;
+  // with one, in[1]/in[2] may hold them.
+  const bool multi = in.size() > 1;
   const size_t labels_slot =
-      per_col ? in.size() : 1;  // out-of-range → attrs only
-  const size_t offsets_slot = per_col ? in.size() : 2;
+      multi ? in.size() : 1;  // out-of-range → attrs only
+  const size_t offsets_slot = multi ? in.size() : 2;
 
-  const int nf = per_col ? static_cast<int>(in.size()) : vs.get(in[0]).n_cols;
+  const LogicalCols lc(vs, in);
+  const int nf = lc.size();
   const double kNaN = std::numeric_limits<double>::quiet_NaN();
   // Encoded indices are small integers, exact either way, but the no-label
   // branch below degenerates to a pass-through -- and that has to carry the
@@ -2013,12 +2141,12 @@ static omle::rt::Status op_label_encoder(ValueStore& vs, int n_rows,
     } else {
       for (int r = 0; r < n_rows; ++r) {
         for (int f = 0; f < nf; ++f) {
-          const std::string& x =
-              per_col ? vs.get(in[f]).str_at(r, 0) : vs.get(in[0]).str_at(r, f);
+          const std::string& x = lc.str(r, f);
           double idx = kNaN;
+          const bool null = lc.null(r, f);
           const int lo = feat_begin(f), hi = feat_end(f);
           for (int k = lo; k < hi; ++k) {
-            if (labels_t->str_at(0, k) == x) {
+            if (cat_matches(*labels_t, k, x, null)) {
               idx = static_cast<double>(k - lo);
               break;
             }
@@ -2031,10 +2159,7 @@ static omle::rt::Status op_label_encoder(ValueStore& vs, int n_rows,
     // Numeric input: parse labels to numbers and match by value.
     if (!labels_t) {
       for (int r = 0; r < n_rows; ++r)
-        for (int f = 0; f < nf; ++f)
-          result.set(
-              r, f,
-              per_col ? vs.get(in[f]).get(r, 0) : vs.get(in[0]).get(r, f));
+        for (int f = 0; f < nf; ++f) result.set(r, f, lc.num(r, f));
     } else {
       // The match below is exact equality, so probe and table must agree bit
       // for bit. Both were float: a label id past 2^24 shared its float32
@@ -2055,8 +2180,7 @@ static omle::rt::Status op_label_encoder(ValueStore& vs, int n_rows,
       }
       for (int r = 0; r < n_rows; ++r) {
         for (int f = 0; f < nf; ++f) {
-          const double x =
-              per_col ? vs.get(in[f]).get(r, 0) : vs.get(in[0]).get(r, f);
+          const double x = lc.num(r, f);
           double idx = kNaN;
           const int lo = feat_begin(f), hi = feat_end(f);
           for (int k = lo; k < hi; ++k) {
@@ -2073,15 +2197,7 @@ static omle::rt::Status op_label_encoder(ValueStore& vs, int n_rows,
       }
     }
   }
-  if (out.size() > 1) {
-    for (int i = 0; i < (int)out.size() && i < nf; ++i) {
-      OutBuf col(result.is_f64(), n_rows, 1);
-      for (int r = 0; r < n_rows; ++r) col.set(r, 0, result.get(r, i));
-      vs.put(out[i], col.take());
-    }
-  } else {
-    vs.put(out[0], result.take());
-  }
+  vs.put(out[0], result.take());
   return {};
 }
 
@@ -2091,34 +2207,24 @@ static omle::rt::Status op_one_hot_encoder(ValueStore& vs, int n_rows,
                                            const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
 
-  // Per-column mode: multiple inputs, one per feature column.
-  // Categories/offsets must come from attrs (in-slots are all data).
-  // Single-tensor mode: in[0] is a wide tensor; in[1]/in[2] may be
-  // cats/offsets.
-  const bool per_col = in.size() > 1;
-  const size_t cats_slot =
-      per_col ? in.size() : 1;  // out-of-range → attrs only
-  const size_t off_slot = per_col ? in.size() : 2;
+  // The inputs' logical columns are encoded into one output, their blocks
+  // side by side. With several inputs every slot is data, so
+  // categories/offsets come from attrs; with one, in[1]/in[2] may hold them.
+  const bool multi = in.size() > 1;
+  const size_t cats_slot = multi ? in.size() : 1;  // out-of-range → attrs only
+  const size_t off_slot = multi ? in.size() : 2;
   const Tensor* cats_t = resolve_t(vs, in, cats_slot, attrs, "categories");
   const Tensor* offsets_t =
       resolve_t(vs, in, off_slot, attrs, "category_offsets");
 
-  const int nf = per_col ? static_cast<int>(in.size()) : vs.get(in[0]).n_cols;
+  const LogicalCols lc(vs, in);
+  const int nf = lc.size();
 
-  // Wide mode keeps every column in one tensor, so one dtype governs all of
-  // them. Per-column mode keeps one tensor per feature and they need not
-  // agree — a ColumnTransformer can one-hot a string column beside an integer
-  // one. Deciding once from in[0] and applying it to every feature called
-  // str_at() on numeric tensors, which dereferences absent string storage.
+  // Inputs need not agree on dtype -- a ColumnTransformer can one-hot a
+  // string column beside an integer one -- so each logical column is read by
+  // its own tensor's type.
   std::vector<char> feat_is_str(nf, 0);
-  if (per_col) {
-    for (int f = 0; f < nf; ++f)
-      if (f < static_cast<int>(in.size()))
-        feat_is_str[f] = vs.get(in[f]).is_string() ? 1 : 0;
-  } else {
-    std::fill(feat_is_str.begin(), feat_is_str.end(),
-              vs.get(in[0]).is_string() ? 1 : 0);
-  }
+  for (int f = 0; f < nf; ++f) feat_is_str[f] = lc.is_string(f) ? 1 : 0;
 
   // category_offsets comes from the model file and is not guaranteed to agree
   // with the length of the categories tensor, so every bound derived from it is
@@ -2146,10 +2252,10 @@ static omle::rt::Status op_one_hot_encoder(ValueStore& vs, int n_rows,
       if (feat_is_str[f]) {
         // String input: match each cell against its feature's categories.
         if (cats_are_str) {
-          const std::string& x =
-              per_col ? vs.get(in[f]).str_at(r, 0) : vs.get(in[0]).str_at(r, f);
+          const bool null = lc.null(r, f);
+          const std::string& x = lc.str(r, f);
           for (int k = lo; k < hi; ++k) {
-            if (cats_t->str_at(0, k) == x) {
+            if (cat_matches(*cats_t, k, x, null)) {
               result.at(r, out_off + (k - lo)) = 1.0f;
               break;
             }
@@ -2158,8 +2264,7 @@ static omle::rt::Status op_one_hot_encoder(ValueStore& vs, int n_rows,
       } else {
         // get() is the dtype-generic reader; at() is float32-only and would
         // reinterpret a float64 column's storage.
-        const double x =
-            per_col ? vs.get(in[f]).get(r, 0) : vs.get(in[0]).get(r, f);
+        const double x = lc.num(r, f);
         if (cats_t && !cats_are_str) {
           // Numeric input against numeric categories: match by value. The
           // operator spec defines this as "fitted one-hot category lookup",
@@ -2181,40 +2286,7 @@ static omle::rt::Status op_one_hot_encoder(ValueStore& vs, int n_rows,
       out_off += hi - lo;
     }
   }
-  if (out.size() > 1) {
-    int out_off = 0;
-    for (int f = 0; f < (int)out.size() && f < nf; ++f) {
-      const int lo = feat_begin(f), hi = feat_end(f);
-      const int width = hi - lo;
-      Tensor col(n_rows, width, 0.0f);
-      for (int r = 0; r < n_rows; ++r)
-        for (int k = 0; k < width; ++k)
-          col.at(r, k) = result.at(r, out_off + k);
-      out_off += width;
-      vs.put(out[f], std::move(col));
-    }
-  } else {
-    vs.put(out[0], std::move(result));
-  }
-  return {};
-}
-
-// Per-column mode gives each feature its own tensor, and the string and numeric
-// branches of the category encoders read every feature the way in[0] is read.
-// A numeric column beside a string one would have str_at() called on it, which
-// dereferences string storage it does not have. OneHotEncoder handles mixed
-// columns per feature; these two do not, so they refuse the mix outright.
-static omle::rt::Status require_uniform_string_inputs(
-    const ValueStore& vs, const std::vector<std::string>& in, int nf,
-    const char* op) {
-  const bool first = vs.get(in[0]).is_string();
-  for (int f = 1; f < nf && f < static_cast<int>(in.size()); ++f)
-    if (vs.get(in[f]).is_string() != first)
-      return {omle::rt::ErrorCode::InvalidArgument,
-              std::string("omle.feature/") + op + ": input '" + in[f] +
-                  "' is " + (first ? "numeric" : "a string") + " but input '" +
-                  in[0] + "' is " + (first ? "a string" : "numeric") +
-                  "; per-column inputs must all be strings or all numeric"};
+  vs.put(out[0], std::move(result));
   return {};
 }
 
@@ -2228,16 +2300,15 @@ static omle::rt::Status op_ordinal_encoder(ValueStore& vs, int n_rows,
                                            const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
 
-  // Per-column mode: multiple inputs, one per feature column.
-  // Categories/offsets must come from attrs (in-slots are all data).
-  // Single-tensor mode: in[0] is a wide string tensor; in[1]/in[2] may be
-  // cats/offsets.
-  const bool per_col = in.size() > 1;
-  const size_t cats_slot =
-      per_col ? in.size() : 1;  // out-of-range → attrs only
-  const size_t offsets_slot = per_col ? in.size() : 2;
+  // The inputs' logical columns are encoded into one output, in order. With
+  // several inputs every slot is data, so categories/offsets come from attrs;
+  // with one, in[1]/in[2] may hold them.
+  const bool multi = in.size() > 1;
+  const size_t cats_slot = multi ? in.size() : 1;  // out-of-range → attrs only
+  const size_t offsets_slot = multi ? in.size() : 2;
 
-  const int nf = per_col ? static_cast<int>(in.size()) : vs.get(in[0]).n_cols;
+  const LogicalCols lc(vs, in);
+  const int nf = lc.size();
   const double kNaN = std::numeric_limits<double>::quiet_NaN();
 
   const Tensor* cats_t = resolve_t64(vs, in, cats_slot, attrs, "categories");
@@ -2293,8 +2364,8 @@ static omle::rt::Status op_ordinal_encoder(ValueStore& vs, int n_rows,
     return kNaN;
   };
 
-  if (per_col) {
-    auto st = require_uniform_string_inputs(vs, in, nf, "OrdinalEncoder");
+  if (multi) {
+    auto st = require_uniform_string_inputs(vs, in, "OrdinalEncoder");
     if (!st.ok()) return st;
   }
   const bool is_str = vs.get(in[0]).is_string();
@@ -2313,20 +2384,21 @@ static omle::rt::Status op_ordinal_encoder(ValueStore& vs, int n_rows,
         if (hi - lo < kIndexedLookupMin) continue;
         index[f].reserve(static_cast<std::size_t>(hi - lo));
         for (int k = lo; k < hi; ++k)
-          index[f].emplace(cats_t->str_at(0, k), k - lo);
+          if (!cats_t->str_is_null(0, k))  // a null category is scanned for
+            index[f].emplace(cats_t->str_at(0, k), k - lo);
       }
       for (int r = 0; r < n_rows; ++r) {
         for (int f = 0; f < nf; ++f) {
-          const std::string& x =
-              per_col ? vs.get(in[f]).str_at(r, 0) : vs.get(in[0]).str_at(r, f);
+          const std::string& x = lc.str(r, f);
           const int lo = feat_begin(f), hi = feat_end(f);
           double ord = unseen_val(f);
-          if (!index[f].empty()) {
+          const bool null = lc.null(r, f);
+          if (!null && !index[f].empty()) {
             auto it = index[f].find(x);
             if (it != index[f].end()) ord = encode_val(f, it->second);
           } else {
             for (int k = lo; k < hi; ++k) {
-              if (cats_t->str_at(0, k) == x) {
+              if (cat_matches(*cats_t, k, x, null)) {
                 ord = encode_val(f, k - lo);
                 break;
               }
@@ -2339,10 +2411,7 @@ static omle::rt::Status op_ordinal_encoder(ValueStore& vs, int n_rows,
   } else {
     if (!cats_t) {
       for (int r = 0; r < n_rows; ++r)
-        for (int f = 0; f < nf; ++f)
-          result.set(
-              r, f,
-              per_col ? vs.get(in[f]).get(r, 0) : vs.get(in[0]).get(r, f));
+        for (int f = 0; f < nf; ++f) result.set(r, f, lc.num(r, f));
     } else {
       // Exact-equality lookup: probe and table have to agree bit for bit, so
       // neither may pass through float on the way here.
@@ -2378,8 +2447,7 @@ static omle::rt::Status op_ordinal_encoder(ValueStore& vs, int n_rows,
       }
       for (int r = 0; r < n_rows; ++r) {
         for (int f = 0; f < nf; ++f) {
-          const double x =
-              per_col ? vs.get(in[f]).get(r, 0) : vs.get(in[0]).get(r, f);
+          const double x = lc.num(r, f);
           const int lo = feat_begin(f), hi = feat_end(f);
           double ord = unseen_val(f);
           if (!index[f].empty()) {
@@ -2403,6 +2471,9 @@ static omle::rt::Status op_ordinal_encoder(ValueStore& vs, int n_rows,
       }
     }
   }
+  // One output per input, ys[i] = column i, as the spec defines ys; a single
+  // output holds every column, [n_rows, nf]. Up to 0.5.5 only out[0] was
+  // written, so a node naming more outputs left the rest unset.
   vs.put(out[0], result.take());
   return {};
 }
@@ -2478,13 +2549,14 @@ static omle::rt::Status op_target_encoder(ValueStore& vs, int n_rows,
                                           const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
 
-  // Per-column mode: multiple inputs, one per feature column.
-  const bool per_col = in.size() > 1;
-  const int nf = per_col ? static_cast<int>(in.size()) : vs.get(in[0]).n_cols;
+  // The inputs' logical columns, encoded into one output in order.
+  const bool multi = in.size() > 1;
+  const LogicalCols lc(vs, in);
+  const int nf = lc.size();
 
-  // Attribute tensors. For per-column mode all data slots are taken, so
+  // Attribute tensors. With several inputs all data slots are taken, so
   // cats/enc/offsets/default come exclusively from attrs.
-  const size_t data_slots = per_col ? in.size() : 1;
+  const size_t data_slots = multi ? in.size() : 1;
   const Tensor* cats_t = resolve_t64(vs, in, data_slots, attrs, "categories");
   // The encodings are target means -- genuinely continuous, and the whole
   // point of the operator. Read the undegraded constants so a float32 result
@@ -2501,8 +2573,8 @@ static omle::rt::Status op_target_encoder(ValueStore& vs, int n_rows,
     return {};
   }
 
-  if (per_col) {
-    auto st = require_uniform_string_inputs(vs, in, nf, "TargetEncoder");
+  if (multi) {
+    auto st = require_uniform_string_inputs(vs, in, "TargetEncoder");
     if (!st.ok()) return st;
   }
 
@@ -2555,12 +2627,12 @@ static omle::rt::Status op_target_encoder(ValueStore& vs, int n_rows,
     // String categorical input path (e.g. category_encoders).
     for (int r = 0; r < n_rows; ++r) {
       for (int f = 0; f < nf; ++f) {
-        const std::string& x =
-            per_col ? vs.get(in[f]).str_at(r, 0) : vs.get(in[0]).str_at(r, f);
+        const std::string& x = lc.str(r, f);
         int hit = -1;
+        const bool null = lc.null(r, f);
         const int lo = feat_begin(f), hi = feat_end(f);
         for (int k = lo; k < hi; ++k) {
-          if (cats_t->str_at(0, k) == x) {
+          if (cat_matches(*cats_t, k, x, null)) {
             hit = k;
             break;
           }
@@ -2593,8 +2665,7 @@ static omle::rt::Status op_target_encoder(ValueStore& vs, int n_rows,
     }
     for (int r = 0; r < n_rows; ++r) {
       for (int f = 0; f < nf; ++f) {
-        const double x =
-            per_col ? vs.get(in[f]).get(r, 0) : vs.get(in[0]).get(r, f);
+        const double x = lc.num(r, f);
         int hit = -1;
         const int lo = feat_begin(f), hi = feat_end(f);
         for (int k = lo; k < hi; ++k) {
@@ -2659,15 +2730,12 @@ static omle::rt::Status op_discretize(ValueStore& vs, int n_rows,
   if (!shared && static_cast<int>(off.size()) != F + 1)
     return bad("bin_offsets needs one entry per input column, plus one");
   const bool f64 = attr_s(attrs, "output_dtype", "FLOAT32") == "FLOAT64";
-  const bool per_input = out.size() == in.size() && in.size() > 1;
 
   OutBuf all(f64, n_rows, F);
   int col = 0;
-  std::vector<std::pair<int, int>> spans;  // (first column, width) per input
   for (const auto& nm : in) {
     const Tensor& src = vs.get(nm);
     const int w = std::max(src.n_cols, 1);
-    spans.emplace_back(col, w);
     for (int c = 0; c < w; ++c, ++col) {
       const size_t a = shared ? 0 : static_cast<size_t>(off[col]);
       const size_t b = shared ? K : static_cast<size_t>(off[col + 1]);
@@ -2691,17 +2759,7 @@ static omle::rt::Status op_discretize(ValueStore& vs, int n_rows,
       }
     }
   }
-  if (!per_input) {
-    vs.put(out[0], all.take());
-    return {};
-  }
-  for (size_t i = 0; i < in.size(); ++i) {
-    OutBuf part(f64, n_rows, spans[i].second);
-    for (int r = 0; r < n_rows; ++r)
-      for (int c = 0; c < spans[i].second; ++c)
-        part.set(r, c, all.get(r, spans[i].first + c));
-    vs.put(out[i], part.take());
-  }
+  vs.put(out[0], all.take());
   return {};
 }
 
@@ -2710,12 +2768,15 @@ static omle::rt::Status op_norm_continuous(ValueStore& vs, int n_rows,
                                            const std::vector<std::string>& out,
                                            const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
-  const Tensor& src = vs.get(in[0]);
+  // Every input is data: their logical columns side by side, in one output.
+  // Several inputs used to read in[1..3] as the parameters and drop the rest.
+  const Tensor src =
+      in.size() > 1 ? concat_inputs(vs, in, n_rows) : vs.get(in[0]);
   const int nf = src.n_cols;
 
-  const Tensor* orig_t = resolve_t(vs, in, 1, attrs, "orig_points");
-  const Tensor* norm_t = resolve_t(vs, in, 2, attrs, "norm_points");
-  const Tensor* off_t = resolve_t(vs, in, 3, attrs, "point_offsets");
+  const Tensor* orig_t = resolve_t(vs, in, in.size(), attrs, "orig_points");
+  const Tensor* norm_t = resolve_t(vs, in, in.size(), attrs, "norm_points");
+  const Tensor* off_t = resolve_t(vs, in, in.size(), attrs, "point_offsets");
 
   if (!orig_t || !norm_t) return {};
 
@@ -2795,43 +2856,75 @@ static omle::rt::Status op_norm_continuous(ValueStore& vs, int n_rows,
   return {};
 }
 
+static omle::rt::StatusOr<Tensor> vectorizer_output(
+    const std::vector<double>& buf, int n_rows, int width,
+    const AttributeMap& attrs, const char* op);
+
+// A scalar attribute as a number (Float or Int), if it is one.
+static bool attr_number(const AttributeMap& attrs, const char* key, double& v) {
+  auto it = attrs.find(key);
+  if (it == attrs.end()) return false;
+  if (it->second.kind == AttrVal::Kind::Float) {
+    v = it->second.f;
+    return true;
+  }
+  if (it->second.kind == AttrVal::Kind::Int) {
+    v = static_cast<double>(it->second.i);
+    return true;
+  }
+  return false;
+}
+
+// One cell of x, a number or a string: missing is NaN, or a null string ("" is
+// an ordinary value).
+struct Cell {
+  const Tensor& t;
+  bool missing(int r, int c) const {
+    return t.is_string() ? t.str_is_null(r, c) : is_nan_safe(t.get(r, c));
+  }
+  // Whether entry k of a key table equals the cell. Strings match strings and
+  // numbers numbers; a null key matches nothing.
+  bool equals(int r, int c, const Tensor& keys, int k) const {
+    if (t.is_string())
+      return keys.is_string() && !keys.str_is_null(0, k) &&
+             keys.str_at(0, k) == t.str_at(r, c);
+    return !keys.is_string() && t.get(r, c) == flat_get(keys, k);
+  }
+};
+
 static omle::rt::Status op_norm_discrete(ValueStore& vs, int n_rows,
                                          const std::vector<std::string>& in,
                                          const std::vector<std::string>& out,
                                          const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
   const Tensor& src = vs.get(in[0]);
+  const Cell cell{src};
 
+  // value is a number, or a string for a STRING x (it used to be read as a
+  // number only, so every string row compared equal to 0 and gave 1).
+  const bool str_value =
+      attrs.count("value") && attrs.at("value").kind == AttrVal::Kind::String;
+  const std::string target_str = str_value ? attrs.at("value").s : "";
   const double target_val = attr_float(attrs, "value", 0.0);
   const double kNaN = std::numeric_limits<double>::quiet_NaN();
   double miss_val = kNaN;
-  bool has_miss = false;
-  {
-    auto it = attrs.find("map_missing_to");
-    if (it != attrs.end()) {
-      if (it->second.kind == AttrVal::Kind::Float) {
-        miss_val = it->second.f;
-        has_miss = true;
-      } else if (it->second.kind == AttrVal::Kind::Int) {
-        miss_val = static_cast<double>(it->second.i);
-        has_miss = true;
-      }
-    }
-  }
+  const bool has_miss = attr_number(attrs, "map_missing_to", miss_val);
 
   // Indicator output, but the test is exact equality against the target
   // value. Reading the source through f32_ptr() reinterpreted float64
   // storage, and narrowing the target to float made the comparison agree
   // only by luck.
   const int nc = src.n_cols > 0 ? src.n_cols : 1;
-  OutBuf result(wants_f64(src), n_rows, src.n_cols);
+  OutBuf result(!src.is_string() && wants_f64(src), n_rows, src.n_cols);
   for (int i = 0, n = static_cast<int>(src.numel()); i < n; ++i) {
     const int r = i / nc, c = i % nc;
-    const double x = src.get(r, c);
-    if (is_nan_safe(x))
+    if (cell.missing(r, c)) {
       result.set(r, c, has_miss ? miss_val : kNaN);
-    else
-      result.set(r, c, (x == target_val) ? 1.0 : 0.0);
+    } else if (src.is_string()) {
+      result.set(r, c, str_value && src.str_at(r, c) == target_str ? 1.0 : 0.0);
+    } else {
+      result.set(r, c, !str_value && src.get(r, c) == target_val ? 1.0 : 0.0);
+    }
   }
   vs.put(out[0], result.take());
   return {};
@@ -2843,89 +2936,92 @@ static omle::rt::Status op_map_values(ValueStore& vs, int n_rows,
                                       const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
   const Tensor& src = vs.get(in[0]);
+  const Cell cell{src};
 
   const Tensor* keys_t = resolve_t64(vs, in, 1, attrs, "keys");
   const Tensor* values_t = resolve_t64(vs, in, 2, attrs, "values");
   if (!keys_t || !values_t) return {};
 
-  const int K = static_cast<int>(keys_t->numel());
+  const int K = std::min(static_cast<int>(keys_t->numel()),
+                         static_cast<int>(values_t->numel()));
+  const int nc = src.n_cols > 0 ? src.n_cols : 1;
+  // The key a cell matches, or -1. Keys are numbers or strings, as x is (a
+  // STRING x used to be read as numbers, so every row took the first key).
+  auto find = [&](int r, int c) {
+    for (int k = 0; k < K; ++k)
+      if (cell.equals(r, c, *keys_t, k)) return k;
+    return -1;
+  };
 
-  // String values: a numeric key maps to a label (Spark's IndexToString). A
-  // key with no entry, or a missing input, maps to the string default_value
-  // (empty when absent) -- Spark raises there, which a model cannot.
+  // String values (Spark's IndexToString: a numeric key maps to a label). No
+  // match takes default_value and a missing input map_missing_to; either one
+  // absent gives null, a missing result. (Up to 0.5.6 both gave "".)
   if (values_t->is_string()) {
-    std::string def_str;
-    if (auto it = attrs.find("default_value");
-        it != attrs.end() && it->second.kind == AttrVal::Kind::String)
-      def_str = it->second.s;
-    const int nc = src.n_cols > 0 ? src.n_cols : 1;
-    std::vector<std::string> labels;
-    labels.reserve(src.numel());
+    auto str_attr = [&](const char* key, std::string& v) {
+      auto it = attrs.find(key);
+      if (it == attrs.end() || it->second.kind != AttrVal::Kind::String)
+        return false;
+      v = it->second.s;
+      return true;
+    };
+    std::string def_str, miss_str;
+    const bool has_def = str_attr("default_value", def_str);
+    const bool has_miss = str_attr("map_missing_to", miss_str);
+    Tensor res = Tensor::strings(n_rows, src.n_cols);
     for (int i = 0, n = static_cast<int>(src.numel()); i < n; ++i) {
-      const double x = src.get(i / nc, i % nc);
-      const std::string* hit = nullptr;
-      if (!is_nan_safe(x))
-        for (int k = 0; k < K && k < static_cast<int>(values_t->numel()); ++k)
-          if (x == flat_get(*keys_t, k)) {
-            hit = &values_t->str_at(0, k);
-            break;
-          }
-      labels.push_back(hit ? *hit : def_str);
+      const int r = i / nc, c = i % nc;
+      const int k = cell.missing(r, c) ? -2 : find(r, c);
+      if (k >= 0) {
+        res.str_at(r, c) = values_t->str_at(0, k);
+        if (values_t->str_is_null(0, k)) res.set_str_null(r, c);
+      } else if (k == -2 ? has_miss : has_def) {
+        res.str_at(r, c) = k == -2 ? miss_str : def_str;
+      } else {
+        res.set_str_null(r, c);
+      }
     }
-    vs.put(out[0], Tensor::strings(n_rows, src.n_cols, std::move(labels)));
+    vs.put(out[0], std::move(res));
     return {};
   }
 
   const double kNaN = std::numeric_limits<double>::quiet_NaN();
   double def_val = kNaN, miss_val = kNaN;
-  bool has_def = false, has_miss = false;
-  {
-    auto it = attrs.find("default_value");
-    if (it != attrs.end()) {
-      if (it->second.kind == AttrVal::Kind::Float) {
-        def_val = it->second.f;
-        has_def = true;
-      } else if (it->second.kind == AttrVal::Kind::Int) {
-        def_val = static_cast<double>(it->second.i);
-        has_def = true;
-      }
-    }
-  }
-  {
-    auto it = attrs.find("map_missing_to");
-    if (it != attrs.end()) {
-      if (it->second.kind == AttrVal::Kind::Float) {
-        miss_val = it->second.f;
-        has_miss = true;
-      } else if (it->second.kind == AttrVal::Kind::Int) {
-        miss_val = static_cast<double>(it->second.i);
-        has_miss = true;
-      }
-    }
-  }
+  const bool has_def = attr_number(attrs, "default_value", def_val);
+  const bool has_miss = attr_number(attrs, "map_missing_to", miss_val);
 
   // The key match is exact equality. Both probe and key table used to be
   // float -- the probe read through f32_ptr(), which reinterprets float64
   // storage rather than converting it, so a float64 column matched nothing
   // and every row took the default.
-  const int nc = src.n_cols > 0 ? src.n_cols : 1;
-  OutBuf result(wants_f64(src), n_rows, src.n_cols);
-  for (int i = 0, n = static_cast<int>(src.numel()); i < n; ++i) {
-    const int r = i / nc, c = i % nc;
-    const double x = src.get(r, c);
-    if (is_nan_safe(x)) {
-      result.set(r, c, has_miss ? miss_val : kNaN);
-      continue;
+  auto value_at = [&](int r, int c) {
+    if (cell.missing(r, c)) return has_miss ? miss_val : kNaN;
+    const int k = find(r, c);
+    return k >= 0 ? flat_get(*values_t, k) : (has_def ? def_val : kNaN);
+  };
+  // An integer output_dtype gives an integer tensor (a classifier's integer
+  // labels, mapped from their positions, come out as int64 as predict gives
+  // them). An integer has no missing value, so a missing result is an error.
+  std::string dt = attr_s(attrs, "output_dtype", "");
+  for (auto& ch : dt)
+    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+  if (dt == "INT64" || dt == "INT32") {
+    std::vector<double> buf(static_cast<size_t>(src.numel()));
+    for (int i = 0, n = static_cast<int>(src.numel()); i < n; ++i) {
+      buf[i] = value_at(i / nc, i % nc);
+      if (std::isnan(buf[i]))
+        return {omle::rt::ErrorCode::InvalidArgument,
+                "omle.feature/MapValues: a missing result has no " + dt +
+                    " value; set default_value and map_missing_to"};
     }
-    double out_val = has_def ? def_val : kNaN;
-    for (int k = 0; k < K; ++k) {
-      if (x == flat_get(*keys_t, k)) {
-        out_val = flat_get(*values_t, k);
-        break;
-      }
-    }
-    result.set(r, c, out_val);
+    auto t = vectorizer_output(buf, n_rows, src.n_cols, attrs,
+                               "omle.feature/MapValues");
+    if (!t.ok()) return t.status();
+    vs.put(out[0], std::move(t).value());
+    return {};
   }
+  OutBuf result(!src.is_string() && wants_f64(src), n_rows, src.n_cols);
+  for (int i = 0, n = static_cast<int>(src.numel()); i < n; ++i)
+    result.set(i / nc, i % nc, value_at(i / nc, i % nc));
   vs.put(out[0], result.take());
   return {};
 }
@@ -4059,7 +4155,12 @@ static omle::rt::Status string_map(
   const int n_cols = src.n_cols;
   Tensor dst = Tensor::strings(n_rows, n_cols);
   for (int r = 0; r < n_rows; ++r)
-    for (int c = 0; c < n_cols; ++c) dst.str_at(r, c) = fn(src.str_at(r, c));
+    for (int c = 0; c < n_cols; ++c) {
+      if (src.str_is_null(r, c))
+        dst.set_str_null(r, c);  // a null string stays null
+      else
+        dst.str_at(r, c) = fn(src.str_at(r, c));
+    }
   vs.put(out[0], std::move(dst));
   return {};
 }
@@ -4561,7 +4662,9 @@ static omle::rt::Status op_feature_hasher(ValueStore& vs, int n_rows,
     for (int r = 0; r < n_rows; ++r) {
       double* row = dp + static_cast<size_t>(r) * nf;
       if (col.is_string()) {
-        row[hash_bucket(names[c] + "=" + col.str_at(r, 0), nf)] += 1.0;
+        // A null value is skipped, as Spark skips a null.
+        if (!col.str_is_null(r, 0))
+          row[hash_bucket(names[c] + "=" + col.str_at(r, 0), nf)] += 1.0;
         continue;
       }
       const double v = col.get(r, 0);

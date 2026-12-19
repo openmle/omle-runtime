@@ -27,7 +27,7 @@ builds from source, which needs the native toolchain below.
 <dependency>
   <groupId>io.github.openmle</groupId>
   <artifactId>omle-runtime</artifactId>
-  <version>0.5.3</version>
+  <version>0.6.0</version>
 </dependency>
 ```
 
@@ -347,11 +347,12 @@ layout for strings.
 (`omle_runtime.FORMAT_VERSION` in Python, `Model.formatVersion()` in Java,
 where `model.warnings()` returns the loader's advisories). It isn't written in the runtime's
 sources: CMake reads it from the `// Format version:` line in the header of
-`omle.proto` when the runtime is built, so bumping the proto is the whole bump. A model declaring
-that format or an older minor of it loads without a warning, read with its
-original meaning (the loader rewrites what a later minor reads differently). A
-newer minor or another major loads with a warning unless its verification cases
-pass.
+`omle.proto` when the runtime is built, so bumping the proto is the whole bump. Before 1.0 a
+model must declare that MAJOR.MINOR exactly (any patch): a runtime reading 0.6
+refuses a 0.5 or a 0.7 model, whatever verification cases it carries, since
+another minor may number its fields differently. From 1.0, an older minor loads
+without a warning, and a newer minor or another major loads with a warning
+unless its verification cases pass.
 
 Error codes: `OMLE_OK`, `OMLE_ERR_FILE_NOT_FOUND`, `OMLE_ERR_PARSE`, `OMLE_ERR_INVALID_GRAPH`, `OMLE_ERR_VERIFICATION_FAILED`, `OMLE_ERR_MISSING_INPUT`, `OMLE_ERR_OUTPUT_NOT_PRODUCED`, `OMLE_ERR_OUTPUT_NOT_FOUND`, `OMLE_ERR_UNKNOWN_OPERATOR`, `OMLE_ERR_INVALID_ARGUMENT`.
 
@@ -373,8 +374,8 @@ session.run()
 result = session.get_output("score")
 ```
 
-Each input is converted to the dtype its `InputSpec` declares (a float64 model
-computes in float64 whatever array it is given), and outputs come back in their
+Each input is converted to the dtype its `InputSpec` declares (the model
+computes the same whatever array it is given), and outputs come back in their
 own dtype. String inputs take `str` arrays; a per-row list of tokens or basket
 items (an input declared `[-1, -1]`) a 2-D `dtype=object` array padded with
 `""`. The GIL is released during inference.
@@ -510,7 +511,7 @@ cd java  && mvn test     # JUnit 5: loading, schema, tensors, sessions
 
 **Thread model** — a fixed-size `ThreadPool` is created once at load time. `Model::predict` uses `parallel_for` to divide the batch across threads. `Session::run` always executes serially on the calling thread, making it suitable for per-request use in an already-concurrent server.
 
-**Precision** — precision is part of the model (the OMLE numeric precision rule). Inputs are converted to their declared dtype on the way in, constants are read at their declared width (a FLOAT64 constant is never narrowed), and each node computes at the width its type rule gives: float32 when every numeric input is float32, else float64 (a number computed from string inputs alone, such as a lookup by category, is float64). A step the source framework runs in float32 (Spark ALS's dot product, scikit-learn's tree comparisons) is expressed in the model, with Cast nodes or float32 thresholds. Two conforming runtimes can still differ in the last bits, from operation order and the rounding of library functions.
+**Precision** — precision is part of the model. An input declares the data the model takes, and supplied data is converted to that dtype on the way in; constants are read at their declared width (a FLOAT64 constant is never narrowed), and each node computes at the width its type rule gives: float32 when every numeric input is float32, else float64 (a number computed from string inputs alone, such as a lookup by category, is float64). A step the source framework runs in float32 (Spark ALS's dot product, scikit-learn's tree comparisons) is expressed in the model, with Cast nodes or float32 thresholds. Two conforming runtimes can still differ in the last bits, from operation order and the rounding of library functions.
 
 **Text** — case mapping (the Lowercase operator, the tokenizers' `lowercase` attribute, SQL `LOWER`/`UPPER`) is full Unicode, from tables generated from Python's Unicode data by `scripts/gen_unicode_tables.py`; Σ lowers to ς where it ends a word, as Python and Java lower it (Unicode's Final_Sigma condition). `(?u)` word-run token patterns, scikit-learn's default among them, match Unicode word characters as Python's `re` does; other patterns run on `std::regex` with ASCII classes. Character classification never consults the C locale.
 

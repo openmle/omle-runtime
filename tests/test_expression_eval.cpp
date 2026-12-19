@@ -253,7 +253,11 @@ std::vector<double> num(const ExprPtr& e, const ValueStore& vs, int n) {
   return eval_expr(*e, vs, n).value();
 }
 std::vector<std::string> str(const ExprPtr& e, const ValueStore& vs, int n) {
-  return eval_string_expr(*e, vs, n).value();
+  return eval_string_expr(*e, vs, n).value().v;  // a null reads as ""
+}
+// Which rows of a string expression are null.
+std::vector<uint8_t> str_nulls(const ExprPtr& e, const ValueStore& vs, int n) {
+  return eval_string_expr(*e, vs, n).value().null;
 }
 double one(const std::string& fn, std::vector<double> args) {
   ConstantStore cs;
@@ -376,4 +380,33 @@ TEST(Functions, Strings) {
   EXPECT_EQ(num(app("less_than", {slit("abc"), slit("abd")}), vs, 1)[0], 1);
   EXPECT_EQ(num(app("in", {slit("b"), slit("a"), slit("b")}), vs, 1)[0], 1);
   EXPECT_EQ(str(app("if", {lit(kNull), slit("t"), slit("f")}), vs, 1)[0], "");
+}
+
+// A null string (missing) is not the empty string: is_missing sees it,
+// coalesce skips it, a comparison with it is missing, concat with it is null.
+TEST(Functions, NullStrings) {
+  ConstantStore cs;
+  ValueStore vs(cs);
+  Tensor s = Tensor::strings(3, 1, {"a", "", ""});
+  s.set_str_null(2, 0);  // rows: "a", "" (a value), null
+  vs.put("s", std::move(s));
+  EXPECT_EQ(num(app("is_missing", {col("s")}), vs, 3),
+            (std::vector<double>{0, 0, 1}));
+  EXPECT_EQ(num(app("is_not_missing", {col("s")}), vs, 3),
+            (std::vector<double>{1, 1, 0}));
+  EXPECT_EQ(str(app("coalesce", {col("s"), slit("z")}), vs, 3),
+            (std::vector<std::string>{"a", "", "z"}));
+  const auto eq = num(app("equal", {col("s"), slit("")}), vs, 3);
+  EXPECT_EQ(eq[0], 0);
+  EXPECT_EQ(eq[1], 1) << "\"\" equals \"\"";
+  EXPECT_TRUE(std::isnan(eq[2])) << "null compares as missing";
+  EXPECT_EQ(str_nulls(app("concat", {col("s"), slit("!")}), vs, 3),
+            (std::vector<uint8_t>{0, 0, 1}));
+  EXPECT_EQ(str_nulls(app("upper", {col("s")}), vs, 3),
+            (std::vector<uint8_t>{0, 0, 1}));
+  // map_values: a null x gives null; "" is a key like any other.
+  auto mv =
+      app("map_values", {col("s"), slit(""), slit("empty"), slit("other")});
+  EXPECT_EQ(str(mv, vs, 3), (std::vector<std::string>{"other", "empty", ""}));
+  EXPECT_EQ(str_nulls(mv, vs, 3), (std::vector<uint8_t>{0, 0, 1}));
 }

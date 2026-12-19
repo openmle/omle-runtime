@@ -78,16 +78,16 @@ public final class Tensor implements AutoCloseable {
     }
 
     /**
-     * Create an owned STRING Tensor from a flat row-major array (null is "").
-     * A string-matrix input -- one row's tokens or basket items, padded with
-     * "" -- is how a per-row list of strings goes in.
+     * Create an owned STRING Tensor from a flat row-major array. A null cell
+     * is a null (missing) string, distinct from "". A string-matrix input --
+     * one row's tokens or basket items, padded with "" -- is how a per-row
+     * list of strings goes in.
      */
     public static Tensor ofStrings(String[] data, int nRows, int nCols) {
         if (data.length != nRows * nCols)
             throw new IllegalArgumentException("data length " + data.length + " != " + nRows + " x " + nCols);
-        String[] cells = new String[data.length];
-        for (int i = 0; i < data.length; i++) cells[i] = data[i] == null ? "" : data[i];
-        com.sun.jna.StringArray arr = new com.sun.jna.StringArray(cells, "UTF-8");
+        // A null element goes over as a NULL pointer: a null string.
+        com.sun.jna.StringArray arr = new com.sun.jna.StringArray(data.clone(), "UTF-8");
         Pointer p = LibHolder.LIB.omle_tensor_create_strings(nRows, nCols, arr);
         java.lang.ref.Reference.reachabilityFence(arr);
         if (p == null) {

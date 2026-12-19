@@ -182,7 +182,8 @@ public final class Model implements AutoCloseable {
      * @param colTypes per-column type: {@link io.github.openmle.runtime.internal.Lib#COL_FLOAT32} or
      *                 {@link io.github.openmle.runtime.internal.Lib#COL_STRING}
      * @param cols     per-column data: {@code float[]} for float columns,
-     *                 {@code String[]} for string columns
+     *                 {@code String[]} for string columns (a null element is a
+     *                 null, missing, string; "" is a value)
      * @param nRows    number of rows
      * @return flat row-major output, length = nRows * numOutputs
      */
@@ -398,7 +399,8 @@ public final class Model implements AutoCloseable {
             for (int r = 0; r < rows; r++)
                 for (int c = 0; c < cols; c++) {
                     Pointer p = lib.omle_tensor_string_at(t, r, c);
-                    s[r * cols + c] = p == null ? "" : p.getString(0, "UTF-8");
+                    // NULL here is a null (missing) string: null, not "".
+                    s[r * cols + c] = p == null ? null : p.getString(0, "UTF-8");
                 }
             return new Output(name, rows, cols, dt, null, s);
         }

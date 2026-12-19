@@ -332,9 +332,13 @@ bool is_string_expr_impl(const Expr& expr, const ValueStore& vs) {
       expr.node);
 }
 
-omle::rt::StatusOr<std::vector<std::string>> eval_string_expr_impl(
-    const Expr& expr, const ValueStore& vs, int n_rows) {
-  using R = omle::rt::StatusOr<std::vector<std::string>>;
+// Strings, each possibly null (StrCol). A null input gives a null result,
+// except where a function says otherwise (coalesce skips nulls; map_values'
+// default does not apply to a null x).
+omle::rt::StatusOr<StrCol> eval_string_expr_impl(const Expr& expr,
+                                                 const ValueStore& vs,
+                                                 int n_rows) {
+  using R = omle::rt::StatusOr<StrCol>;
   return std::visit(
       [&](const auto& node) -> R {
         using T = std::decay_t<decltype(node)>;
@@ -343,7 +347,7 @@ omle::rt::StatusOr<std::vector<std::string>> eval_string_expr_impl(
             return R(omle::rt::Status(
                 omle::rt::ErrorCode::InvalidArgument,
                 "omle: a numeric literal where a string is expected"));
-          return std::vector<std::string>(n_rows, node.value.s);
+          return StrCol(n_rows, node.value.s);
         } else if constexpr (std::is_same_v<T, ExprColumn>) {
           const auto& t = vs.get(node.name);
           if (!t.is_string())
@@ -351,8 +355,11 @@ omle::rt::StatusOr<std::vector<std::string>> eval_string_expr_impl(
                 omle::rt::ErrorCode::InvalidArgument,
                 "omle: column '" + node.name +
                     "' is numeric where a string is expected"));
-          std::vector<std::string> out(n_rows);
-          for (int i = 0; i < n_rows; ++i) out[i] = t.str_at(i, 0);
+          StrCol out(n_rows);
+          for (int i = 0; i < n_rows; ++i) {
+            out[i] = t.str_at(i, 0);
+            if (t.str_is_null(i, 0)) out.set_null(i);
+          }
           return out;
         } else {
           const std::string fn = fn_base_of(node.function);
@@ -365,20 +372,37 @@ omle::rt::StatusOr<std::vector<std::string>> eval_string_expr_impl(
             ASSIGN_OR_RETURN(auto cond, num_arg(0));
             ASSIGN_OR_RETURN(auto t, str_arg(1));
             ASSIGN_OR_RETURN(auto f, str_arg(2));
-            // A null condition gives null, the empty string.
+            // A null condition gives null.
             for (int i = 0; i < n_rows; ++i)
-              if (is_nan_safe(cond[i]))
-                t[i].clear();
-              else if (cond[i] == 0.0)
+              if (is_nan_safe(cond[i])) {
+                t.set_null(i);
+              } else if (cond[i] == 0.0) {
                 t[i] = f[i];
+                t.null[i] = f.null[i];
+              }
             return t;
           }
-          if (fn == "coalesce" && !a.empty()) return str_arg(0);
+          if (fn == "coalesce" && !a.empty()) {
+            // The first argument that is not null; null when all are.
+            ASSIGN_OR_RETURN(auto out, str_arg(0));
+            for (size_t k = 1; k < a.size(); ++k) {
+              ASSIGN_OR_RETURN(auto next, str_arg(k));
+              for (int i = 0; i < n_rows; ++i)
+                if (out.is_null(i) && !next.is_null(i)) {
+                  out[i] = next[i];
+                  out.null[i] = 0;
+                }
+            }
+            return out;
+          }
           if (fn == "concat") {
-            std::vector<std::string> out(n_rows);
+            StrCol out(n_rows);
             for (size_t k = 0; k < a.size(); ++k) {
               ASSIGN_OR_RETURN(auto part, str_arg(k));
-              for (int i = 0; i < n_rows; ++i) out[i] += part[i];
+              for (int i = 0; i < n_rows; ++i) {
+                if (part.is_null(i)) out.set_null(i);  // any null part
+                if (!out.is_null(i)) out[i] += part[i];
+              }
             }
             return out;
           }
@@ -407,38 +431,48 @@ omle::rt::StatusOr<std::vector<std::string>> eval_string_expr_impl(
               ASSIGN_OR_RETURN(len, num_arg(2));
             }
             for (int i = 0; i < n_rows; ++i)
-              s[i] = spec_substring(s[i], start[i], len[i]);
+              if (!s.is_null(i)) s[i] = spec_substring(s[i], start[i], len[i]);
             return s;
           }
           if (fn == "cast" && cast_target(node) == "STRING") {
             if (is_string_expr_impl(*a[0], vs)) return str_arg(0);
             ASSIGN_OR_RETURN(auto x, num_arg(0));
-            std::vector<std::string> out(n_rows);
-            for (int i = 0; i < n_rows; ++i) out[i] = ecma_number(x[i]);
+            StrCol out(n_rows);
+            for (int i = 0; i < n_rows; ++i) {
+              if (is_nan_safe(x[i]))
+                out.set_null(i);  // a missing number: a null string
+              else
+                out[i] = ecma_number(x[i]);
+            }
             return out;
           }
           if (fn == "map_values" && a.size() >= 3) {
             // x, then from/to pairs, then optionally a default; string
-            // values. x and the keys compare as strings or as numbers.
+            // values. x and the keys compare as strings or as numbers. A
+            // null x gives null.
             const size_t np = (a.size() - 1) / 2;
             const bool has_def = (a.size() - 1) % 2 == 1;
             const bool str_x = is_string_expr_impl(*a[0], vs);
-            std::vector<std::string> xs;
+            StrCol xs;
             std::vector<double> xn;
             if (str_x) {
               ASSIGN_OR_RETURN(xs, str_arg(0));
             } else {
               ASSIGN_OR_RETURN(xn, num_arg(0));
             }
-            std::vector<std::string> out(n_rows);
+            StrCol out(n_rows);
             std::vector<bool> done(n_rows, false);
             for (int i = 0; i < n_rows; ++i)
-              if (!str_x && is_nan_safe(xn[i])) done[i] = true;  // null x
+              if (str_x ? xs.is_null(i) : is_nan_safe(xn[i])) {
+                out.set_null(i);
+                done[i] = true;
+              }
             for (size_t p = 0; p < np; ++p) {
               std::vector<bool> hit(n_rows, false);
               if (str_x) {
                 ASSIGN_OR_RETURN(auto k, str_arg(1 + 2 * p));
-                for (int i = 0; i < n_rows; ++i) hit[i] = xs[i] == k[i];
+                for (int i = 0; i < n_rows; ++i)
+                  hit[i] = !k.is_null(i) && xs[i] == k[i];
               } else {
                 ASSIGN_OR_RETURN(auto k, num_arg(1 + 2 * p));
                 for (int i = 0; i < n_rows; ++i) hit[i] = xn[i] == k[i];
@@ -447,13 +481,17 @@ omle::rt::StatusOr<std::vector<std::string>> eval_string_expr_impl(
               for (int i = 0; i < n_rows; ++i)
                 if (!done[i] && hit[i]) {
                   out[i] = v[i];
+                  out.null[i] = v.null[i];
                   done[i] = true;
                 }
             }
             if (has_def) {
               ASSIGN_OR_RETURN(auto d, str_arg(a.size() - 1));
               for (int i = 0; i < n_rows; ++i)
-                if (!done[i] && (str_x || !is_nan_safe(xn[i]))) out[i] = d[i];
+                if (!done[i]) {
+                  out[i] = d[i];
+                  out.null[i] = d.null[i];
+                }
             }
             return out;
           }
@@ -462,6 +500,10 @@ omle::rt::StatusOr<std::vector<std::string>> eval_string_expr_impl(
             ASSIGN_OR_RETURN(auto from, str_arg(1));
             ASSIGN_OR_RETURN(auto to, str_arg(2));
             for (int i = 0; i < n_rows; ++i) {
+              if (s.is_null(i) || from.is_null(i) || to.is_null(i)) {
+                s.set_null(i);
+                continue;
+              }
               if (from[i].empty()) continue;
               std::string r;
               size_t p = 0, q;
@@ -494,7 +536,9 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
                        eval_string_expr_impl(*apply.args[0], vs, n_rows));
       std::vector<double> r(n_rows);
       for (int i = 0; i < n_rows; ++i)
-        r[i] = static_cast<double>(code_point_offsets(s[i]).size() - 1);
+        r[i] = s.is_null(i)
+                   ? std::numeric_limits<double>::quiet_NaN()
+                   : static_cast<double>(code_point_offsets(s[i]).size() - 1);
       return r;
     }
     if ((fn == "equal" || fn == "not_equal") && apply.args.size() == 2 &&
@@ -506,7 +550,10 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
                        eval_string_expr_impl(*apply.args[1], vs, n_rows));
       std::vector<double> r(n_rows);
       for (int i = 0; i < n_rows; ++i)
-        r[i] = ((x[i] == y[i]) == (fn == "equal")) ? 1.0 : 0.0;
+        r[i] = x.is_null(i) || y.is_null(i)
+                   ? std::numeric_limits<double>::quiet_NaN()  // null: missing
+               : ((x[i] == y[i]) == (fn == "equal")) ? 1.0
+                                                     : 0.0;
       return r;
     }
     // Ordering of strings: by code point, which UTF-8 byte order is.
@@ -522,6 +569,10 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
                        eval_string_expr_impl(*apply.args[1], vs, n_rows));
       std::vector<double> r(n_rows);
       for (int i = 0; i < n_rows; ++i) {
+        if (x.is_null(i) || y.is_null(i)) {
+          r[i] = std::numeric_limits<double>::quiet_NaN();
+          continue;
+        }
         const int c = x[i].compare(y[i]);
         const bool v = o->second == 0   ? c < 0
                        : o->second == 1 ? c <= 0
@@ -542,8 +593,10 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
           ASSIGN_OR_RETURN(auto m,
                            eval_string_expr_impl(*apply.args[k], vs, n_rows));
           for (int i = 0; i < n_rows; ++i)
-            if (x[i] == m[i]) r[i] = want ? 1.0 : 0.0;
+            if (!m.is_null(i) && x[i] == m[i]) r[i] = want ? 1.0 : 0.0;
         }
+        for (int i = 0; i < n_rows; ++i)
+          if (x.is_null(i)) r[i] = std::numeric_limits<double>::quiet_NaN();
         return r;
       }
       ASSIGN_OR_RETURN(auto x, eval_expr(*apply.args[0], vs, n_rows));
@@ -571,6 +624,10 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
         ASSIGN_OR_RETURN(auto sv,
                          eval_string_expr_impl(*apply.args[0], vs, n_rows));
         for (int i = 0; i < n_rows; ++i) {
+          if (sv.is_null(i)) {
+            x[i] = std::numeric_limits<double>::quiet_NaN();
+            continue;
+          }
           const std::string t = trim_spaces(sv[i], true, true);
           // A decimal number, the whole string, in the C locale.
           std::istringstream in(t);
@@ -605,7 +662,7 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
       const size_t np = (a.size() - 1) / 2;
       const bool has_def = (a.size() - 1) % 2 == 1;
       const bool str_x = is_string_expr_impl(*a[0], vs);
-      std::vector<std::string> xs;
+      StrCol xs;
       std::vector<double> xn;
       if (str_x) {
         ASSIGN_OR_RETURN(xs, eval_string_expr_impl(*a[0], vs, n_rows));
@@ -616,13 +673,14 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
       std::vector<double> out(n_rows, kN);
       std::vector<bool> done(n_rows, false);
       for (int i = 0; i < n_rows; ++i)
-        if (!str_x && is_nan_safe(xn[i])) done[i] = true;
+        if (str_x ? xs.is_null(i) : is_nan_safe(xn[i])) done[i] = true;
       for (size_t p = 0; p < np; ++p) {
         std::vector<bool> hit(n_rows, false);
         if (str_x) {
           ASSIGN_OR_RETURN(auto k,
                            eval_string_expr_impl(*a[1 + 2 * p], vs, n_rows));
-          for (int i = 0; i < n_rows; ++i) hit[i] = xs[i] == k[i];
+          for (int i = 0; i < n_rows; ++i)
+            hit[i] = !k.is_null(i) && xs[i] == k[i];
         } else {
           ASSIGN_OR_RETURN(auto k, eval_expr(*a[1 + 2 * p], vs, n_rows));
           for (int i = 0; i < n_rows; ++i) hit[i] = xn[i] == k[i];
@@ -640,6 +698,17 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
           if (!done[i]) out[i] = d[i];
       }
       return out;
+    }
+    // is_missing and its kin of a string: whether it is null.
+    if ((fn == "is_missing" || fn == "isnull" || fn == "is_not_missing") &&
+        apply.args.size() == 1 && is_string_expr_impl(*apply.args[0], vs)) {
+      ASSIGN_OR_RETURN(auto s,
+                       eval_string_expr_impl(*apply.args[0], vs, n_rows));
+      const bool want_missing = fn != "is_not_missing";
+      std::vector<double> r(n_rows);
+      for (int i = 0; i < n_rows; ++i)
+        r[i] = (s.is_null(i) == want_missing) ? 1.0 : 0.0;
+      return r;
     }
   }
   std::vector<std::vector<double>> args;
@@ -769,8 +838,8 @@ bool is_string_expr(const Expr& expr, const ValueStore& vs) {
   return is_string_expr_impl(expr, vs);
 }
 
-omle::rt::StatusOr<std::vector<std::string>> eval_string_expr(
-    const Expr& expr, const ValueStore& vs, int n_rows) {
+omle::rt::StatusOr<StrCol> eval_string_expr(const Expr& expr,
+                                            const ValueStore& vs, int n_rows) {
   return eval_string_expr_impl(expr, vs, n_rows);
 }
 

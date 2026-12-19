@@ -2,11 +2,30 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "omle/c_api.h"
+
+// A Python value as a C string cell for the runtime: nullptr for a null
+// (missing) string -- None, a float NaN (what pandas holds for a missing
+// object), or pandas.NA -- and its UTF-8 text otherwise. The empty string is
+// a value, not a null. Anything else that is not str reads as "", as before.
+static const char* string_cell(PyObject* s) {
+  if (s == nullptr || s == Py_None) return nullptr;
+  if (PyFloat_Check(s) && std::isnan(PyFloat_AsDouble(s))) return nullptr;
+  if (std::strcmp(Py_TYPE(s)->tp_name, "NAType") == 0) return nullptr;
+  if (!PyUnicode_Check(s)) return "";
+  const char* p = PyUnicode_AsUTF8(s);
+  if (!p) {
+    PyErr_Clear();
+    return "";
+  }
+  return p;
+}
 
 namespace py = pybind11;
 using F32Array = py::array_t<float, py::array::c_style | py::array::forcecast>;
@@ -43,7 +62,11 @@ static py::array read_tensor(const omle_tensor_t* t) {
       for (int r = 0; r < rows; ++r)
         for (int c = 0; c < cols; ++c) {
           const char* s = omle_tensor_string_at(t, r, c);
-          cells[r * cols + c] = py::str(s ? s : "").release().ptr();
+          // A null string comes back as None.
+          cells[r * cols + c] =
+              (s ? py::object(py::str(s)) : py::object(py::none()))
+                  .release()
+                  .ptr();
         }
       return out;
     }
@@ -90,9 +113,8 @@ static void build_col_arrays(const py::list& col_data_py,
         auto* const* raw = reinterpret_cast<PyObject* const*>(arr.data());
         for (int r = 0; r < nr; ++r) {
           PyObject* s = raw[r];
-          const char* p =
-              (s == nullptr || s == Py_None) ? "" : PyUnicode_AsUTF8(s);
-          str_bufs[c][r] = p ? p : "";
+          const char* p = string_cell(s);
+          str_bufs[c][r] = p;  // nullptr: a null string
         }
         col_types[c] = OMLE_COL_STRING;
         col_data_ptrs[c] = str_bufs[c].data();
@@ -115,8 +137,8 @@ static void build_col_arrays(const py::list& col_data_py,
       str_bufs[c].resize(nr);
       for (int r = 0; r < nr; ++r) {
         PyObject* s = lst[r].ptr();
-        const char* p = (s == Py_None) ? "" : PyUnicode_AsUTF8(s);
-        str_bufs[c][r] = p ? p : "";
+        const char* p = string_cell(s);
+        str_bufs[c][r] = p;  // nullptr: a null string
       }
       col_types[c] = OMLE_COL_STRING;
       col_data_ptrs[c] = str_bufs[c].data();
@@ -278,9 +300,8 @@ PYBIND11_MODULE(omle_ext, m) {
             std::vector<const char*> ptrs((size_t)nr * nc);
             for (size_t i = 0; i < ptrs.size(); ++i) {
               PyObject* s = raw[i];
-              const char* p =
-                  (s == nullptr || s == Py_None) ? "" : PyUnicode_AsUTF8(s);
-              ptrs[i] = p ? p : "";
+              const char* p = string_cell(s);
+              ptrs[i] = p;  // nullptr: a null string
             }
             t = omle_tensor_create_strings(nr, nc, ptrs.data());
           } else if (is_f64) {
@@ -574,8 +595,8 @@ PYBIND11_MODULE(omle_ext, m) {
           std::vector<const char*> ptrs(n);
           for (int i = 0; i < n; ++i) {
             PyObject* s = strings_py[i].ptr();
-            const char* p = (s == Py_None) ? "" : PyUnicode_AsUTF8(s);
-            ptrs[i] = p ? p : "";
+            const char* p = string_cell(s);
+            ptrs[i] = p;  // nullptr: a null string
           }
           auto* t = omle_tensor_create_strings(n_rows, n_cols, ptrs.data());
           if (!t) throw std::runtime_error(omle_last_error());

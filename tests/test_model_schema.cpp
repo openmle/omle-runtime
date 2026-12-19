@@ -461,8 +461,8 @@ TEST_F(SchemaTest, Float64KeepsPrecisionFloat32WouldLose) {
 }
 
 TEST_F(SchemaTest, Float64BatchPathKeepsPrecision) {
-  // batch_mode: every feature shares one source and sits in column order, so
-  // the node emits a single wide tensor instead of one per feature.
+  // batch_mode: the features cover every column of one source in order, so
+  // the node emits only the processed source, under its own name.
   const double exact = 1.118033988749895;
   ModelSchemaNode node;
   for (int c = 0; c < 2; ++c) {
@@ -473,13 +473,13 @@ TEST_F(SchemaTest, Float64BatchPathKeepsPrecision) {
     node.features.push_back(f);
   }
   node.batch_mode = true;
-  node.batch_key = "X__batch__";
+  node.batch_key = "X";
 
   ValueStore vs(cs);
   vs.put("X", f64_source(1, 2, {exact, 2.5}));
   ASSERT_TRUE(node.execute(vs, 1).ok());
 
-  const Tensor& out = vs.get("X__batch__");
+  const Tensor& out = vs.get("X");
   ASSERT_EQ(out.dtype, omle::rt::DataType::Float64);
   EXPECT_DOUBLE_EQ(out.f64_at(0, 0), exact);
   EXPECT_DOUBLE_EQ(out.f64_at(0, 1), 2.5);
@@ -506,4 +506,194 @@ TEST_F(SchemaTest, Float64StillAppliesMissingPolicy) {
   ASSERT_EQ(out.dtype, omle::rt::DataType::Float64);
   EXPECT_DOUBLE_EQ(out.f64_at(0, 0), -1.0);
   EXPECT_DOUBLE_EQ(out.f64_at(1, 0), 7.0);
+}
+
+// -----------------------------------------------------------------------
+// AS_MISSING continues with the missing policy; the feature's type
+// -----------------------------------------------------------------------
+
+TEST_F(SchemaTest, InvalidAsMissingTakesTheMissingReplacement) {
+  ModelSchemaNode node;
+  SchemaFeature f;
+  f.name = "x";
+  f.source = "X";
+  f.domain.kind = CompiledDomain::Kind::Discrete;
+  f.domain.invalid_set = {-1.0};
+  f.invalid_policy = InvalidPolicy::AsMissing;
+  f.missing_policy = MissingPolicy::AsValue;
+  f.missing_replacement = 9.0;
+  node.features.push_back(f);
+  auto out = run(node, {-1.f, 3.f}, 2, 1, "X");
+  EXPECT_FLOAT_EQ(out.at(0, 0), 9.f) << "invalid → missing → replacement";
+  EXPECT_FLOAT_EQ(out.at(1, 0), 3.f);
+}
+
+TEST_F(SchemaTest, OutlierAsMissingTakesTheMissingReplacement) {
+  ModelSchemaNode node;
+  SchemaFeature f;
+  f.name = "x";
+  f.source = "X";
+  f.domain.kind = CompiledDomain::Kind::Continuous;
+  CompiledInterval iv;
+  iv.left = 0.0;
+  iv.right = 10.0;
+  iv.left_open = iv.right_open = false;
+  f.domain.intervals.push_back(iv);
+  f.outlier_policy = OutlierPolicy::AsMissing;
+  f.missing_policy = MissingPolicy::AsValue;
+  f.missing_replacement = 5.0;
+  node.features.push_back(f);
+  auto out = run(node, {20.f, 3.f}, 2, 1, "X");
+  EXPECT_FLOAT_EQ(out.at(0, 0), 5.f);
+  EXPECT_FLOAT_EQ(out.at(1, 0), 3.f);
+}
+
+TEST_F(SchemaTest, MissingInvalidLoopEndsMissing) {
+  ModelSchemaNode node;
+  SchemaFeature f;
+  f.name = "x";
+  f.source = "X";
+  f.missing_policy = MissingPolicy::AsInvalid;
+  f.invalid_policy = InvalidPolicy::AsMissing;
+  node.features.push_back(f);
+  auto out = run(node, {std::numeric_limits<float>::quiet_NaN()}, 1, 1, "X");
+  EXPECT_TRUE(std::isnan(out.at(0, 0)));
+}
+
+TEST_F(SchemaTest, AProcessedValueKeepsTheInputType) {
+  // Feature.type is gone: a FLOAT64 input stays FLOAT64 through its feature.
+  ModelSchemaNode node;
+  SchemaFeature f;
+  f.name = "x";
+  f.source = "X";
+  f.missing_policy = MissingPolicy::AsValue;
+  f.missing_replacement = 0.1;
+  node.features.push_back(f);
+  ValueStore vs(cs);
+  vs.put("X", f64_source(1, 1, {std::numeric_limits<double>::quiet_NaN()}));
+  ASSERT_TRUE(node.execute(vs, 1).ok());
+  EXPECT_EQ(vs.get("x").dtype, omle::rt::DataType::Float64);
+  EXPECT_EQ(vs.get("x").get(0, 0), 0.1);
+}
+
+TEST_F(SchemaTest, DiscreteDomainComparesInDouble) {
+  // 0.1 and 0.1f are distinct doubles: a float-keyed set merged them.
+  ModelSchemaNode node;
+  SchemaFeature f;
+  f.name = "x";
+  f.source = "X";
+  f.domain.kind = CompiledDomain::Kind::Discrete;
+  f.domain.valid_set = {0.1};
+  f.invalid_policy = InvalidPolicy::AsValue;
+  f.invalid_replacement = -1.0;
+  node.features.push_back(f);
+  ValueStore vs(cs);
+  vs.put("X", f64_source(2, 1, {0.1, static_cast<double>(0.1f)}));
+  ASSERT_TRUE(node.execute(vs, 2).ok());
+  const Tensor& out = vs.get("x");
+  EXPECT_DOUBLE_EQ(out.f64_at(0, 0), 0.1);
+  EXPECT_DOUBLE_EQ(out.f64_at(1, 0), -1.0);
+}
+
+TEST_F(SchemaTest, StringPolicies) {
+  // Missing only as the domain marks it ("?" here): "" is an ordinary value,
+  // which this VALID list does not include. Replacements are strings.
+  ModelSchemaNode node;
+  SchemaFeature f;
+  f.name = "s";
+  f.source = "s";
+  f.domain.kind = CompiledDomain::Kind::Discrete;
+  f.domain.valid_str = {"a", "b"};
+  f.domain.missing_str = {"?"};
+  f.missing_policy = MissingPolicy::AsValue;
+  f.missing_replacement_str = "a";
+  f.invalid_policy = InvalidPolicy::AsValue;
+  f.invalid_replacement_str = "other";
+  node.features.push_back(f);
+  ValueStore vs(cs);
+  vs.put("s", Tensor::strings(4, 1, {"b", "?", "z", ""}));
+  ASSERT_TRUE(node.execute(vs, 4).ok());
+  const Tensor& out = vs.get("s");
+  EXPECT_EQ(out.str_at(0, 0), "b");
+  EXPECT_EQ(out.str_at(1, 0), "a");
+  EXPECT_EQ(out.str_at(2, 0), "other");
+  EXPECT_EQ(out.str_at(3, 0), "other")
+      << "\"\" is a value, here an invalid one";
+
+  SchemaFeature keep = f;
+  keep.invalid_policy = InvalidPolicy::AsIs;  // a domain that only documents
+  ModelSchemaNode knode;
+  knode.features.push_back(keep);
+  ValueStore kvs(cs);
+  kvs.put("s", Tensor::strings(1, 1, {"z"}));
+  ASSERT_TRUE(knode.execute(kvs, 1).ok());
+  EXPECT_EQ(kvs.get("s").str_at(0, 0), "z");
+}
+
+TEST_F(SchemaTest, MatrixInputIsProcessedAsAWhole) {
+  // A feature on column 1 of a 3-column input: X itself becomes the processed
+  // matrix, columns 0 and 2 unchanged, and the feature is published too.
+  ModelSchemaNode node;
+  SchemaFeature f;
+  f.name = "b";
+  f.source = "X";
+  f.col = 1;
+  f.missing_policy = MissingPolicy::AsValue;
+  f.missing_replacement = 7.0;
+  node.features.push_back(f);
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  ValueStore vs(cs);
+  Tensor src(1, 3);
+  src.set_floats({1.f, nan, 3.f});
+  vs.put("X", std::move(src));
+  ASSERT_TRUE(node.execute(vs, 1).ok());
+  const Tensor& x = vs.get("X");
+  ASSERT_EQ(x.n_cols, 3);
+  EXPECT_FLOAT_EQ(x.at(0, 0), 1.f);
+  EXPECT_FLOAT_EQ(x.at(0, 1), 7.f);
+  EXPECT_FLOAT_EQ(x.at(0, 2), 3.f);
+  EXPECT_FLOAT_EQ(vs.get("b").at(0, 0), 7.f);
+}
+
+TEST_F(SchemaTest, NullStringIsMissing) {
+  // null → the missing replacement; "" is an ordinary value. Without a
+  // replacement, a missing result is null.
+  ModelSchemaNode node;
+  SchemaFeature f;
+  f.name = "s";
+  f.source = "s";
+  f.missing_policy = MissingPolicy::AsValue;
+  f.missing_replacement_str = "unknown";
+  node.features.push_back(f);
+  ValueStore vs(cs);
+  Tensor src = Tensor::strings(2, 1, {"", ""});
+  src.set_str_null(1, 0);
+  vs.put("s", std::move(src));
+  ASSERT_TRUE(node.execute(vs, 2).ok());
+  EXPECT_EQ(vs.get("s").str_at(0, 0), "");
+  EXPECT_FALSE(vs.get("s").str_is_null(0, 0));
+  EXPECT_EQ(vs.get("s").str_at(1, 0), "unknown");
+
+  SchemaFeature p = f;
+  p.missing_policy = MissingPolicy::Propagate;
+  ModelSchemaNode pnode;
+  pnode.features.push_back(p);
+  ValueStore pvs(cs);
+  Tensor ps = Tensor::strings(1, 1, {""});
+  ps.set_str_null(0, 0);
+  pvs.put("s", std::move(ps));
+  ASSERT_TRUE(pnode.execute(pvs, 1).ok());
+  EXPECT_TRUE(pvs.get("s").str_is_null(0, 0)) << "missing stays null";
+}
+
+TEST_F(SchemaTest, AFeaturePastTheColumnsIsAnErrorNotACrash) {
+  ModelSchemaNode node;
+  SchemaFeature f;
+  f.name = "x5";
+  f.source = "X";
+  f.col = 5;
+  node.features.push_back(f);
+  ValueStore vs(cs);
+  vs.put("X", f64_source(1, 4, {1, 2, 3, 4}));
+  EXPECT_FALSE(node.execute(vs, 1).ok());
 }

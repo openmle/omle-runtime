@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace omle::rt::impl {
@@ -22,65 +23,57 @@ omle::rt::Status OHENode::execute(ValueStore& vs, int n_rows) const {
     std::memset(tl_scratch.data(), 0,
                 static_cast<std::size_t>(needed) * sizeof(float));
 
-  // Wide mode holds every column in one tensor, so a single dtype governs all
-  // of them. Per-column mode holds one tensor per feature and they need not
-  // agree: a ColumnTransformer can one-hot a string column and an integer
-  // column in the same node. Deciding once from in_names[0] and applying that
-  // verdict to every feature called str_at() on numeric tensors, dereferencing
-  // string storage that is not there. Resolve per feature, once, outside the
-  // row loop.
-  std::vector<char> feat_is_str(nf, 0);
-  if (per_col) {
-    for (int f = 0; f < nf; ++f) {
-      if (f < static_cast<int>(in_names.size()))
-        feat_is_str[f] = vs.get(in_names[f]).is_string() ? 1 : 0;
-    }
-  } else {
-    const char wide = vs.get(in_names[0]).is_string() ? 1 : 0;
-    std::fill(feat_is_str.begin(), feat_is_str.end(), wide);
+  // Logical column f is column c of one input. Inputs need not agree on
+  // dtype: a ColumnTransformer can one-hot a string column and an integer
+  // column in the same node, so each column is read by its own tensor's type.
+  struct Col {
+    const Tensor* t;
+    int c;
+  };
+  std::vector<Col> cols;
+  cols.reserve(nf);
+  for (const auto& name : in_names) {
+    const Tensor& t = vs.get(name);
+    for (int c = 0; c < t.n_cols && static_cast<int>(cols.size()) < nf; ++c)
+      cols.push_back({&t, c});
   }
+  if (static_cast<int>(cols.size()) < nf)
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "OneHotEncoder '" + node_name + "': its inputs hold " +
+                std::to_string(cols.size()) +
+                " logical columns, its categories describe " +
+                std::to_string(nf)};
 
   for (int r = 0; r < n_rows; ++r) {
+    float* row =
+        tl_scratch.data() + static_cast<std::size_t>(r) * total_output_cols;
     int out_off = 0;
     for (int f = 0; f < nf; ++f) {
-      if (per_col && f >= static_cast<int>(in_names.size())) break;
-      if (feat_is_str[f]) {
-        const std::string& x = per_col ? vs.get(in_names[f]).str_at(r, 0)
-                                       : vs.get(in_names[0]).str_at(r, f);
-        auto it = cat_maps[f].find(x);
-        if (it != cat_maps[f].end())
-          tl_scratch[r * total_output_cols + out_off + it->second] = 1.0f;
+      const Tensor& t = *cols[f].t;
+      const int c = cols[f].c;
+      if (t.is_string()) {
+        // A null matches only a null category (null_cat), never "".
+        if (t.str_is_null(r, c)) {
+          if (null_cat[f] >= 0) row[out_off + null_cat[f]] = 1.0f;
+        } else if (auto it = cat_maps[f].find(t.str_at(r, c));
+                   it != cat_maps[f].end()) {
+          row[out_off + it->second] = 1.0f;
+        }
       } else {
-        // Numeric input: treat value as ordinal index within this feature's
-        // categories.
-        int idx = static_cast<int>(per_col ? vs.get(in_names[f]).get(r, 0)
-                                           : vs.get(in_names[0]).get(r, f));
-        if (idx >= 0 && idx < feat_widths[f])
-          tl_scratch[r * total_output_cols + out_off + idx] = 1.0f;
+        // Numeric input: the value is an ordinal index within this column's
+        // categories; NaN (missing) matches none.
+        const double v = t.get(r, c);
+        if (v >= 0 && v < feat_widths[f])
+          row[out_off + static_cast<int>(v)] = 1.0f;
       }
       out_off += feat_widths[f];
     }
   }
 
-  if (out_names.size() > 1) {
-    int out_off = 0;
-    for (int f = 0; f < nf && f < (int)out_names.size(); ++f) {
-      const int w = feat_widths[f];
-      Tensor col(n_rows, w);
-      float* dp = col.f32_ptr();
-      for (int r = 0; r < n_rows; ++r)
-        std::memcpy(dp + r * w,
-                    tl_scratch.data() + r * total_output_cols + out_off,
-                    static_cast<std::size_t>(w) * sizeof(float));
-      out_off += w;
-      vs.put(out_names[f], std::move(col));
-    }
-  } else {
-    Tensor result(n_rows, total_output_cols);
-    std::memcpy(result.f32_ptr(), tl_scratch.data(),
-                static_cast<std::size_t>(needed) * sizeof(float));
-    vs.put(out_names[0], std::move(result));
-  }
+  Tensor result(n_rows, total_output_cols);
+  std::memcpy(result.f32_ptr(), tl_scratch.data(),
+              static_cast<std::size_t>(needed) * sizeof(float));
+  vs.put(out_names[0], std::move(result));
   return {};
 }
 

@@ -302,6 +302,7 @@ omle_tensor_t* omle_tensor_view_dense_f64(int n_rows, int n_cols,
 
 // String tensor constructor.  `strings` is an array of n_rows*n_cols
 // null-terminated C strings (may be NULL to create an all-empty string tensor).
+// A NULL entry is a null (missing) string, distinct from "".
 // All strings are copied. Returns NULL on failure; call omle_last_error()
 // for details.
 omle_tensor_t* omle_tensor_create_strings(
@@ -331,10 +332,11 @@ omle_tensor_kind_t omle_tensor_kind(const omle_tensor_t* tensor);
 int omle_tensor_n_rows(const omle_tensor_t* tensor);
 int omle_tensor_n_cols(const omle_tensor_t* tensor);
 
-// The string at (row, col) of a STRING tensor, or NULL for any other dtype or
-// an index out of range. The pointer is owned by the tensor and valid until it
-// is freed. omle_tensor_data() has no meaningful layout for strings, so this is
-// the only way to read a string output (IndexToString labels, tokenizers).
+// The string at (row, col) of a STRING tensor, or NULL for a null (missing)
+// string, any other dtype, or an index out of range. The pointer is owned by
+// the tensor and valid until it is freed. omle_tensor_data() has no meaningful
+// layout for strings, so this is the only way to read a string output
+// (IndexToString labels, tokenizers).
 const char* omle_tensor_string_at(const omle_tensor_t* tensor, int row,
                                   int col);
 int omle_tensor_numel(const omle_tensor_t* tensor);
@@ -383,7 +385,8 @@ void omle_free_tensors(omle_tensor_t** tensors, int count);
 // Stateless prediction from column arrays.
 // col_data[c]: for FLOAT32 columns, points to float[n_rows];
 //              for FLOAT64 columns, points to double[n_rows];
-//              for STRING columns,  points to const char*[n_rows].
+//              for STRING columns,  points to const char*[n_rows], a NULL
+//              entry being a null (missing) string.
 // All column data is read but not retained after the call returns.
 // Output handling is identical to omle_model_predict().
 omle_status_t omle_model_predict_columns(

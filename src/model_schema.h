@@ -38,25 +38,26 @@ enum class OutlierPolicy : uint8_t {
 // -----------------------------------------------------------------------
 
 struct CompiledInterval {
-  float left = -std::numeric_limits<float>::infinity();
-  float right = std::numeric_limits<float>::infinity();
+  double left = -std::numeric_limits<double>::infinity();
+  double right = std::numeric_limits<double>::infinity();
   bool left_open = true;
   bool right_open = true;
 
-  bool contains(float v) const noexcept {
+  bool contains(double v) const noexcept {
     if (left_open ? v <= left : v < left) return false;
     if (right_open ? v >= right : v > right) return false;
     return true;
   }
 
   // Nearest point strictly inside (or on the boundary of) this interval.
-  float clamp_to(float v) const noexcept {
-    float lo =
-        left_open ? std::nextafter(left, std::numeric_limits<float>::infinity())
-                  : left;
-    float hi = right_open ? std::nextafter(
-                                right, -std::numeric_limits<float>::infinity())
-                          : right;
+  double clamp_to(double v) const noexcept {
+    double lo = left_open ? std::nextafter(
+                                left, std::numeric_limits<double>::infinity())
+                          : left;
+    double hi =
+        right_open
+            ? std::nextafter(right, -std::numeric_limits<double>::infinity())
+            : right;
     if (lo > hi) return (lo + hi) * 0.5f;
     return v < lo ? lo : (v > hi ? hi : v);
   }
@@ -69,11 +70,14 @@ struct CompiledDomain {
   // one).
   std::vector<CompiledInterval> intervals;
 
-  // Discrete: sets keyed by their declared ValueProperty.
-  std::unordered_set<float>
+  // Discrete: sets keyed by their declared ValueProperty, compared in double
+  // (a float key would merge distinct float64 values and large integers).
+  std::unordered_set<double>
       valid_set;  // VALID entries (non-empty ⇒ closed-world)
-  std::unordered_set<float> invalid_set;  // INVALID entries
-  std::unordered_set<float> missing_set;  // MISSING entries (treated like NaN)
+  std::unordered_set<double> invalid_set;  // INVALID entries
+  std::unordered_set<double> missing_set;  // MISSING entries (treated like NaN)
+  // The same for a STRING feature.
+  std::unordered_set<std::string> valid_str, invalid_str, missing_str;
 };
 
 // -----------------------------------------------------------------------
@@ -86,9 +90,11 @@ struct SchemaFeature {
   int col = 0;         // column index within source tensor
 
   MissingPolicy missing_policy = MissingPolicy::Propagate;
-  float missing_replacement = 0.0f;
+  double missing_replacement = 0.0;
+  std::string missing_replacement_str;  // a STRING feature's
   InvalidPolicy invalid_policy = InvalidPolicy::ReturnInvalid;
-  float invalid_replacement = 0.0f;
+  double invalid_replacement = 0.0;
+  std::string invalid_replacement_str;
   OutlierPolicy outlier_policy = OutlierPolicy::AsIs;
 
   CompiledDomain domain;
@@ -108,8 +114,10 @@ class ModelSchemaNode final : public GraphNode {
   bool batch_mode = false;
   std::string batch_key;
 
-  // Reads each feature from its source column, applies preprocessing
-  // policies, and writes [n_rows, 1] tensors under each feature name.
+  // Reads each feature from its source column and applies its policies and
+  // type, writing it under its name; a matrix source is also replaced, under
+  // its own name, by its processed value (columns without a feature
+  // unchanged). In batch mode that processed source is the only output.
   omle::rt::Status execute(ValueStore& vs, int n_rows) const override;
 };
 
