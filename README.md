@@ -128,49 +128,54 @@ two properties above.
 ## Performance
 
 Speedup over the framework's own predictor, so `>1` means faster than native.
-`small` models, `min` latency, Apple M-series, **every engine pinned to one
-thread**. Cells read *ORT / OMLE*; bold marks the faster of the two. Full method,
-model configs and the medium/large sizes are in
-[`benchmark/README.md`](benchmark/README.md).
+`small` models, `min` latency, Apple M3 Pro, **every engine pinned to one
+thread** (numpy's BLAS included). Cells read *ORT / OMLE*; bold marks the faster
+of the two. The adult pipeline is timed from the same DataFrame for every
+engine. Full method, model configs, the medium and large sizes, correctness and
+memory are in [`benchmark/README.md`](benchmark/README.md).
 
 | Model | batch 1 | batch 10 | batch 100 | batch 1 000 | batch 10 000 |
 |-------|----------:|----------:|----------:|----------:|----------:|
-| xgb/regression | 13.99x / **16.64x** | 5.41x / **7.74x** | 0.87x / **2.43x** | 0.31x / **1.39x** | 0.26x / **1.21x** |
-| xgb/binary | 10.45x / **15.31x** | 3.89x / **7.87x** | 0.82x / **2.31x** | 0.48x / **1.30x** | 0.44x / **1.11x** |
-| xgb/multiclass | 6.82x / **13.75x** | 1.22x / **3.99x** | 0.29x / **1.64x** | 0.23x / **1.08x** | 0.22x / **1.03x** |
-| xgb/mnist | 7.43x / **9.63x** | 1.62x / **2.28x** | 0.37x / **0.93x** | 0.28x / **0.75x** | 0.27x / **0.68x** |
-| lgbm/regression | 4.97x / **5.72x** | 3.33x / **3.97x** | 2.16x / **3.36x** | 0.86x / **3.36x** | 0.75x / **3.31x** |
-| lgbm/binary | 3.60x / **5.54x** | 1.26x / **3.85x** | 1.26x / **3.09x** | 1.46x / **2.65x** | 1.46x / **2.84x** |
-| lgbm/multiclass | 2.12x / **3.62x** | 1.02x / **3.37x** | 0.71x / **3.43x** | 0.67x / **3.37x** | 0.67x / **3.33x** |
-| lgbm/mnist | 2.64x / **3.16x** | 1.37x / **1.89x** | 0.79x / **1.71x** | 0.65x / **1.53x** | 0.70x / **1.43x** |
-| adult pipeline | 147.92x / **181.00x** | **96.89x** / 86.77x | **20.47x** / 15.88x | **2.78x** / 1.83x | **1.39x** / 0.75x |
+| xgb/regression | 12.56x / **27.86x** | 5.00x / **9.95x** | 0.98x / **2.61x** | 0.32x / **1.48x** | 0.26x / **1.38x** |
+| xgb/binary | 9.50x / **20.46x** | 3.94x / **10.00x** | 0.87x / **2.92x** | 0.53x / **1.65x** | 0.50x / **1.39x** |
+| xgb/multiclass | 6.48x / **16.47x** | 1.36x / **4.36x** | 0.31x / **1.71x** | 0.24x / **1.18x** | 0.23x / **1.09x** |
+| xgb/mnist | 7.22x / **16.39x** | 1.86x / **4.46x** | 0.39x / **2.06x** | 0.28x / **1.47x** | 0.27x / **1.56x** |
+| lgbm/regression | 4.12x / **7.03x** | 2.99x / **4.55x** | 2.03x / **3.66x** | 0.86x / **3.58x** | 0.75x / **3.59x** |
+| lgbm/binary | 2.97x / **6.41x** | 1.21x / **4.46x** | 1.34x / **3.63x** | 1.43x / **3.38x** | 1.55x / **3.44x** |
+| lgbm/multiclass | 2.01x / **3.97x** | 1.18x / **3.39x** | 0.78x / **3.72x** | 0.70x / **3.79x** | 0.69x / **3.72x** |
+| lgbm/mnist | 2.23x / **4.20x** | 1.30x / **3.22x** | 0.77x / **3.13x** | 0.67x / **3.00x** | 0.66x / **2.59x** |
+| sklearn-rf/regression | 655.28x / **1050.40x** | 176.76x / **179.61x** | 13.48x / **34.65x** | 2.02x / **9.41x** | 1.01x / **5.12x** |
+| sklearn-rf/binary | 603.44x / **930.56x** | 203.88x / **258.24x** | 25.54x / **36.57x** | 4.01x / **4.24x** | 1.22x / **1.34x** |
+| sklearn-rf/multiclass | 419.16x / **596.10x** | 90.09x / **128.89x** | 8.34x / **23.60x** | 1.36x / **4.56x** | 0.39x / **1.31x** |
+| sklearn-linear/regression | 40.92x / **73.44x** | 39.28x / **62.84x** | 29.86x / **47.78x** | 9.24x / **15.69x** | 2.25x / **5.03x** |
+| sklearn-linear/binary | 37.61x / **69.36x** | 33.31x / **59.08x** | 16.43x / **24.26x** | 3.14x / **5.48x** | 0.98x / **2.36x** |
+| sklearn-linear/multiclass | 35.31x / **61.13x** | 27.73x / **39.72x** | 9.68x / **10.75x** | 1.98x / **2.36x** | 0.99x / **1.18x** |
+| adult pipeline | 20.33x / **131.39x** | 18.32x / **92.09x** | 12.86x / **31.51x** | 3.24x / **6.15x** | 1.57x / **2.62x** |
 
-**Small batches are where the margin is largest.** At batch=1 OMLE is 9.6–16.6x
-faster than XGBoost and 3.2–5.7x faster than LightGBM, because neither
-framework's entry point is built for one row — XGBoost constructs a `DMatrix` per
-call. The adult pipeline is the extreme at 181x, since the native path re-runs
-the whole sklearn `ColumnTransformer` every call while OMLE compiles it into the
-graph.
+**OMLE is ahead of ONNX Runtime in every cell above**, and in all but one of the
+185 cells of the full run (every model at three sizes, five batch sizes each):
+the large binary random forest at batch 1, by 0.3 µs of 7.
 
-**The margin narrows with batch size but does not invert**, except on
-`xgb/mnist`. ORT is the contrast: at batch 10 000 it drops below native on seven
-of the nine models, to 0.22x on `xgb/multiclass`, so it is a latency engine here,
-while OMLE holds 1.03–3.33x everywhere but `xgb/mnist`. Note both
-libraries predict on *every core* unless told otherwise — leave OMLE at its
-one-thread default against a stock XGBoost and you are measuring core count, not
-kernels. Given equal threads OMLE scales slightly better than either framework
-(4.7–5.5x on 11 cores against 4.2–5.3x), so at batch 10 000 the lead *widens*
-with threads rather than holding: `xgb/regression` goes 1.37x → 1.76x and
-`lgbm/binary` 3.23x → 3.72x.
+**Small batches are where the margin over native is largest.** At batch 1 OMLE
+is 16–28x faster than XGBoost and 4.0–7.0x faster than LightGBM, because neither
+framework's entry point is built for one row — XGBoost constructs a `DMatrix`
+per call. scikit-learn's per-call validation and dispatch cost more still, so
+OMLE is 61–73x faster on its linear models, about 600–1 050x on its random forests,
+and 131x on the adult pipeline, whose native path re-runs the whole
+`ColumnTransformer` every call while OMLE compiles it into the graph.
 
-`xgb/mnist` is the one model below parity at scale. Wide feature rows cost OMLE
-more than they cost XGBoost: from 8 features to 784, XGBoost's time per node
-visit rises about 20% while OMLE's roughly doubles. The cause is not the
-cache-block size — sweeping it from 4 to 256 rows moves MNIST by under 2% — nor
-the row-major layout, since transposing each block to column-major measured
-consistently slower. It is the one model that also scales worse than native
-(`lgbm/mnist`, 3.96x against 5.14x on 11 cores), which points at memory
-bandwidth rather than cache locality.
+**The margin narrows with batch size but does not invert.** At batch 10 000 OMLE
+holds 1.09–1.56x over XGBoost, 2.6–3.7x over LightGBM, 5.0–5.1x on the random forest
+regressor and linear regression, 1.2–2.4x on the classifiers, and 2.6x on the
+adult pipeline. ORT is the contrast: at batch 10 000 it falls below native on most
+models, to 0.23x on `xgb/multiclass`, so it is a latency engine here.
+
+**Threads.** Both XGBoost and LightGBM predict on *every core* unless told
+otherwise — leave OMLE at its one-thread default against a stock XGBoost and you
+are measuring core count, not kernels. At matched threads the lead holds: on
+`lgbm/regression medium` at batch 10 000 OMLE is 7.05x faster with one thread
+each and 7.94x with all 11 cores each, scaling 7.43x across them against
+LightGBM's 6.59x.
 
 **Tuning for throughput.** Two load-time settings, and the product is what
 counts. They are `LoadOptions` fields in C++ (*C++ API* below), the same two
@@ -187,14 +192,11 @@ A batch is split only once it holds `n_threads * min_parallel_rows` rows, so at
 `n_threads = 8` anything under 512 rows still runs serially — raising the thread
 count alone can leave mid-sized batches untouched. Serving batches in the
 hundreds, lower `min_parallel_rows` alongside it; the benchmark README measures
-2.4-4.3x left unclaimed at batches of 100-500 on the default.
+2.7–5.1x left unclaimed at batches of 100–500 on the default.
 
 `Session::run` is always serial on the calling thread whatever these are set to,
 which is what you want when the server is already concurrent. `Model::predict` is
 the one that uses the pool.
-
-See [`benchmark/README.md`](benchmark/README.md) for the full five-batch matrix,
-ONNX Runtime comparison, memory figures and how to reproduce all of it.
 
 ## C++ API
 
@@ -343,6 +345,16 @@ own dtype (`omle_tensor_dtype`); read a STRING output cell by cell with
 `omle_tensor_string_at(tensor, row, col)`, since `omle_tensor_data` has no flat
 layout for strings.
 
+For repeated calls on one thread, a session skips the per-call tensor setup:
+`omle_session_predict_into(session, input_name, n_rows, n_cols, input,
+in_dtype, output_name, output, out_dtype)` binds a FLOAT32 or FLOAT64 input
+without copying it, runs, and writes the named output into the caller's buffer
+at the requested dtype (FLOAT32, FLOAT64, INT64 or INT32), converting by value.
+`omle_session_predict_f32` is the same at float32 on both sides. For one input
+per column, `omle_session_register_columns` fixes the column names and types
+once, and `omle_session_run_registered` runs on that schema and leaves every
+output in the session at its own dtype, read with `omle_session_get_output`.
+
 `omle_format_version()` returns the OMLE format version this build reads
 (`omle_runtime.FORMAT_VERSION` in Python, `Model.formatVersion()` in Java,
 where `model.warnings()` returns the loader's advisories). It isn't written in the runtime's
@@ -365,7 +377,8 @@ import numpy as np
 model = rt.load("model.omle", n_threads=4)
 
 X = np.random.rand(1000, 20).astype(np.float32)
-scores = model.predict(X)   # returns float32 ndarray [n_samples, n_outputs]
+labels = model.predict(X)        # the prediction output, in its own dtype
+probs  = model.predict_proba(X)  # the probability output, always 2-D
 
 # Session interface
 session = model.create_session()
@@ -376,7 +389,12 @@ result = session.get_output("score")
 
 Each input is converted to the dtype its `InputSpec` declares (the model
 computes the same whatever array it is given), and outputs come back in their
-own dtype. String inputs take `str` arrays; a per-row list of tokens or basket
+own dtype: a classifier's labels as int64, float64 probabilities as float64.
+A `Session` returns exactly what its `Model` returns; it reuses its buffers
+between calls and passes a C-contiguous float32 or float64 array straight to
+the runtime, skipping the general input handling (under 1 µs a call, which
+is a large share of a one-row prediction). Each call
+returns a new array. String inputs take `str` arrays; a per-row list of tokens or basket
 items (an input declared `[-1, -1]`) a 2-D `dtype=object` array padded with
 `""`. The GIL is released during inference.
 
@@ -511,6 +529,8 @@ cd java  && mvn test     # JUnit 5: loading, schema, tensors, sessions
 
 **Thread model** — a fixed-size `ThreadPool` is created once at load time. `Model::predict` uses `parallel_for` to divide the batch across threads. `Session::run` always executes serially on the calling thread, making it suitable for per-request use in an already-concurrent server.
 
+**Memory** — model nodes read their inputs in place rather than copying them, and large tensor buffers (256 KB and up) are kept per thread when freed and reused by the next call: the system allocator returns large blocks to the OS, so a fresh multi-MB intermediate page-faulted on every call. Each thread keeps at most 16 such buffers and 32 MB, freed when the thread exits.
+
 **Precision** — precision is part of the model. An input declares the data the model takes, and supplied data is converted to that dtype on the way in; constants are read at their declared width (a FLOAT64 constant is never narrowed), and each node computes at the width its type rule gives: float32 when every numeric input is float32, else float64 (a number computed from string inputs alone, such as a lookup by category, is float64). A step the source framework runs in float32 (Spark ALS's dot product, scikit-learn's tree comparisons) is expressed in the model, with Cast nodes or float32 thresholds. Two conforming runtimes can still differ in the last bits, from operation order and the rounding of library functions.
 
 **Text** — case mapping (the Lowercase operator, the tokenizers' `lowercase` attribute, SQL `LOWER`/`UPPER`) is full Unicode, from tables generated from Python's Unicode data by `scripts/gen_unicode_tables.py`; Σ lowers to ς where it ends a word, as Python and Java lower it (Unicode's Final_Sigma condition). `(?u)` word-run token patterns, scikit-learn's default among them, match Unicode word characters as Python's `re` does; other patterns run on `std::regex` with ASCII classes. Character classification never consults the C locale.
@@ -523,7 +543,15 @@ cd java  && mvn test     # JUnit 5: loading, schema, tensors, sessions
 
 **Anomaly-detection outputs** — these models expose a `score` / `decision_value` / `prediction` contract: `score` is the detector's normalized score where higher means more normal, `decision_value` is `score - offset`, and `prediction` is `+1` for an inlier and `-1` for an outlier. A node gets whichever of the three it declares, so a score-only model stays a single output.
 
-**Verification** — model files may embed reference input/output pairs. When `LoadOptions::run_verification = true` (the default), these are run immediately after loading and the load fails if results fall outside the declared tolerance.
+**Verification** — model files may embed reference input/output pairs. With
+`LoadOptions::run_verification = true` (the default), the runtime checks numeric
+outputs at load time. Finite values must agree within the declared tolerance.
+NaN matches only NaN, and infinities must have the same sign. A mismatch
+reports the output name and element index.
+
+The loader checks composite scopes even when verification is disabled. Each
+composite can read its declared inputs under their local names and the outputs
+of earlier nodes in that scope. Only declared outputs leave the composite.
 
 ## Contributing
 

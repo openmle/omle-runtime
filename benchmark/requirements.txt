@@ -25,22 +25,25 @@ skl2onnx            # the adult sklearn pipeline -> .onnx
 
 # --- measurement ----------------------------------------------------------
 psutil              # RSS deltas per engine in the memory report
+threadpoolctl       # holds numpy's BLAS to --threads, as every engine is held
 
 # --- the OMLE IR and converters -------------------------------------------
-# From PyPI, so the benchmark is reproducible without checking out the sibling
-# repositories. omle supplies the IR; omle-convert turns the trained XGBoost and
-# LightGBM models into .omle files.
-#
-# omle-convert currently has only a pre-release on PyPI (0.1.0rc1). No --pre
-# flag is needed: pip falls back to a pre-release when a package has no stable
-# version at all. Once a stable 0.1.0 ships, this picks it up automatically.
-omle
-omle-convert
+# omle supplies the IR; omle-convert turns the trained models into .omle files.
+# Both scripts put sibling checkouts (../../omle/src, ../../omle-convert/src)
+# ahead of these on sys.path, so in a checkout of all three repositories the
+# local sources are what run. The figures in README.md come from those
+# sources; omle-convert 0.6.0 on PyPI still writes a multiclass random forest
+# as one copy of every tree per class, which this README no longer measures.
+omle>=0.6.0
+omle-convert>=0.6.0
 
 # --- the runtime under test -----------------------------------------------
-# omle_runtime is NOT on PyPI yet, so it is built from this repository:
+# The released runtime. Both scripts use this repository's build instead when
+# there is one, so to measure this checkout's changes rather than a release:
 #
 #   pip install ../python
 #
-# Building it needs the native toolchain; see the top-level README. Once the
-# wheels are published this becomes an ordinary entry in this file.
+# which builds the runtime (CMake, a C++17 compiler; see the top-level README)
+# and leaves its compiled extension in ../python, where the scripts look for
+# it. run_benchmark.py prints which runtime it loaded.
+omle-runtime>=0.6.0

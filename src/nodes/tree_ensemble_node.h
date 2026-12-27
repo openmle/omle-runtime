@@ -112,6 +112,10 @@ struct TreeEnsembleModel {
     bool all_le = false;  // true = all <=, false = all <
     bool valid = false;
   } flat_forest;
+
+  // Bytes of tree nodes (and vector leaves) the forest walks; set by
+  // finalize_model. Above a few MB rows are taken in L2-sized blocks.
+  std::size_t forest_bytes = 0;
 };
 
 // -----------------------------------------------------------------------

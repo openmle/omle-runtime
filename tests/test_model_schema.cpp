@@ -576,6 +576,26 @@ TEST_F(SchemaTest, AProcessedValueKeepsTheInputType) {
   EXPECT_EQ(vs.get("x").get(0, 0), 0.1);
 }
 
+TEST_F(SchemaTest, AnIntegerInputComesOutAsFloat64) {
+  // Not float32: past 2^24 an integer would round, and the graph after the
+  // features would compute in float32 where the type rules give float64.
+  ModelSchemaNode node;
+  SchemaFeature f;
+  f.name = "n";
+  f.source = "n";
+  f.missing_policy = MissingPolicy::AsValue;
+  node.features.push_back(f);
+  ValueStore vs(cs);
+  const int64_t big = (int64_t{1} << 40) + 3;
+  const auto* bytes = reinterpret_cast<const uint8_t*>(&big);
+  vs.put("n",
+         Tensor::from_raw(omle::rt::DataType::Int64, 1, 1,
+                          std::vector<uint8_t>(bytes, bytes + sizeof big)));
+  ASSERT_TRUE(node.execute(vs, 1).ok());
+  EXPECT_EQ(vs.get("n").dtype, omle::rt::DataType::Float64);
+  EXPECT_EQ(vs.get("n").get(0, 0), static_cast<double>(big));
+}
+
 TEST_F(SchemaTest, DiscreteDomainComparesInDouble) {
   // 0.1 and 0.1f are distinct doubles: a float-keyed set merged them.
   ModelSchemaNode node;
@@ -653,6 +673,45 @@ TEST_F(SchemaTest, MatrixInputIsProcessedAsAWhole) {
   EXPECT_FLOAT_EQ(x.at(0, 1), 7.f);
   EXPECT_FLOAT_EQ(x.at(0, 2), 3.f);
   EXPECT_FLOAT_EQ(vs.get("b").at(0, 0), 7.f);
+}
+
+TEST_F(SchemaTest, BatchFeaturesThatChangeNothingAreSkipped) {
+  // Batch mode, features on every column. Those with no domain and missing
+  // kept missing change nothing and are not applied; one that replaces a
+  // missing value still is. With only no-op features, X is left as it is
+  // (it used to be copied and every cell re-read on every call).
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (bool with_active : {false, true}) {
+    SCOPED_TRACE(with_active);
+    ModelSchemaNode node;
+    for (int c = 0; c < 3; ++c) {
+      SchemaFeature f;
+      f.name = std::string(1, static_cast<char>('a' + c));
+      f.source = "X";
+      f.col = c;
+      if (with_active && c == 1) {
+        f.missing_policy = MissingPolicy::AsValue;
+        f.missing_replacement = 7.0;
+      }
+      node.features.push_back(f);
+    }
+    node.batch_mode = true;
+    node.batch_key = "X";
+    ValueStore vs(cs);
+    vs.put("X", f64_source(2, 3, {1.0, nan, 3.0, nan, 5.0, 6.0}));
+    const void* before = vs.get("X").raw_data();
+    ASSERT_TRUE(node.execute(vs, 2).ok());
+    const Tensor& x = vs.get("X");
+    ASSERT_EQ(x.dtype, omle::rt::DataType::Float64);
+    EXPECT_EQ(x.raw_data() == before, !with_active);  // untouched
+    EXPECT_DOUBLE_EQ(x.f64_at(0, 0), 1.0);
+    if (with_active)
+      EXPECT_DOUBLE_EQ(x.f64_at(0, 1), 7.0);
+    else
+      EXPECT_TRUE(std::isnan(x.f64_at(0, 1)));
+    EXPECT_TRUE(std::isnan(x.f64_at(1, 0)));  // a no-op feature: still NaN
+    EXPECT_DOUBLE_EQ(x.f64_at(1, 2), 6.0);
+  }
 }
 
 TEST_F(SchemaTest, NullStringIsMissing) {

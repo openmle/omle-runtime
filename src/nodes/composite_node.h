@@ -21,6 +21,9 @@ class CompositeNode final : public GraphNode {
   std::vector<Alias> output_aliases;
 
   omle::rt::Status execute(ValueStore& vs, int n_rows) const override;
+  void set_thread_pool(ThreadPool* pool) override {
+    for (auto& node : nodes) node->set_thread_pool(pool);
+  }
 };
 
 }  // namespace omle::rt::impl

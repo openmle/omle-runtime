@@ -27,7 +27,7 @@ OMLE paths benchmarked (same for both frameworks)
 
 Usage
 -----
-  python run_benchmark.py [--frameworks xgboost lgbm]
+  python run_benchmark.py [--frameworks xgboost lgbm rf linear]
                           [--tasks regression binary multiclass mnist adult]
                           [--sizes small medium large]
                           [--batch-sizes 1 10 100 1000 10000]
@@ -83,7 +83,19 @@ _RESULTS = _BENCH / "results"
 _ROOT    = _BENCH.parent
 _SIBLING = _ROOT.parent
 
-sys.path.insert(0, str(_ROOT / "python"))
+# The runtime under test: this repository's build when there is one for this
+# interpreter (`pip install ../python` writes its extension into ../python),
+# else the installed omle-runtime package. The source folder without a build
+# used to shadow an installed wheel and fail to import.
+def _local_runtime_built() -> bool:
+    import importlib.machinery
+    pkg = _ROOT / "python" / "omle_runtime"
+    return any((pkg / f"omle_ext{suffix}").exists()
+               for suffix in importlib.machinery.EXTENSION_SUFFIXES)
+
+
+if _local_runtime_built():
+    sys.path.insert(0, str(_ROOT / "python"))
 sys.path.insert(0, str(_SIBLING / "omle" / "src"))
 sys.path.insert(0, str(_SIBLING / "omle-convert" / "src"))
 
@@ -93,15 +105,34 @@ MODELS_DIR = _BENCH / "models"
 
 # ── Timing helpers ────────────────────────────────────────────────────────────
 
+# Seconds one measurement may take (warmup and timing each); set by --time-budget.
+TIME_BUDGET = 1.0
+MIN_REPS = 5
+
+
 def bench(fn: Callable, warmup: int, reps: int) -> tuple[float, float]:
-    """Return (min_us, median_us) over `reps` timed calls."""
-    for _ in range(warmup):
+    """Return (min_us, median_us) over up to `reps` timed calls.
+
+    Warmup and timing each stop early once TIME_BUDGET seconds have passed,
+    after at least MIN_REPS timed calls (and one warmup call). A fixed 20 + 200
+    calls made a large model's 10 000-row batch, at 100-400 ms a call, cost
+    over a minute per engine; a few calls of that length already give a
+    stable minimum. Small batches, microseconds a call, still run every rep.
+    """
+    t_end = time.perf_counter() + TIME_BUDGET
+    for i in range(warmup):
         fn()
+        if time.perf_counter() > t_end:
+            break
     times = []
+    t_end = time.perf_counter() + TIME_BUDGET
     for _ in range(reps):
         t0 = time.perf_counter()
         fn()
-        times.append((time.perf_counter() - t0) * 1e6)
+        t1 = time.perf_counter()
+        times.append((t1 - t0) * 1e6)
+        if len(times) >= MIN_REPS and t1 > t_end:
+            break
     times.sort()
     return times[0], times[len(times) // 2]
 
@@ -265,6 +296,25 @@ def bench_task(
         def _bp_fn(X):
             return _booster.inplace_predict(X)
 
+    elif framework in SKLEARN_FRAMEWORKS:
+        # scikit-learn has one native path, predict / predict_proba; the
+        # booster column repeats it rather than timing it twice.
+        pb_path    = Path(str(prefix) + f"_{framework}.omle")
+        pkl_path   = Path(str(prefix) + f"_{framework}.pkl")
+        onnx_path  = Path(str(prefix) + f"_{framework}.onnx")
+        sk_label   = "sklearn"
+        bp_label   = "(sklearn)"
+        native_file = pkl_path
+
+        if not pb_path.exists():
+            print(f"  MISSING: {pb_path} — run train_models.py --frameworks {framework} first")
+            return {}
+
+        native_sk = joblib.load(str(pkl_path))
+        if framework == "rf":
+            native_sk.set_params(n_jobs=n_threads)
+        _bp_fn = None
+
     else:  # lgbm
         import lightgbm as lgb
         pb_path    = Path(str(prefix) + "_lgb.omle")
@@ -357,7 +407,7 @@ def bench_task(
             return omle_session.predict(X_b)
 
         sk_mn, sk_me = bench(fn_sk, warmup, reps)
-        bp_mn, bp_me = bench(fn_bp, warmup, reps)
+        bp_mn, bp_me = bench(fn_bp, warmup, reps) if _bp_fn else (sk_mn, sk_me)
         ort_mn, ort_me = bench(fn_ort, warmup, reps) if ort_sess else (0.0, 0.0)
         st_mn, st_me = bench(fn_st, warmup, reps)
         se_mn, se_me = bench(fn_se, warmup, reps)
@@ -433,6 +483,12 @@ _ADULT_PIPE_CONFIGS = {
     "large":  (1000, 8),
 }
 
+# scikit-learn frameworks: random forest sizes, and the linear pipeline (small only).
+# linear runs before rf: its calls take microseconds, and run after the large
+# forests (up to 1 GB resident) they were slowed by up to 3x.
+SKLEARN_FRAMEWORKS = ("linear", "rf")
+_RF_SIZE_CONFIGS = {"small": (100, 8), "medium": (300, 12), "large": (500, 16)}
+
 _LGB_TASK_CONFIGS = {
     "regression":  {"small": (100, 4, 16),   "medium": (500, 6, 64),   "large": (1000, 8, 256)},
     "binary":      {"small": (100, 4, 16),   "medium": (500, 6, 64),   "large": (1000, 8, 256)},
@@ -466,7 +522,7 @@ def _make_ort_input_adult(df_b, num_cols: list, cat_cols: list, ort_input_names:
         ort_in[key] = df_b[c].values.astype(np.float32).reshape(-1, 1)
     for c in cat_cols:
         key = _sanitize(c) if _sanitize(c) in ort_input_names else c
-        ort_in[key] = df_b[c].astype(str).values.reshape(-1, 1)
+        ort_in[key] = df_b[c].astype(str).to_numpy(dtype=object).reshape(-1, 1)
     return ort_in
 
 
@@ -632,8 +688,14 @@ def bench_task_adult(
         def fn_sk():
             return native_pipe.predict_proba(df_b)
 
+        # Every engine starts from the same DataFrame, as a deployed model
+        # does: ORT's per-column arrays are built inside its timed call, as
+        # OMLE and scikit-learn convert the DataFrame inside theirs. The ORT
+        # timing used to take arrays prepared outside the call, which charged
+        # OMLE alone for the pandas conversion.
         def fn_ort():
-            return ort_sess.run(None, ort_in)
+            return ort_sess.run(None, _make_ort_input_adult(
+                df_b, num_cols, cat_cols, ort_input_names))
 
         def fn_st():
             return omle_model.predict_proba(df_b)
@@ -641,10 +703,27 @@ def bench_task_adult(
         def fn_se():
             return omle_session.predict_proba(df_b)
 
+        # Engine only: each engine on its inputs already prepared. OMLE has no
+        # public call for prepared columns; this is what Session.predict_proba
+        # runs after reading the DataFrame.
+        ort_prepared = ort_in
+        omle_cols = omle_session._build_col_data_fast(df_b)
+        omle_out = omle_model._prob_specs()[0].name
+
+        def fn_ort_prep():
+            return ort_sess.run(None, ort_prepared)
+
+        def fn_omle_prep():
+            omr._ext.session_run_registered(omle_session._ptr, omle_cols)
+            return omr._ext.tensor_read(
+                omr._ext.session_get_output(omle_session._ptr, omle_out))
+
         sk_mn,  sk_me  = bench(fn_sk, warmup, reps)
         ort_mn, ort_me = bench(fn_ort, warmup, reps) if ort_sess else (0.0, 0.0)
         st_mn,  st_me  = bench(fn_st, warmup, reps)
         se_mn,  se_me  = bench(fn_se, warmup, reps)
+        orp_mn, orp_me = bench(fn_ort_prep, warmup, reps) if ort_sess else (0.0, 0.0)
+        omp_mn, omp_me = bench(fn_omle_prep, warmup, reps)
 
         rss_before_inf = rss_mb()
         for _ in range(3):
@@ -658,6 +737,8 @@ def bench_task_adult(
             "ort_min_us":        ort_mn, "ort_med_us":     ort_me,
             "omle_st_min_us":    st_mn,  "omle_st_med_us": st_me,
             "omle_se_min_us":    se_mn,  "omle_se_med_us": se_me,
+            "ort_prep_min_us":   orp_mn, "ort_prep_med_us":  orp_me,
+            "omle_prep_min_us":  omp_mn, "omle_prep_med_us": omp_me,
             "rss_before_inf_mb": rss_before_inf,
             "rss_after_inf_mb":  rss_after_inf,
         })
@@ -696,6 +777,11 @@ def print_table(task: str, size: str, result: dict, framework: str) -> None:
     elif framework == "xgboost":
         n_est, depth = _XGB_TASK_CONFIGS.get(task, _XGB_TASK_CONFIGS["regression"])[size]
         model_desc = f"{n_est} trees, depth {depth}"
+    elif framework == "rf":
+        n_est, depth = _RF_SIZE_CONFIGS[size]
+        model_desc = f"RandomForest {n_est} trees, depth {depth}"
+    elif framework == "linear":
+        model_desc = "StandardScaler + " + ("Ridge" if task == "regression" else "LogisticRegression")
     else:
         n_est, depth, n_leaves = _LGB_TASK_CONFIGS.get(task, _LGB_TASK_CONFIGS["regression"])[size]
         model_desc = f"{n_est} trees, depth {depth}, {n_leaves} leaves"
@@ -712,6 +798,8 @@ def print_table(task: str, size: str, result: dict, framework: str) -> None:
             native_label = "pipe .pkl"
         elif framework == "xgboost":
             native_label = "xgb .json"
+        elif framework in SKLEARN_FRAMEWORKS:
+            native_label = "sklearn .pkl"
         else:
             native_label = "lgb .txt"
         print(f"  File sizes:")
@@ -764,6 +852,14 @@ def print_table(task: str, size: str, result: dict, framework: str) -> None:
             f"  {ort_s}  {omle_s}"
         )
 
+    if any("ort_prep_min_us" in r for r in rows):
+        print("\n  Engine only (inputs prepared outside the timed call):")
+        print(f"  {'Batch':>7}  │ {'ort-session':>12} │ {'omle-session':>12} │ {'OMLE vs ORT':>11}")
+        for r in rows:
+            o, m = r["ort_prep_min_us"], r["omle_prep_min_us"]
+            print(f"  {r['batch_size']:>7,}  │ {fmt_us(o):>12} │ {fmt_us(m):>12} │ "
+                  f"{(o / m if m > 0 else float('nan')):>10.2f}x")
+
 
 def save_csv(path: Path, all_results: dict) -> None:
     """Write a flat CSV with all results for further analysis."""
@@ -777,6 +873,7 @@ def save_csv(path: Path, all_results: dict) -> None:
             "ort_min_us", "ort_med_us",
             "omle_model_min_us", "omle_model_med_us",
             "omle_session_min_us", "omle_session_med_us",
+            "ort_prepared_min_us", "omle_prepared_min_us",
             "max_abs_err", "correctness_pass",
             "native_file_kb", "onnx_file_kb", "omle_file_kb",
             "rss_baseline_mb", "native_load_delta_mb",
@@ -798,6 +895,10 @@ def save_csv(path: Path, all_results: dict) -> None:
                     f"{r['ort_min_us']:.3f}",     f"{r['ort_med_us']:.3f}",
                     f"{r['omle_st_min_us']:.3f}",  f"{r['omle_st_med_us']:.3f}",
                     f"{r['omle_se_min_us']:.3f}",  f"{r['omle_se_med_us']:.3f}",
+                    # Engine-only timings: the adult pipeline's; on the numeric
+                    # tasks every engine's input is already prepared.
+                    f"{r.get('ort_prep_min_us', r['ort_min_us']):.3f}",
+                    f"{r.get('omle_prep_min_us', r['omle_se_min_us']):.3f}",
                     f"{max_abs:.6e}", "1" if ok else "0",
                     f"{fsz.get('native_kb', 0):.1f}",
                     f"{fsz.get('onnx_kb', 0):.1f}",
@@ -818,8 +919,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--frameworks",  nargs="+",
-                        choices=["xgboost", "lgbm"],
-                        default=["xgboost", "lgbm"])
+                        choices=["xgboost", "lgbm", *SKLEARN_FRAMEWORKS],
+                        default=["xgboost", "lgbm", *SKLEARN_FRAMEWORKS])
     parser.add_argument("--tasks",       nargs="+",
                         choices=["regression", "binary", "multiclass", "mnist", "adult"],
                         default=["regression", "binary", "multiclass", "mnist", "adult"])
@@ -839,13 +940,35 @@ def main() -> None:
                         help="OMLE rows-per-thread needed before it parallelises; "
                              "the runtime only splits a batch of at least "
                              "threads*this (default: 64)")
+    parser.add_argument("--time-budget", type=float, default=1.0,
+                        help="seconds each measurement's warmup and timing may "
+                             "take; stops early after at least 5 timed calls "
+                             "(default: 1.0)")
     parser.add_argument("--csv",     type=Path, default=None,
                         help="write results CSV to this path")
     args = parser.parse_args()
+    global TIME_BUDGET
+    TIME_BUDGET = args.time_budget
 
-    print("OMLE vs XGBoost/LightGBM latency benchmark")
-    print(f"frameworks={args.frameworks}  reps={args.reps}  warmup={args.warmup}  threads={args.threads}")
+    # The thread budget covers BLAS too: scikit-learn's linear models and
+    # StandardScaler run in numpy, which would otherwise use every core.
+    try:
+        from threadpoolctl import threadpool_limits
+        threadpool_limits(limits=args.threads)
+    except ImportError:
+        print("  [warning] threadpoolctl not found — numpy may use every core")
+
+    print("OMLE vs XGBoost / LightGBM / scikit-learn latency benchmark")
+    print(f"frameworks={args.frameworks}  reps={args.reps}  warmup={args.warmup}  "
+          f"time budget={args.time_budget}s  threads={args.threads}")
     print(f"batch sizes: {args.batch_sizes}")
+    try:
+        from importlib.metadata import version as _version
+        _rt_version = _version("omle-runtime")
+    except Exception:
+        _rt_version = "unknown"
+    print(f"omle_runtime: {Path(omr.__file__).parent} "
+          f"({'this repository' if _local_runtime_built() else 'installed'}, {_rt_version})")
 
     all_results = {}
 
@@ -867,11 +990,15 @@ def main() -> None:
             all_results[("pipeline", "adult", size)] = result
             print_table("adult", size, result, "pipeline")
 
-    # XGBoost/LightGBM tree tasks
+    # XGBoost, LightGBM and scikit-learn models on the numeric tasks
     tree_tasks = [t for t in args.tasks if t != "adult"]
     for framework in args.frameworks:
         for task in tree_tasks:
             for size in args.sizes:
+                # scikit-learn models skip MNIST; the linear pipeline has one size.
+                if framework in SKLEARN_FRAMEWORKS and (
+                        task == "mnist" or (framework == "linear" and size != "small")):
+                    continue
                 label = f"{framework}/{task}/{size}"
                 print(f"\n{'='*60}")
                 print(f"  {label}")

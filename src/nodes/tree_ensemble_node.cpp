@@ -513,6 +513,58 @@ template <typename T, bool UseLE>
   }
 }
 
+// Eight rows walked through one tree together, each step branch-free: a row
+// already at its leaf stays there (its feature index is clamped to 0 for the
+// read and the select keeps its node). The eight dependent-load chains then
+// overlap instead of running one after another, and a deep, uneven tree (a
+// random forest's) costs a misprediction per loop exit rather than per node.
+template <typename T, bool UseLE, int N = 8>
+inline void traverse_aos_x8(const AoSNode<T>* OMLE_RESTRICT nodes,
+                            const T* OMLE_RESTRICT rows, int n_feat,
+                            int* OMLE_RESTRICT out) noexcept {
+  int n[N] = {};
+  for (;;) {
+    bool any = false;
+    for (int k = 0; k < N; ++k) {
+      const AoSNode<T>& nd = nodes[n[k]];
+      const bool inner = nd.feature >= 0;
+      any |= inner;
+      const int f = inner ? nd.feature : 0;
+      const T v = rows[static_cast<std::size_t>(k) * n_feat + f];
+      const bool go_left = UseLE ? (v <= nd.threshold) : (v < nd.threshold);
+      const int next = go_left ? nd.left : nd.right;
+      n[k] = inner ? next : n[k];
+    }
+    if (!any) break;
+  }
+  for (int k = 0; k < N; ++k) out[k] = n[k];
+}
+
+// One row walked through eight trees together, branch-free as
+// traverse_aos_x8: for a row outside a full eight-row group (a batch of 1 to
+// 7, or a batch's tail), the eight trees' dependent-load chains overlap
+// instead of running one tree after another.
+template <typename T, bool UseLE>
+inline void traverse_trees_x8(const AoSNode<T>* const* OMLE_RESTRICT trees,
+                              const T* OMLE_RESTRICT row,
+                              int* OMLE_RESTRICT out) noexcept {
+  int n[8] = {};
+  for (;;) {
+    bool any = false;
+    for (int k = 0; k < 8; ++k) {
+      const AoSNode<T>& nd = trees[k][n[k]];
+      const bool inner = nd.feature >= 0;
+      any |= inner;
+      const T v = row[inner ? nd.feature : 0];
+      const bool go_left = UseLE ? (v <= nd.threshold) : (v < nd.threshold);
+      const int next = go_left ? nd.left : nd.right;
+      n[k] = inner ? next : n[k];
+    }
+    if (!any) break;
+  }
+  for (int k = 0; k < 8; ++k) out[k] = n[k];
+}
+
 // -----------------------------------------------------------------------
 // SIMD leaf accumulation — gather leaf_value[node_idx[i]] and add to scores.
 // -----------------------------------------------------------------------
@@ -685,6 +737,13 @@ template <typename T, bool UseLE>
   return n;
 }
 
+// One row through the whole flat forest, eight trees at a time (defined
+// below); the block kernels use it for rows outside a full group of eight.
+template <typename T, bool UseLE>
+static void traverse_forest_n1(
+    const typename TreeEnsembleModel<T>::FlatForestData& ff,
+    const T* OMLE_RESTRICT features, T* OMLE_RESTRICT output) noexcept;
+
 template <typename T, bool UseLE>
 static void traverse_block_flat(
     const typename TreeEnsembleModel<T>::FlatForestData& ff,
@@ -727,12 +786,12 @@ static void traverse_block_flat(
       }
       for (int k = 0; k < 8; ++k) scores[i + k] += nodes[c[k]].threshold;
     }
-    for (; i < block_n; ++i) {
-      const T* row = features + static_cast<std::size_t>(i) * n_features;
-      scores[i] +=
-          nodes[traverse_aos_flat<T, UseLE>(nodes, root, row)].threshold;
-    }
   }
+  // Rows outside a full group of eight: one row through eight trees at a
+  // time, rather than through each tree on its own. Same order of the sum.
+  for (int i = (block_n / 8) * 8; i < block_n; ++i)
+    traverse_forest_n1<T, UseLE>(
+        ff, features + static_cast<std::size_t>(i) * n_features, scores + i);
 }
 
 // traverse_block_flat_grouped — as traverse_block_flat, but for grouped
@@ -780,12 +839,13 @@ static void traverse_block_flat_grouped(
         scores[static_cast<std::size_t>(i + k) * n_out + ci] +=
             nodes[c[k]].threshold;
     }
-    for (; i < block_n; ++i) {
-      const T* row = features + static_cast<std::size_t>(i) * n_features;
-      scores[static_cast<std::size_t>(i) * n_out + ci] +=
-          nodes[traverse_aos_flat<T, UseLE>(nodes, root, row)].threshold;
-    }
   }
+  // Rows outside a full group of eight: one row through eight trees at a
+  // time (each tree adds into its class), as on the single-output kernel.
+  for (int i = (block_n / 8) * 8; i < block_n; ++i)
+    traverse_forest_n1<T, UseLE>(
+        ff, features + static_cast<std::size_t>(i) * n_features,
+        scores + static_cast<std::size_t>(i) * n_out);
 }
 
 // -----------------------------------------------------------------------
@@ -1084,6 +1144,38 @@ static int compute_block_size(int n_feat, int elem_size) noexcept {
 // Minimum number of trees before paying thread pool overhead is worthwhile.
 static constexpr int kTreeParallelThreshold = 200;
 
+// Rows per block when the forest itself does not fit in cache. Blocks are
+// normally sized to keep their rows in L1 while every tree runs over them,
+// which suits a forest that stays cached. A forest of several MB -- a deep
+// random forest, 20-100 MB -- is reloaded from memory for every block that
+// way: 128-row blocks made a 500-tree, depth-16 forest 4x slower than taking
+// rows in L2-sized blocks, so that each tree serves thousands of rows per
+// load.
+static constexpr std::size_t kForestCachedBytes = 2u << 20;  // 2 MB
+
+static int forest_block_size(std::size_t forest_bytes, int n_feat,
+                             int elem_size, int n_samples) noexcept {
+  const int l1 = compute_block_size(n_feat, elem_size);
+  if (forest_bytes <= kForestCachedBytes) return l1;
+  constexpr std::size_t kL2Rows = 4u << 20;  // 4 MB of rows
+  const std::size_t row_bytes =
+      static_cast<std::size_t>(std::max(n_feat, 1)) * elem_size;
+  const int rows = static_cast<int>(std::min<std::size_t>(
+      kL2Rows / row_bytes, static_cast<std::size_t>(std::max(n_samples, 1))));
+  return std::max(l1, rows);
+}
+
+template <typename T>
+static std::size_t forest_node_bytes(const TreeEnsembleModel<T>& model) {
+  if (model.flat_forest.valid)
+    return model.flat_forest.all_nodes.size() * sizeof(AoSNode<T>);
+  std::size_t b = 0;
+  for (const auto& tr : model.trees)
+    b += static_cast<std::size_t>(tr.n_nodes) * sizeof(AoSNode<T>) +
+         tr.leaf_vector.size() * sizeof(T);
+  return b;
+}
+
 // -----------------------------------------------------------------------
 // ILP-across-trees: process W=8 trees simultaneously for n_samples==1.
 //
@@ -1290,8 +1382,13 @@ static void predict_impl(const TreeEnsembleModel<T>& model,
       traverse_batch_accum(tree, features, n_samples, n_feat, scores_buf, cidx);
   };
 
-  // Fast path: single-output SUM with no per-tree weights (regression/binary).
-  if (!multi_output && !has_groups && model.aggregation == Aggregation::Sum &&
+  // Fast path: single-output SUM, or AVERAGE (a random forest regressor),
+  // with no per-tree weights. AVERAGE is the sum scaled by 1/n_trees at the
+  // end; it used to be left to the general path, which walks each tree level
+  // by level across the whole batch.
+  if (!multi_output && !has_groups &&
+      (model.aggregation == Aggregation::Sum ||
+       model.aggregation == Aggregation::Average) &&
       !has_weights) {
     if (n_samples == 1) {
       // Thread-parallel tree scoring when pool is wired up and the model
@@ -1315,6 +1412,7 @@ static void predict_impl(const TreeEnsembleModel<T>& model,
         });
         for (int tid = 0; tid < np; ++tid)
           output[0] += partial[static_cast<std::size_t>(tid) * kPad];
+        apply_aggregation_scale(output, 1, 1, model);
         apply_post_transform(output, 1, 1, model.post_transform);
         return;
       }
@@ -1325,6 +1423,7 @@ static void predict_impl(const TreeEnsembleModel<T>& model,
           traverse_forest_n1<T, true>(model.flat_forest, features, output);
         else
           traverse_forest_n1<T, false>(model.flat_forest, features, output);
+        apply_aggregation_scale(output, 1, 1, model);
         apply_post_transform(output, 1, 1, model.post_transform);
         return;
       }
@@ -1333,6 +1432,7 @@ static void predict_impl(const TreeEnsembleModel<T>& model,
         output[0] += tree.leaf_value[traverse_single(tree, features, has_nan,
                                                      vs, n_feat)];
       }
+      apply_aggregation_scale(output, 1, 1, model);
       apply_post_transform(output, 1, 1, model.post_transform);
       return;
     }
@@ -1356,7 +1456,8 @@ static void predict_impl(const TreeEnsembleModel<T>& model,
     }
 
     if (all_lt || all_le) {
-      const int BLOCK = compute_block_size(n_feat, static_cast<int>(sizeof(T)));
+      const int BLOCK = forest_block_size(
+          model.forest_bytes, n_feat, static_cast<int>(sizeof(T)), n_samples);
       // Prefer the AoS flat forest when it exists: same traversal as the SoA
       // block path but one cache line per node instead of up to four. NaN
       // inputs still need the SoA path, which carries the default-child logic.
@@ -1384,6 +1485,7 @@ static void predict_impl(const TreeEnsembleModel<T>& model,
       for (int t = 0; t < model.n_trees; ++t)
         dispatch_batch(model.trees[t], output, 0);
     }
+    apply_aggregation_scale(output, n_samples, n_out, model);
     apply_post_transform(output, n_samples, n_out, model.post_transform);
     return;
   }
@@ -1490,6 +1592,105 @@ static void predict_impl(const TreeEnsembleModel<T>& model,
     }
   }
 
+  // Vector-leaf forests (scikit-learn's random forest classifiers and
+  // multi-target regressors): every tree's leaves hold all n_out values, so
+  // each tree is walked once per row and its leaf vector added in. Rows are
+  // taken in L1-sized blocks, as on the scalar paths. The general path below
+  // used to walk every vector-leaf tree once per output -- twice per row for
+  // a binary forest, ten times for a ten-class one.
+  if (multi_output && !has_groups &&
+      (model.aggregation == Aggregation::Sum ||
+       model.aggregation == Aggregation::Average ||
+       model.aggregation == Aggregation::WeightedAvg)) {
+    bool all_lt = true, all_le = true;
+    for (const auto& tr : model.trees) {
+      if (!tr.all_less_than) all_lt = false;
+      if (!tr.all_less_equal) all_le = false;
+      // The walk below sends a NaN right (it fails the comparison), so with
+      // NaN in the batch every tree must send missing values right.
+      if (tr.leaf_width != n_out || tr.has_complex || tr.aos_nodes.empty() ||
+          (has_nan && !tr.default_right)) {
+        all_lt = all_le = false;
+        break;
+      }
+      if (!all_lt && !all_le) break;
+    }
+    if (all_lt || all_le) {
+      const int BLOCK = forest_block_size(
+          model.forest_bytes, n_feat, static_cast<int>(sizeof(T)), n_samples);
+      for (int b = 0; b < n_samples; b += BLOCK) {
+        const int bn = std::min(BLOCK, n_samples - b);
+        const T* feat_b = features + static_cast<std::size_t>(b) * n_feat;
+        T* out_b = output + static_cast<std::size_t>(b) * n_out;
+        // Rows outside a full group of eight go tree-wise instead: one row
+        // through eight trees at a time.
+        const int grouped = (bn / 8) * 8;
+        for (int i = grouped; i < bn; ++i) {
+          const T* row = feat_b + static_cast<std::size_t>(i) * n_feat;
+          T* dst = out_b + static_cast<std::size_t>(i) * n_out;
+          int t = 0;
+          for (; t + 8 <= model.n_trees; t += 8) {
+            const AoSNode<T>* an8[8];
+            int leaf8[8];
+            for (int k = 0; k < 8; ++k)
+              an8[k] = model.trees[t + k].aos_nodes.data();
+            if (all_le)
+              traverse_trees_x8<T, true>(an8, row, leaf8);
+            else
+              traverse_trees_x8<T, false>(an8, row, leaf8);
+            for (int k = 0; k < 8; ++k) {
+              const FlatTree<T>& tr = model.trees[t + k];
+              const T w = has_weights ? model.tree_weights[t + k] : T(1);
+              const T* leaf =
+                  tr.leaf_vector.data() + tr.leaf_vector_index[leaf8[k]];
+              for (int c = 0; c < n_out; ++c)
+                dst[c] += has_weights ? leaf[c] * w : leaf[c];
+            }
+          }
+          for (; t < model.n_trees; ++t) {
+            const FlatTree<T>& tr = model.trees[t];
+            const T w = has_weights ? model.tree_weights[t] : T(1);
+            const int node =
+                all_le ? traverse_aos_nonan_le(tr.aos_nodes.data(), row)
+                       : traverse_aos_nonan(tr.aos_nodes.data(), row);
+            const T* leaf = tr.leaf_vector.data() + tr.leaf_vector_index[node];
+            for (int c = 0; c < n_out; ++c)
+              dst[c] += has_weights ? leaf[c] * w : leaf[c];
+          }
+        }
+        for (int t = 0; t < model.n_trees; ++t) {
+          const FlatTree<T>& tr = model.trees[t];
+          const T w = has_weights ? model.tree_weights[t] : T(1);
+          const AoSNode<T>* an = tr.aos_nodes.data();
+          const int32_t* vidx = tr.leaf_vector_index.data();
+          const T* lv = tr.leaf_vector.data();
+          auto add = [&](int i, int node) {
+            const T* leaf = lv + vidx[node];
+            T* dst = out_b + static_cast<std::size_t>(i) * n_out;
+            if (has_weights)
+              for (int c = 0; c < n_out; ++c) dst[c] += leaf[c] * w;
+            else
+              for (int c = 0; c < n_out; ++c) dst[c] += leaf[c];
+          };
+          int i = 0;
+          for (; i + 8 <= bn; i += 8) {
+            int leaf8[8];
+            const T* rows = feat_b + static_cast<std::size_t>(i) * n_feat;
+            if (all_le)
+              traverse_aos_x8<T, true>(an, rows, n_feat, leaf8);
+            else
+              traverse_aos_x8<T, false>(an, rows, n_feat, leaf8);
+            for (int k = 0; k < 8; ++k) add(i + k, leaf8[k]);
+          }
+          (void)i;  // rows from `grouped` on were done tree-wise above
+        }
+      }
+      apply_aggregation_scale(output, n_samples, n_out, model);
+      apply_post_transform(output, n_samples, n_out, model.post_transform);
+      return;
+    }
+  }
+
   // General path: multi-output / grouped / weighted.
   for (int t = 0; t < model.n_trees; ++t) {
     const FlatTree<T>& tree = model.trees[t];
@@ -1499,8 +1700,10 @@ static void predict_impl(const TreeEnsembleModel<T>& model,
             ? model.tree_group[t]
             : 0;
 
-    if (tree.leaf_width > 1) {
-      // Vector-leaf tree: single traversal per class, scatter all outputs.
+    if (tree.leaf_width > 1 && tree.has_complex) {
+      // A vector-leaf tree with complex predicates: walked once per output,
+      // through the complex-predicate batch path. A plain one is walked once
+      // and scatters its whole leaf vector (the branch below).
       for (int c = 0; c < tree.leaf_width; ++c) {
         tree_scores.assign(n_samples, T(0));
         dispatch_batch(tree, tree_scores.data(), c);
@@ -1520,7 +1723,7 @@ static void predict_impl(const TreeEnsembleModel<T>& model,
           }
         }
       }
-    } else if (tree.leaf_width == 1) {
+    } else if (tree.leaf_width <= 1) {
       tree_scores.assign(n_samples, T(0));
       dispatch_batch(tree, tree_scores.data(), class_idx);
 
@@ -1668,6 +1871,7 @@ static void finalize_model(TreeEnsembleModel<T>& model) {
       tree.uniform_depth = detect_uniform_depth(tree);
   }
   build_flat_forest(model);
+  model.forest_bytes = forest_node_bytes(model);
 }
 
 // -----------------------------------------------------------------------
@@ -1699,18 +1903,23 @@ TreeEnsembleNode::~TreeEnsembleNode() = default;
 
 omle::rt::Status TreeEnsembleNode::execute(ValueStore& vs, int n_rows) const {
   const omle::rt::DataType dt = impl_->dtype();
-  auto features = gather_slots(vs, in_names, n_rows, dt);
-  const int nf = features.n_cols;
-  const int no = impl_->n_outputs();
-
+  const SlotsRef features_ref(vs, in_names, n_rows, dt);
   const bool f64 = (dt == omle::rt::DataType::Float64);
+  // Rounding to float32 changes the input, so it works on a copy; otherwise
+  // the input is read where it is.
+  Tensor rounded;
   if (f64 && round_features_f32_) {
+    rounded = features_ref.get();
     // NaN survives the round trip, so missing values still route by
     // default_child.
-    double* p = data_w<double>(features);
-    for (std::size_t i = 0, n = features.numel(); i < n; ++i)
+    double* p = data_w<double>(rounded);
+    for (std::size_t i = 0, n = rounded.numel(); i < n; ++i)
       p[i] = static_cast<double>(static_cast<float>(p[i]));
   }
+  const Tensor& features =
+      (f64 && round_features_f32_) ? rounded : features_ref.get();
+  const int nf = features.n_cols;
+  const int no = impl_->n_outputs();
   omle::rt::Tensor scores = omle::rt::Tensor::dense(dt, n_rows, no);
   with_width(f64, [&](auto tag) {
     using T = decltype(tag);

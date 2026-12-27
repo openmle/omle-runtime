@@ -809,3 +809,113 @@ def test_float32_model_computes_in_float32_whatever_the_array():
     m = _centering_model(DataType.FLOAT32)
     for arr in (np.array([[1.0]], np.float32), np.array([[1.0]], np.float64)):
         assert np.asarray(m.predict(arr), float).ravel()[0] == 1.0   # 1 - 1e-9 rounds to 1
+
+
+def _session_mixed_model():
+    """Inputs s (STRING) and x (FLOAT64), one per column; the probability
+    output is [code(s), x], code mapping "a" -> 1, "b" -> 2 (null -> NaN)."""
+    from omle.ir.enums import DataType, OutputRole
+    from omle.ir.interface import InputSpec, OutputSpec
+    from omle.ir.model import OMLEModel
+    from omle.ir.node import Node, NodeInput, NodeOutput
+    from omle.ir.tensor import Tensor as IRTensor
+    from omle.ir.types import NameRef, TensorType
+    from omle.proto.convert import ir_to_bytes
+    import omle
+
+    codes = Node(domain="omle.feature", op="MapValues",
+                 inputs=[NodeInput(name=NameRef("s"))], outputs=[NodeOutput(name="code")],
+                 attributes=[
+                     omle.Attribute(name="keys", tensor=IRTensor(
+                         type=TensorType(dtype=DataType.STRING, shape=[2]), string_data=["a", "b"])),
+                     omle.Attribute(name="values", tensor=IRTensor(
+                         type=TensorType(dtype=DataType.FLOAT64, shape=[2]), float64_data=[1.0, 2.0])),
+                 ])
+    both = Node(domain="omle.core", op="Concat",
+                inputs=[NodeInput(name=NameRef("code")), NodeInput(name=NameRef("x"))],
+                outputs=[NodeOutput(name="target_prob")])
+    model = OMLEModel(
+        inputs=[InputSpec(name="s", type=TensorType(dtype=DataType.STRING, shape=[-1])),
+                InputSpec(name="x", type=TensorType(dtype=DataType.FLOAT64, shape=[-1]))],
+        outputs=[OutputSpec(name="target_prob", role=OutputRole.PROBABILITY,
+                            type=TensorType(dtype=DataType.FLOAT64, shape=[-1, 2]))],
+        nodes=[codes, both])
+    return omr.load_bytes(ir_to_bytes(model))
+
+
+@pytest.mark.parametrize("string_dtype", ["object", "str"])
+def test_session_dataframe_columns_match_model(string_dtype):
+    """Session.predict_proba on a mixed DataFrame scores every row as
+    Model.predict_proba does. Its registered-column fast path registered
+    string columns under the float64 code, so their pointers were read as
+    doubles; with pandas 3's Arrow strings it also read each string column's
+    first value for every row; and a value null in one call stayed null in
+    the next of the same size. It also looked for an output named "y_prob"."""
+    pd = pytest.importorskip("pandas")
+    m = _session_mixed_model()
+    s = m.create_session()
+    assert s._col_fast_path and s._use_registered
+    df = pd.DataFrame({"s": pd.Series(["b", "a", "b", "a"], dtype=string_dtype),
+                       "x": np.array([0.1, 0.2, 0.3, 0.4])})
+    want = np.array([[2.0, 0.1], [1.0, 0.2], [2.0, 0.3], [1.0, 0.4]])
+    np.testing.assert_allclose(np.asarray(m.predict_proba(df)), want)
+    np.testing.assert_allclose(s.predict_proba(df), want, rtol=1e-6)
+    with_null = df.astype({"s": object})
+    with_null.loc[1, "s"] = None
+    assert np.isnan(s.predict_proba(with_null)[1, 0])
+    np.testing.assert_allclose(s.predict_proba(df), want, rtol=1e-6)  # same size again
+
+
+def _label_model(in_dtype, out_dtype):
+    """One input x ([N]); prediction = MapValues(x) at out_dtype, PREDICTION role."""
+    from omle.ir.enums import DataType as D, OutputRole
+    from omle.ir.interface import InputSpec, OutputSpec
+    from omle.ir.model import OMLEModel
+    from omle.ir.node import Node, NodeInput, NodeOutput
+    from omle.ir.tensor import Tensor as IRTensor
+    from omle.ir.types import NameRef, TensorType
+    from omle.proto.convert import ir_to_bytes
+    import omle
+
+    vals = {"INT64": dict(int64_data=[7, 1 << 40]), "FLOAT64": dict(float64_data=[0.1, 1 + 1e-12]),
+            "FLOAT32": dict(float32_data=[0.25, 0.5])}[out_dtype]
+    node = Node(domain="omle.feature", op="MapValues",
+                inputs=[NodeInput(name=NameRef("x"))], outputs=[NodeOutput(name="label")],
+                attributes=[
+                    omle.Attribute(name="keys", tensor=IRTensor(
+                        type=TensorType(dtype=D.FLOAT64, shape=[2]), float64_data=[0.0, 1.0])),
+                    omle.Attribute(name="values", tensor=IRTensor(
+                        type=TensorType(dtype=getattr(D, out_dtype), shape=[2]), **vals)),
+                    *([omle.Attribute(name="output_dtype", s=out_dtype)] if out_dtype != "FLOAT64" else []),
+                ])
+    model = OMLEModel(
+        inputs=[InputSpec(name="x", type=TensorType(dtype=getattr(D, in_dtype), shape=[-1, 1]))],
+        outputs=[OutputSpec(name="label", role=OutputRole.PREDICTION,
+                            type=TensorType(dtype=getattr(D, out_dtype), shape=[-1]))],
+        nodes=[node])
+    return omr.load_bytes(ir_to_bytes(model))
+
+
+@pytest.mark.parametrize("in_dtype,out_dtype", [("FLOAT32", "INT64"), ("FLOAT64", "FLOAT64"),
+                                                ("FLOAT32", "FLOAT32")])
+def test_session_predict_matches_model(in_dtype, out_dtype):
+    """Session.predict returns what Model.predict does, at the output's dtype.
+    Its fast path bound a float32 input and wrote a float32 output for every
+    one-input model: an INT64 output (a classifier's labels) came back as
+    garbage, a FLOAT64 one rounded. It also returned its reused buffer, so a
+    second call of the same size overwrote the first call's result."""
+    m = _label_model(in_dtype, out_dtype)
+    s = m.create_session()
+    x0 = np.array([[0.0], [1.0], [0.0]])
+    x1 = np.array([[1.0], [1.0], [1.0]])
+    want0, want1 = m.predict(x0), m.predict(x1)
+    got0 = s.predict(x0)
+    got1 = s.predict(x1)
+    assert got0.dtype == want0.dtype and got0.shape == want0.shape == (3,)
+    np.testing.assert_array_equal(got0, want0)
+    np.testing.assert_array_equal(got1, want1)
+    if out_dtype == "INT64":
+        assert got0.tolist() == [7, 1 << 40, 7]
+    if out_dtype == "FLOAT64":
+        assert got1[0] == 1 + 1e-12
+    assert s._fast_path  # every numeric prediction output takes it, at its own dtype

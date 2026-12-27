@@ -263,8 +263,9 @@ AnomalyDetectionNode::~AnomalyDetectionNode() = default;
 
 omle::rt::Status AnomalyDetectionNode::execute(ValueStore& vs,
                                                int n_rows) const {
-  Tensor features =
-      gather_slots(vs, in_names, n_rows, omle::rt::DataType::Float64);
+  const SlotsRef features_ref(vs, in_names, n_rows,
+                              omle::rt::DataType::Float64);
+  const Tensor& features = features_ref.get();
   const double* xp = features.f64_ptr();
   const int nf = features.n_cols;
   if (nf != impl_->n_features)

@@ -1,4 +1,5 @@
 #include <clocale>
+#include <cmath>
 
 #include "op_test_fixture.h"
 
@@ -251,6 +252,46 @@ TEST_F(OpTest, WeightedMajorityVote) {
          {{"weights", afloats({10.0, 1.0, 1.0})}});
   // weight of class 1 = 10, class 2 = 2 → class 1 wins
   EXPECT_FLOAT_EQ(vs.get("y").at(0, 0), 1.0f);
+}
+
+// SAMMEVote reads the registry's classes: votes count at a label's position
+// in classes, and the prediction is the label.
+TEST_F(OpTest, SAMMEVoteReadsClasses) {
+  auto vs = make_vs();
+  vs.put("v0", Tf(1, 1, {7.0f}));
+  vs.put("v1", Tf(1, 1, {3.0f}));
+  vs.put("cls", Tf(2, 1, {3.0f, 7.0f}));
+  // n_classes = 3 is ignored: classes gives K = 2.
+  exec_n(vs, 1, "omle.core", "SAMMEVote", {"v0", "v1"}, {"y", "p"},
+         {{"weights", afloats({3.0, 1.0})},
+          {"classes", atensor("cls")},
+          {"n_classes", ai(3)}});
+  // decision: label 7 gets 3/4 - 1/4 = 0.5, label 3 gets -0.5.
+  const float p7 = static_cast<float>(1.0 / (1.0 + std::exp(-1.0)));
+  EXPECT_EQ(vs.get("p").n_cols, 2);
+  EXPECT_NEAR(vs.get("p").at(0, 0), 1.0f - p7, 1e-6f);
+  EXPECT_NEAR(vs.get("p").at(0, 1), p7, 1e-6f);
+  EXPECT_FLOAT_EQ(vs.get("y").at(0, 0), 7.0f);
+}
+
+// Without classes, n_classes gives labels 0 .. K-1, as before; with classes
+// [0, 1, 2] the result is the same.
+TEST_F(OpTest, SAMMEVoteClassesMatchNClasses) {
+  auto vs = make_vs();
+  vs.put("v0", Tf(3, 1, {0.0f, 2.0f, 1.0f}));
+  vs.put("v1", Tf(3, 1, {2.0f, 2.0f, 1.0f}));
+  vs.put("cls", Tf(3, 1, {0.0f, 1.0f, 2.0f}));
+  exec_n(vs, 3, "omle.core", "SAMMEVote", {"v0", "v1"}, {"ya", "pa"},
+         {{"weights", afloats({2.0, 1.0})}, {"n_classes", ai(3)}});
+  exec_n(vs, 3, "omle.core", "SAMMEVote", {"v0", "v1"}, {"yb", "pb"},
+         {{"weights", afloats({2.0, 1.0})}, {"classes", atensor("cls")}});
+  for (int r = 0; r < 3; ++r) {
+    EXPECT_FLOAT_EQ(vs.get("ya").at(r, 0), vs.get("yb").at(r, 0));
+    for (int c = 0; c < 3; ++c)
+      EXPECT_FLOAT_EQ(vs.get("pa").at(r, c), vs.get("pb").at(r, c));
+  }
+  EXPECT_FLOAT_EQ(vs.get("yb").at(0, 0), 0.0f);
+  EXPECT_FLOAT_EQ(vs.get("yb").at(1, 0), 2.0f);
 }
 
 TEST_F(OpTest, SoftVote) {

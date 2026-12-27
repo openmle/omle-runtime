@@ -767,11 +767,24 @@ class Session:
         self._init_col_fast_path()
 
     def _init_fast_path(self) -> None:
-        """Cache names and pre-allocate output buffers for the single-call C fast path."""
+        """Cache names and pre-allocate output buffers for the single-call C fast path.
+
+        The C call takes the input at its own width (float32 or float64) and
+        fills an output buffer of the prediction's dtype. It used to bind a
+        float32 input and write float32 for every one-input model: a float64
+        input was narrowed on the way in, every output came back as float32,
+        and an INT64 output (a classifier's labels) as garbage.
+        """
+        self._fast_path = False
         if self._model._is_per_feature() or not self._model._inputs or not self._model._outputs:
-            self._fast_path = False
             return
-        spec  = self._model._outputs[0]
+        preds = self._model._pred_specs()
+        np_out = {DataType.Float32: np.float32, DataType.Float64: np.float64,
+                  DataType.Int64: np.int64, DataType.Int32: np.int32}
+        if len(self._model._inputs) != 1 or len(preds) != 1 or preds[0].dtype not in np_out:
+            return
+        self._out_np_dtype = np_out[preds[0].dtype]
+        spec  = preds[0]
         shape = spec.shape
         if len(shape) >= 2 and shape[-1] > 0:
             n_out = int(shape[-1])
@@ -785,6 +798,23 @@ class Session:
         self._out_name_b = (spec.name or "output").encode()
         self._out_buf: Dict[int, np.ndarray] = {}
         self._fast_path  = True
+        self._n_in_cols  = self._model.n_features_in_
+        # predict_proba's one probability output, when it has a numeric dtype.
+        self._prob_fast = None
+        probs = self._model._prob_specs()
+        pshape = probs[0].shape if len(probs) == 1 else []
+        if len(probs) == 1 and probs[0].dtype in np_out and len(pshape) == 2 and pshape[-1] > 0:
+            self._prob_fast = ((probs[0].name or "output").encode(), int(pshape[-1]),
+                               np_out[probs[0].dtype])
+
+    def _plain_array(self, X) -> bool:
+        """X is a C-contiguous float32/float64 matrix of the model's width,
+        which goes straight to the C call: the general input handling (pandas,
+        column alignment, coercion) cost about 1 us a call, most of a one-row
+        prediction on a small model."""
+        return (type(X) is np.ndarray and X.ndim == 2
+                and (X.dtype == np.float32 or X.dtype == np.float64)
+                and X.flags.c_contiguous and X.shape[1] == self._n_in_cols)
 
     def _init_col_fast_path(self) -> None:
         """Cache column layout for per-feature mixed-type models (e.g. adult pipeline).
@@ -796,8 +826,9 @@ class Session:
         self._col_fast_path = False
         if not self._model._is_per_feature() or not self._model._inputs or not self._model._outputs:
             return
-        # Find the y_prob output (matching predict_proba logic)
-        prob_outs = [s for s in self._model._outputs if s.name == "y_prob"] or list(self._model._outputs)
+        # The probability output, as Model.predict_proba picks it (by role:
+        # 0.6 names it <target>_prob, so matching "y_prob" missed it).
+        prob_outs = self._model._prob_specs()
         if len(prob_outs) != 1:
             return
         out_spec = prob_outs[0]
@@ -808,13 +839,26 @@ class Session:
             n_out = 1
         else:
             return
+        # The f32 call converts its output to float32; any other output is
+        # read from the session at its own dtype after the same run.
+        self._col_out_f32: bool = out_spec.dtype == DataType.Float32
+        self._col_out_name: str = out_spec.name or "output"
         self._col_str_mask: List[bool] = [s.dtype == DataType.String for s in self._model._inputs]
         self._col_names_list: List[str] = [s.name for s in self._model._inputs]
         self._col_out_name_b: bytes = (out_spec.name or "output").encode()
         self._col_n_out_cols: int = n_out
         self._col_out_buf: Dict[int, np.ndarray] = {}
-        # Pre-register column schema in C++ session (eliminates per-call name building)
-        col_types = [1 if is_str else 0 for is_str in self._col_str_mask]
+        # Each column at its input's width: float64 inputs as float64, other
+        # numeric ones as float32, matching what _build_col_data_fast passes.
+        self._col_np_dtype: List[Optional[type]] = [
+            None if is_str else (np.float64 if s.dtype == DataType.Float64 else np.float32)
+            for is_str, s in zip(self._col_str_mask, self._model._inputs)]
+        # Pre-register column schema in C++ session (eliminates per-call name
+        # building), in the C API's OMLE_COL_* codes: 0 float32, 1 float64,
+        # 2 string. Strings used to be registered as 1, so their pointer
+        # arrays were read as doubles and every string input was garbage.
+        col_types = [2 if is_str else (1 if dt is np.float64 else 0)
+                     for is_str, dt in zip(self._col_str_mask, self._col_np_dtype)]
         out_name = out_spec.name or "output"
         try:
             _ext.session_register_columns(self._ptr, self._col_names_list, col_types, out_name)
@@ -861,19 +905,54 @@ class Session:
         if col_positions is not None:
             try:
                 block_vals = [b.values for b in df._mgr.blocks]
-                return [block_vals[bi][pos] for bi, pos in col_positions]
+                out = []
+                for i, (bi, pos) in enumerate(col_positions):
+                    v = block_vals[bi]
+                    is_str = self._col_str_mask[i]
+                    if isinstance(v, np.ndarray) and v.ndim == 2:
+                        # A numpy block holds its columns as rows of a 2-D array.
+                        col = v[pos]
+                        out.append(col if is_str and col.dtype == object else
+                                   np.ascontiguousarray(col, dtype=object if is_str
+                                                        else self._col_np_dtype[i]))
+                    elif not isinstance(v, np.ndarray) and getattr(v, "ndim", 1) == 1:
+                        # An extension block (pandas 3's Arrow-backed strings,
+                        # nullable dtypes) is 1-D, one column: read the array
+                        # itself. Going through df[name] built a Series per
+                        # column, 5 us each, most of a one-row call. (Indexing
+                        # it with [pos] gave its first value: every row was
+                        # scored with the first row's strings.)
+                        out.append(v.to_numpy(dtype=object) if is_str else
+                                   np.ascontiguousarray(
+                                       v.to_numpy(dtype=self._col_np_dtype[i], na_value=np.nan)))
+                    else:
+                        out.append(self._column(df, self._col_names_list[i], i))
+                return out
             except Exception:
                 pass
-        return [df[col].values for col in self._col_names_list]
+        return [self._column(df, c, i) for i, c in enumerate(self._col_names_list)]
+
+    def _column(self, df, name: str, i: int):
+        """One input column as the extension reads it: an object array of
+        str (None for missing) for a string input, else a numpy array."""
+        s = df[name]
+        if self._col_str_mask[i]:
+            return s.to_numpy(dtype=object)
+        return np.ascontiguousarray(s.to_numpy(), dtype=self._col_np_dtype[i])
 
     def _fast_predict(self, arr: np.ndarray) -> np.ndarray:
         """Single-call predict: zero-copy input view, direct-write output buffer."""
         n = arr.shape[0]
         if n not in self._out_buf:
-            self._out_buf[n] = np.empty((n, self._n_out_cols), dtype=np.float32)
+            self._out_buf[n] = np.empty((n, self._n_out_cols), dtype=self._out_np_dtype)
         out = self._out_buf[n]
-        _ext.session_predict_f32(self._ptr, self._in_name_b, arr, self._out_name_b, out)
-        return out
+        if arr.dtype not in (np.float32, np.float64):
+            arr = arr.astype(np.float32)
+        _ext.session_predict_into(self._ptr, self._in_name_b, np.ascontiguousarray(arr),
+                                  self._out_name_b, out)
+        # A copy: the buffer is reused by the next call of the same size, which
+        # used to overwrite the array an earlier call had returned.
+        return out.copy()
 
     def __del__(self) -> None:
         if getattr(self, "_ptr", None):
@@ -900,6 +979,10 @@ class Session:
             Shape ``(n_samples,)`` for single-output, ``(n_samples, n_outputs)``
             for multi-output.
         """
+        if self._fast_path and self._plain_array(X):
+            out = np.empty((X.shape[0], self._n_out_cols), dtype=self._out_np_dtype)
+            _ext.session_predict_into(self._ptr, self._in_name_b, X, self._out_name_b, out)
+            return out[:, 0] if self._n_out_cols == 1 else out
         try:
             import pandas as pd
             if isinstance(X, pd.DataFrame) and _df_has_strings(X):
@@ -910,26 +993,35 @@ class Session:
                 cols = [_ext.tensor_read(_ext.session_get_output(self._ptr, s.name))
                         for s in pred_specs]
                 result = np.concatenate(cols, axis=1) if len(cols) > 1 else cols[0]
-                return _maybe_squeeze(result, True, self._model.num_outputs)
+                return _maybe_squeeze(result, True, 1)
         except ImportError:
             pass
         arr = _coerce(_align_frame(X, self._model._inputs), self._model.n_features_in_)
         if self._fast_path:
-            return _maybe_squeeze(self._fast_predict(arr), True, self._model.num_outputs)
+            return _maybe_squeeze(self._fast_predict(arr), True, 1)
         in_name = self._model.inputs[0].name if self._model.inputs else "input"
         pred_specs = self._model._pred_specs()
         result = _session_run_array(self._ptr, arr, pred_specs, in_name, self._model._inputs)
-        return _maybe_squeeze(result, True, self._model.num_outputs)
+        return _maybe_squeeze(result, True, 1)
 
     def predict_proba(
         self,
         X: Union[np.ndarray, "pd.DataFrame", "scipy.sparse.spmatrix", Tensor, list],
     ) -> np.ndarray:
         """Single-threaded probability inference — always returns 2-D array."""
+        if self._fast_path and self._prob_fast is not None and self._plain_array(X):
+            name_b, n_cols, dt = self._prob_fast
+            out = np.empty((X.shape[0], n_cols), dtype=dt)
+            _ext.session_predict_into(self._ptr, self._in_name_b, X, name_b, out)
+            return out
         try:
             import pandas as pd
             if isinstance(X, pd.DataFrame):
-                if self._col_fast_path:
+                if self._col_fast_path and self._use_registered and not self._col_out_f32:
+                    _ext.session_run_registered(self._ptr, self._build_col_data_fast(X))
+                    out = _ext.tensor_read(_ext.session_get_output(self._ptr, self._col_out_name))
+                    return out if out.ndim == 2 else out[:, np.newaxis]
+                if self._col_fast_path and (self._use_registered or self._col_out_f32):
                     n = len(X)
                     if n not in self._col_out_buf:
                         self._col_out_buf[n] = np.empty(
@@ -942,6 +1034,7 @@ class Session:
                         _ext.session_predict_columns_f32(
                             self._ptr, self._col_names_list, col_data,
                             self._col_out_name_b, out)
+                    out = out.copy()  # the buffer is reused by the next call
                     return out if out.ndim == 2 else out[:, np.newaxis]
                 if _df_has_strings(X):
                     prob_specs = self._model._prob_specs()

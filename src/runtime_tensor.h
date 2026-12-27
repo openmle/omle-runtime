@@ -130,6 +130,47 @@ inline Tensor gather_slots(
 }
 
 // ================================================================
+// SlotsRef
+// The named slots as one dense [n_rows, cols] tensor of the given dtype, as
+// gather_slots builds it, but without the copy when there is a single dense
+// slot already in that dtype and row count -- a model node's usual input.
+// gather_slots always copied: a 10 000 x 64 float64 input was copied (5 MB)
+// on every call before a linear model or a forest read it.
+//
+// get() is read-only. A node that changes its input in place must copy it.
+// The reference is into the ValueStore, valid while the slot is not replaced.
+// ================================================================
+class SlotsRef {
+ public:
+  SlotsRef(const ValueStore& vs, const std::vector<std::string>& slot_names,
+           int n_rows, omle::rt::DataType dtype = omle::rt::DataType::Unknown) {
+    if (slot_names.size() == 1) {
+      const Tensor& src = vs.get(slot_names[0]);
+      omle::rt::DataType want = dtype;
+      if (want == omle::rt::DataType::Unknown)
+        want = src.dtype == omle::rt::DataType::Float64
+                   ? omle::rt::DataType::Float64
+                   : omle::rt::DataType::Float32;
+      if (src.is_dense() && !src.is_scalar() && !src.is_string() &&
+          src.dtype == want && src.n_rows == n_rows) {
+        ref_ = &src;
+        return;
+      }
+    }
+    owned_ = gather_slots(vs, slot_names, n_rows, dtype);
+    ref_ = &owned_;
+  }
+  SlotsRef(const SlotsRef&) = delete;
+  SlotsRef& operator=(const SlotsRef&) = delete;
+
+  const Tensor& get() const noexcept { return *ref_; }
+
+ private:
+  Tensor owned_;
+  const Tensor* ref_ = nullptr;
+};
+
+// ================================================================
 // scatter_outputs
 // Writes a raw [n_rows × total_cols] buffer (float or double) into
 // the ValueStore under the given output names.

@@ -1196,6 +1196,10 @@ static omle::rt::Status op_samme_vote(ValueStore& vs, int n_rows,
                                       const std::vector<std::string>& out,
                                       const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
+  // Outputs in the registry's order: prediction, then probability. Either may
+  // be empty (the loader leaves a slot the node does not declare empty).
+  const std::string& pred_name = out[0];
+  const std::string prob_name = out.size() > 1 ? out[1] : std::string();
 
   std::vector<double> weights;
   auto it = attrs.find("weights");
@@ -1205,8 +1209,33 @@ static omle::rt::Status op_samme_vote(ValueStore& vs, int n_rows,
   double wsum = std::accumulate(weights.begin(), weights.end(), 0.0);
   if (wsum == 0.0) wsum = 1.0;
 
-  const int K = attr_i(attrs, "n_classes", 2);
-  const double Km1 = static_cast<double>(K - 1 < 1 ? 1 : K - 1);
+  // classes, as the registry defines SAMMEVote: the ordered class labels the
+  // inputs predict, shape [K]. A vote for a label counts at its position, and
+  // the prediction is the label itself. n_classes is the older form (labels
+  // 0 .. K-1), read only when classes is absent.
+  std::vector<double> classes;
+  if (const Tensor* ct = resolve_t(vs, {}, 0, attrs, "classes")) {
+    if (ct->is_string())
+      return {omle::rt::ErrorCode::InvalidArgument,
+              "omle.core/SAMMEVote: string classes are not supported"};
+    classes.reserve(ct->numel());
+    for (int r = 0; r < ct->n_rows; ++r)
+      for (int c = 0; c < ct->n_cols; ++c) classes.push_back(ct->get(r, c));
+  }
+  const int K = classes.empty()
+                    ? static_cast<int>(attr_i(attrs, "n_classes", 2))
+                    : static_cast<int>(classes.size());
+  if (K < 2)
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.core/SAMMEVote: needs at least two classes"};
+  const double Km1 = static_cast<double>(K - 1);
+  // Labels 0 .. K-1 need no lookup.
+  bool identity = true;
+  for (int c = 0; c < static_cast<int>(classes.size()); ++c)
+    identity = identity && classes[c] == static_cast<double>(c);
+  std::unordered_map<double, int> position;
+  if (!identity)
+    for (int c = 0; c < K; ++c) position.emplace(classes[c], c);
 
   // Compute SAMME decision function: decision[r,c] = sum_t
   // w_t*(pred_t==c?1:-1/(K-1)) / wsum
@@ -1216,7 +1245,14 @@ static omle::rt::Status op_samme_vote(ValueStore& vs, int n_rows,
     double wt = weights[t] / wsum;
     double neg = -wt / Km1;
     for (int r = 0; r < n_rows; ++r) {
-      int cls = static_cast<int>(pred_t.get(r, 0));
+      const double label = pred_t.get(r, 0);
+      int cls = -1;  // a label outside classes votes against every class
+      if (identity) {
+        cls = static_cast<int>(label);
+        if (cls != label || cls < 0 || cls >= K) cls = -1;
+      } else if (auto p = position.find(label); p != position.end()) {
+        cls = p->second;
+      }
       double* dec = decision.data() + r * K;
       for (int c = 0; c < K; ++c) dec[c] += (c == cls) ? wt : neg;
     }
@@ -1248,11 +1284,11 @@ static omle::rt::Status op_samme_vote(ValueStore& vs, int n_rows,
         best = c;
       }
     }
-    pp[r] = static_cast<float>(best);
+    pp[r] = static_cast<float>(identity ? best : classes[best]);
   }
 
-  vs.put(out[0], std::move(result));
-  if (out.size() > 1) vs.put(out[1], std::move(pred_out));
+  if (!pred_name.empty()) vs.put(pred_name, std::move(pred_out));
+  if (!prob_name.empty()) vs.put(prob_name, std::move(result));
   return {};
 }
 
@@ -1285,8 +1321,6 @@ static omle::rt::Status op_standard_scaler(ValueStore& vs, int n_rows,
                                            const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
   const bool multi = in.size() > 1;
-  Tensor src = multi ? concat_inputs(vs, in, n_rows) : vs.get(in[0]);
-  const int nf = src.n_cols;
 
   // Prefer the undegraded parameters when the model declared them float64.
   const Tensor* mean_t =
@@ -1298,6 +1332,42 @@ static omle::rt::Status op_standard_scaler(ValueStore& vs, int n_rows,
   const double* mp = view_w<double>(mean_t, m64);
   const double* sp = view_w<double>(scale_t, s64);
 
+  const Tensor& one = vs.get(in[0]);
+  if (!multi && one.is_dense() && !one.is_scalar() && !one.is_string() &&
+      (one.dtype == omle::rt::DataType::Float32 ||
+       one.dtype == omle::rt::DataType::Float64)) {
+    // One pass from the input into a new tensor, without the per-element
+    // branches: a missing mean is 0 and a missing or zero scale is 1, which
+    // give exactly what skipping the step gives (x - 0 and x / 1 are exact).
+    // The division stays a division, as scikit-learn's. This used to copy
+    // the input whole and then scale the copy element by element.
+    const int nf = one.n_cols;
+    std::vector<double> m(static_cast<std::size_t>(nf), 0.0),
+        sc(static_cast<std::size_t>(nf), 1.0);
+    for (int f = 0; f < nf; ++f) {
+      if (mp) m[f] = mp[f];
+      if (sp && sp[f] != 0.0) sc[f] = sp[f];
+    }
+    Tensor dst = Tensor::dense(one.dtype, n_rows, nf);
+    with_width(one.dtype == omle::rt::DataType::Float64, [&](auto tag) {
+      using T = decltype(tag);
+      const T* xin = data_w<T>(one);
+      T* xout = data_w<T>(dst);
+      const double* OMLE_RESTRICT mm = m.data();
+      const double* OMLE_RESTRICT ss = sc.data();
+      for (int r = 0; r < n_rows; ++r) {
+        const T* OMLE_RESTRICT xr = xin + static_cast<std::size_t>(r) * nf;
+        T* OMLE_RESTRICT yr = xout + static_cast<std::size_t>(r) * nf;
+        for (int f = 0; f < nf; ++f)
+          yr[f] = static_cast<T>((static_cast<double>(xr[f]) - mm[f]) / ss[f]);
+      }
+    });
+    vs.put(out[0], std::move(dst));
+    return {};
+  }
+
+  Tensor src = multi ? concat_inputs(vs, in, n_rows) : vs.get(in[0]);
+  const int nf = src.n_cols;
   with_width(wants_f64(src), [&](auto tag) {
     using T = decltype(tag);
     for (int r = 0; r < n_rows; ++r)

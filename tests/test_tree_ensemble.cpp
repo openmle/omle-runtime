@@ -1,5 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <limits>
+#include <vector>
+
 #include "runtime_tensor.h"
 #include "tree_ensemble_node.h"
 
@@ -179,4 +183,144 @@ TYPED_TEST(TreeEnsembleTest, ExecuteViaValueStore) {
   const omle::rt::Tensor& pred = vs.get("pred");
   EXPECT_EQ(this->pred_at(pred, 0, 0), TypeParam(10));
   EXPECT_EQ(this->pred_at(pred, 1, 0), TypeParam(-10));
+}
+
+// -----------------------------------------------------------------------
+// Vector-leaf forests (scikit-learn random forest classifiers): every leaf
+// holds all n_out values, averaged across trees.
+// -----------------------------------------------------------------------
+
+// f0 <= a ? (f1 <= b ? leaf 3 : leaf 4) : leaf 2 -- uneven depth, as a
+// random forest's trees are. Leaf k holds {k, 10k, 100k} * scale.
+template <typename T>
+static FlatTree<T> make_vector_tree(T a, T b, T scale, bool nan_left) {
+  FlatTree<T> t;
+  t.n_nodes = 5;
+  t.leaf_width = 3;
+  t.feature = {0, 1, -1, -1, -1};
+  t.threshold = {a, b, T(0), T(0), T(0)};
+  t.split_op = std::vector<SplitOp>(5, SplitOp::LessOrEqual);
+  t.left_child = {1, 3, -1, -1, -1};
+  t.right_child = {2, 4, -1, -1, -1};
+  t.default_child = nan_left ? std::vector<int32_t>{1, 3, -1, -1, -1}
+                             : std::vector<int32_t>{2, 4, -1, -1, -1};
+  t.leaf_value = std::vector<T>(5, T(0));
+  t.leaf_vector_index = {0, 0, 0, 3, 6};
+  for (int leaf : {2, 3, 4})
+    for (T m : {T(1), T(10), T(100)})
+      t.leaf_vector.push_back(T(leaf) * m * scale);
+  t.cat_offset = std::vector<int32_t>(5, 0);
+  t.cat_count = std::vector<int32_t>(5, 0);
+  t.all_less_equal = true;
+  t.default_right = !nan_left;
+  return t;
+}
+
+// The leaf a row reaches, NaN following the default child.
+template <typename T>
+static int walk(const FlatTree<T>& t, const T* row) {
+  int n = 0;
+  while (t.feature[n] >= 0) {
+    const T v = row[t.feature[n]];
+    n = std::isnan(v)
+            ? t.default_child[n]
+            : (v <= t.threshold[n] ? t.left_child[n] : t.right_child[n]);
+  }
+  return n;
+}
+
+template <typename T>
+static void expect_forest_average(const std::vector<FlatTree<T>>& trees,
+                                  const std::vector<T>& x, int n_rows,
+                                  const std::vector<T>& got) {
+  for (int r = 0; r < n_rows; ++r)
+    for (int c = 0; c < 3; ++c) {
+      T want = 0;
+      for (const auto& t : trees)
+        want += t.leaf_vector[t.leaf_vector_index[walk(t, &x[2 * r])] + c];
+      want /= static_cast<T>(trees.size());
+      ASSERT_NEAR(got[3 * r + c], want, std::abs(want) * 1e-6 + 1e-9)
+          << "row " << r << " output " << c;
+    }
+}
+
+TYPED_TEST(TreeEnsembleTest, VectorLeafForestWalksEachTreeOncePerRow) {
+  // 1001 rows: whole 8-row groups, a tail, and more than one L1 block. The
+  // trees used to be walked once per output on the general path.
+  using T = TypeParam;
+  std::vector<FlatTree<T>> trees = {
+      make_vector_tree<T>(T(0.5), T(0.3), T(1), false),
+      make_vector_tree<T>(T(0.2), T(0.7), T(2), false),
+      make_vector_tree<T>(T(0.8), T(0.1), T(3), false)};
+  const int n = 1001;
+  std::vector<T> x(2 * n);
+  for (int i = 0; i < 2 * n; ++i) x[i] = static_cast<T>((i * 37 % 101) / 100.0);
+  auto exec =
+      this->make_executor(this->make_model(trees, 2, 3, Aggregation::Average));
+  std::vector<T> out(3 * n);
+  exec.predict(x.data(), n, out.data());
+  expect_forest_average(trees, x, n, out);
+}
+
+TYPED_TEST(TreeEnsembleTest, VectorLeafForestWithNaNFollowsDefaultChild) {
+  // A tree that sends missing values left cannot take the fast walk, which
+  // sends NaN right; the general path walks it once and scatters the vector.
+  using T = TypeParam;
+  std::vector<FlatTree<T>> trees = {
+      make_vector_tree<T>(T(0.5), T(0.3), T(1), true),
+      make_vector_tree<T>(T(0.2), T(0.7), T(2), false)};
+  const T nan = std::numeric_limits<T>::quiet_NaN();
+  const int n = 20;
+  std::vector<T> x(2 * n);
+  for (int i = 0; i < 2 * n; ++i)
+    x[i] = (i % 7 == 0) ? nan : static_cast<T>((i * 13 % 17) / 16.0);
+  auto exec =
+      this->make_executor(this->make_model(trees, 2, 3, Aggregation::Average));
+  std::vector<T> out(3 * n);
+  exec.predict(x.data(), n, out.data());
+  expect_forest_average(trees, x, n, out);
+}
+
+TYPED_TEST(TreeEnsembleTest, ScalarAverageTakesTheFastPath) {
+  // AVERAGE with scalar leaves (a random forest regressor) is the fast path's
+  // sum scaled by 1/n_trees, at batch 1 and in blocks.
+  using T = TypeParam;
+  auto m = this->make_model(
+      {this->make_stump(T(5), T(1), T(-1)), this->make_stump(T(2), T(4), T(8))},
+      1, 1, Aggregation::Average);
+  auto exec = this->make_executor(m);
+  const int n = 300;
+  std::vector<T> x(n), out(n);
+  for (int i = 0; i < n; ++i) x[i] = static_cast<T>(i % 10);
+  exec.predict(x.data(), n, out.data());
+  for (int i = 0; i < n; ++i) {
+    const T want =
+        ((x[i] < 5 ? T(1) : T(-1)) + (x[i] < 2 ? T(4) : T(8))) / T(2);
+    ASSERT_EQ(out[i], want) << "row " << i;
+  }
+  T one = T(1), single = 0;
+  exec.predict(&one, 1, &single);
+  EXPECT_EQ(single, T(2.5));
+}
+
+TYPED_TEST(TreeEnsembleTest, ForestLargerThanCacheTakesRowsInLargeBlocks) {
+  // Over 2 MB of nodes: rows go in L2-sized blocks so each tree serves many
+  // rows per load. The order of the sum changes, not its terms.
+  using T = TypeParam;
+  std::vector<FlatTree<T>> trees;
+  const int n_trees = 50000;  // 2.4 MB of float nodes, 3.6 MB of double
+  for (int t = 0; t < n_trees; ++t)
+    trees.push_back(this->make_stump(T(t % 10), T(1), T(0)));  // x < t%10 -> 1
+  auto exec =
+      this->make_executor(this->make_model(trees, 1, 1, Aggregation::Average));
+  const int n = 500;
+  std::vector<T> x(n), out(n);
+  for (int i = 0; i < n; ++i) x[i] = static_cast<T>(i % 11);
+  exec.predict(x.data(), n, out.data());
+  for (int i = 0; i < n; ++i) {
+    // Fraction of thresholds 0..9 above x: max(0, 9 - floor(x)) / 10.
+    const T want =
+        static_cast<T>(std::max(0, 9 - static_cast<int>(x[i]))) / T(10);
+    ASSERT_NEAR(out[i], want, T(1e-4)) << "row " << i;
+  }
 }

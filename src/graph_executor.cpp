@@ -228,23 +228,39 @@ void GraphExecutor::run_graph(
   }
 }
 
-// Concatenate dense numeric tensor chunks vertically (row-wise).
+// Concatenate the per-thread chunks of one output vertically (row-wise), at
+// its own dtype. It used to copy every chunk as float32 or float64: an INT64
+// output (a classifier's prediction) came back with half its bytes copied
+// and the rest garbage, and a STRING one crashed.
 static omle::rt::Tensor vcat_tensors(std::vector<omle::rt::Tensor> parts) {
   int total_rows = 0;
   for (const auto& p : parts) total_rows += p.n_rows;
   const int n_cols = parts[0].n_cols;
   const omle::rt::DataType dt = parts[0].dtype;
+  if (parts[0].is_string()) {
+    omle::rt::Tensor out = omle::rt::Tensor::strings(total_rows, n_cols);
+    int off = 0;
+    for (const auto& p : parts) {
+      for (int r = 0; r < p.n_rows; ++r)
+        for (int c = 0; c < n_cols; ++c) {
+          out.str_at(off + r, c) = p.str_at(r, c);
+          if (p.str_is_null(r, c)) out.set_str_null(off + r, c);
+        }
+      off += p.n_rows;
+    }
+    return out;
+  }
   omle::rt::Tensor out = omle::rt::Tensor::dense(dt, total_rows, n_cols);
-  int off = 0;
-  for (const auto& p : parts) {
-    const std::size_t n = static_cast<std::size_t>(p.n_rows) * n_cols;
-    if (dt == omle::rt::DataType::Float64)
-      std::memcpy(out.f64_ptr() + static_cast<std::size_t>(off) * n_cols,
-                  p.f64_ptr(), n * sizeof(double));
-    else
-      std::memcpy(out.f32_ptr() + static_cast<std::size_t>(off) * n_cols,
-                  p.f32_ptr(), n * sizeof(float));
-    off += p.n_rows;
+  const std::size_t row_bytes =
+      static_cast<std::size_t>(n_cols) * omle::rt::dtype_size(dt);
+  auto* dst = static_cast<char*>(const_cast<void*>(out.raw_data()));
+  std::size_t off = 0;
+  for (auto& p : parts) {
+    if (p.is_sparse())
+      p = dt == omle::rt::DataType::Float64 ? p.to_float64() : p.to_float32();
+    const std::size_t n = static_cast<std::size_t>(p.n_rows) * row_bytes;
+    std::memcpy(dst + off, p.raw_data(), n);
+    off += n;
   }
   return out;
 }
