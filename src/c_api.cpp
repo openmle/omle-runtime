@@ -1,5 +1,6 @@
 #include "omle/c_api.h"
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 #include <string>
@@ -408,6 +409,97 @@ extern "C" int omle_session_num_outputs(const omle_session_t* session) {
   return session ? session->session->num_outputs() : 0;
 }
 
+static omle_status_t write_output_f32(omle_session_s* session,
+                                      const char* output_name, float* output);
+
+// The named output, written by value into a caller buffer of out_dtype.
+static omle_status_t write_output_as(omle_session_s* session,
+                                     const char* output_name, void* output,
+                                     omle_dtype_t out_dtype) {
+  for (const auto& p : session->owned_outputs) {
+    if (p.first != output_name) continue;
+    const auto& t = p.second.tensor;
+    if (t.is_string())
+      return set_error(OMLE_ERR_INVALID_ARGUMENT,
+                       std::string("output '") + output_name +
+                           "' is STRING; read it with omle_session_get_output");
+    const auto want =
+        static_cast<omle::rt::DataType>(static_cast<uint8_t>(out_dtype));
+    const std::size_t n = static_cast<std::size_t>(t.n_rows) * t.n_cols;
+    if (t.dtype == want && t.is_dense() && !t.is_scalar()) {
+      std::memcpy(output, t.raw_data(), n * omle::rt::dtype_size(want));
+      return OMLE_OK;
+    }
+    const int nc = std::max(t.n_cols, 1);
+    for (std::size_t i = 0; i < n; ++i) {
+      const double v =
+          t.get(static_cast<int>(i / nc), static_cast<int>(i % nc));
+      switch (out_dtype) {
+        case OMLE_DTYPE_FLOAT32:
+          static_cast<float*>(output)[i] = static_cast<float>(v);
+          break;
+        case OMLE_DTYPE_FLOAT64:
+          static_cast<double*>(output)[i] = v;
+          break;
+        case OMLE_DTYPE_INT64:
+          static_cast<int64_t*>(output)[i] = static_cast<int64_t>(v);
+          break;
+        case OMLE_DTYPE_INT32:
+          static_cast<int32_t*>(output)[i] = static_cast<int32_t>(v);
+          break;
+        default:
+          return set_error(
+              OMLE_ERR_INVALID_ARGUMENT,
+              "output dtype must be FLOAT32, FLOAT64, INT64 or INT32");
+      }
+    }
+    return OMLE_OK;
+  }
+  tl_last_error = "output not found: ";
+  tl_last_error += output_name;
+  return OMLE_ERR_OUTPUT_NOT_FOUND;
+}
+
+extern "C" omle_status_t omle_session_predict_into(
+    omle_session_t* session, const char* input_name, int n_rows, int n_cols,
+    const void* input, omle_dtype_t in_dtype, const char* output_name,
+    void* output, omle_dtype_t out_dtype) {
+  if (!session || !input_name || !input || !output_name || !output)
+    return set_error(OMLE_ERR_INVALID_ARGUMENT, "null argument");
+  if (in_dtype != OMLE_DTYPE_FLOAT32 && in_dtype != OMLE_DTYPE_FLOAT64)
+    return set_error(OMLE_ERR_INVALID_ARGUMENT,
+                     "input dtype must be FLOAT32 or FLOAT64");
+  try {
+    // Zero-copy view at the caller's width; the graph converts it to the
+    // input's declared dtype, as for any bound input.
+    session->session->clear_inputs();
+    session->session->bind_input(
+        std::string(input_name),
+        omle::rt::Tensor::from_buffer(
+            input,
+            static_cast<omle::rt::DataType>(static_cast<uint8_t>(in_dtype)),
+            n_rows, n_cols));
+    auto st = session->session->run();
+    if (!st.ok()) return translate_status(st);
+    auto results = session->session->take_results();
+    for (auto& [name, tensor] : results) {
+      bool found = false;
+      for (auto& p : session->owned_outputs)
+        if (p.first == name) {
+          p.second = omle_tensor_s{std::move(tensor)};
+          found = true;
+          break;
+        }
+      if (!found)
+        session->owned_outputs.emplace_back(name,
+                                            omle_tensor_s{std::move(tensor)});
+    }
+    return write_output_as(session, output_name, output, out_dtype);
+  } catch (...) {
+    return translate_exception();
+  }
+}
+
 extern "C" omle_status_t omle_session_predict_f32(
     omle_session_t* session, const char* input_name, int n_rows, int n_cols,
     const float* input, const char* output_name, float* output) {
@@ -440,23 +532,7 @@ extern "C" omle_status_t omle_session_predict_f32(
                                           omle_tensor_s{std::move(tensor)});
   }
 
-  // Write to caller's buffer, downcasting float64 → float32 if needed
-  for (const auto& p : session->owned_outputs) {
-    if (p.first != output_name) continue;
-    const auto& t = p.second.tensor;
-    const std::size_t n = static_cast<std::size_t>(t.n_rows) * t.n_cols;
-    if (t.dtype == omle::rt::DataType::Float64) {
-      const double* src = static_cast<const double*>(t.raw_data());
-      for (std::size_t i = 0; i < n; ++i)
-        output[i] = static_cast<float>(src[i]);
-    } else {
-      std::memcpy(output, t.raw_data(), n * sizeof(float));
-    }
-    return OMLE_OK;
-  }
-  tl_last_error = "output not found: ";
-  tl_last_error += output_name;
-  return OMLE_ERR_OUTPUT_NOT_FOUND;
+  return write_output_f32(session, output_name, output);
 }
 
 // ---------------------------------------------------------------------------
@@ -826,12 +902,20 @@ static omle_status_t write_output_f32(omle_session_s* session,
     if (p.first != output_name) continue;
     const auto& t = p.second.tensor;
     const std::size_t n = static_cast<std::size_t>(t.n_rows) * t.n_cols;
-    if (t.dtype == omle::rt::DataType::Float64) {
-      const double* src = static_cast<const double*>(t.raw_data());
-      for (std::size_t i = 0; i < n; ++i)
-        output[i] = static_cast<float>(src[i]);
-    } else {
+    // By value, whatever the output's dtype. Anything not float64 used to be
+    // copied as float32 bytes: a classifier's INT64 labels came back as
+    // garbage (5 read as 7e-45).
+    if (t.is_string())
+      return set_error(OMLE_ERR_INVALID_ARGUMENT,
+                       std::string("output '") + output_name +
+                           "' is STRING; read it with omle_session_get_output");
+    if (t.dtype == omle::rt::DataType::Float32 && !t.is_sparse()) {
       std::memcpy(output, t.raw_data(), n * sizeof(float));
+    } else {
+      const int nc = std::max(t.n_cols, 1);
+      for (std::size_t i = 0; i < n; ++i)
+        output[i] = static_cast<float>(
+            t.get(static_cast<int>(i / nc), static_cast<int>(i % nc)));
     }
     return OMLE_OK;
   }
@@ -933,8 +1017,16 @@ extern "C" omle_status_t omle_session_register_columns(
 extern "C" omle_status_t omle_session_predict_registered_f32(
     omle_session_t* session, int n_rows, const void* const* col_data,
     float* output) {
-  if (!session || !output)
-    return set_error(OMLE_ERR_INVALID_ARGUMENT, "null argument");
+  if (!output) return set_error(OMLE_ERR_INVALID_ARGUMENT, "null argument");
+  const omle_status_t st =
+      omle_session_run_registered(session, n_rows, col_data);
+  if (st != OMLE_OK) return st;
+  return write_output_f32(session, session->reg_cols->out_name.c_str(), output);
+}
+
+extern "C" omle_status_t omle_session_run_registered(
+    omle_session_t* session, int n_rows, const void* const* col_data) {
+  if (!session) return set_error(OMLE_ERR_INVALID_ARGUMENT, "null argument");
   if (!session->reg_cols)
     return set_error(
         OMLE_ERR_INVALID_ARGUMENT,
@@ -950,11 +1042,14 @@ extern "C" omle_status_t omle_session_predict_registered_f32(
         if (rc.types[c] == OMLE_COL_STRING) {
           const char* const* strs =
               static_cast<const char* const*>(col_data[c]);
-          for (int r = 0; r < n_rows; ++r)
-            if (strs && !strs[r])
-              t.set_str_null(r, 0);  // a NULL entry is a null string
-            else
-              t.str_at(r, 0) = strs ? strs[r] : "";
+          for (int r = 0; r < n_rows; ++r) {
+            // A NULL entry is a null string. The tensor is reused across
+            // calls, so a non-null value must clear the flag a previous call
+            // may have left: a value once missing used to stay missing.
+            const bool null = strs && !strs[r];
+            if (!null) t.str_at(r, 0) = strs ? strs[r] : "";
+            t.set_str_null(r, 0, null);
+          }
         } else if (rc.types[c] == OMLE_COL_FLOAT64) {
           // The caller declared this column float64, so its buffer holds
           // doubles. Reading it as const float* did not narrow the values, it
@@ -1022,7 +1117,7 @@ extern "C" omle_status_t omle_session_predict_registered_f32(
         session->owned_outputs.emplace_back(name,
                                             omle_tensor_s{std::move(tensor)});
     }
-    return write_output_f32(session, rc.out_name.c_str(), output);
+    return OMLE_OK;
   } catch (...) {
     return translate_exception();
   }

@@ -86,6 +86,100 @@ static T dot(const T* OMLE_RESTRICT a, const T* OMLE_RESTRICT b,
 #endif
 }
 
+// Four rows dotted with one weight vector, each summed exactly as dot()
+// sums it (so results are bit-identical). On NEON the four rows share each
+// weight load and give eight independent FMA chains instead of two, which is
+// what keeps a 64-wide dot from waiting on its own accumulator.
+template <typename T>
+static void dot4(const T* OMLE_RESTRICT r0, const T* OMLE_RESTRICT r1,
+                 const T* OMLE_RESTRICT r2, const T* OMLE_RESTRICT r3,
+                 const T* OMLE_RESTRICT b, int n,
+                 T* OMLE_RESTRICT out) noexcept {
+#if defined(OMLE_NEON) && !defined(OMLE_AVX2)
+  using ST = SimdTraits<T>;
+  const int nw = ST::NEON_WIDTH;
+  auto a00 = ST::nzero(), a01 = ST::nzero(), a10 = ST::nzero(),
+       a11 = ST::nzero();
+  auto a20 = ST::nzero(), a21 = ST::nzero(), a30 = ST::nzero(),
+       a31 = ST::nzero();
+  int k = 0;
+  for (; k + 2 * nw <= n; k += 2 * nw) {
+    const auto w0 = ST::nloadu(b + k), w1 = ST::nloadu(b + k + nw);
+    a00 = ST::nfma(a00, ST::nloadu(r0 + k), w0);
+    a01 = ST::nfma(a01, ST::nloadu(r0 + k + nw), w1);
+    a10 = ST::nfma(a10, ST::nloadu(r1 + k), w0);
+    a11 = ST::nfma(a11, ST::nloadu(r1 + k + nw), w1);
+    a20 = ST::nfma(a20, ST::nloadu(r2 + k), w0);
+    a21 = ST::nfma(a21, ST::nloadu(r2 + k + nw), w1);
+    a30 = ST::nfma(a30, ST::nloadu(r3 + k), w0);
+    a31 = ST::nfma(a31, ST::nloadu(r3 + k + nw), w1);
+  }
+  T s0 = ST::nhsum(ST::nadd(a00, a01)), s1 = ST::nhsum(ST::nadd(a10, a11));
+  T s2 = ST::nhsum(ST::nadd(a20, a21)), s3 = ST::nhsum(ST::nadd(a30, a31));
+  for (; k < n; ++k) {
+    s0 += r0[k] * b[k];
+    s1 += r1[k] * b[k];
+    s2 += r2[k] * b[k];
+    s3 += r3[k] * b[k];
+  }
+  out[0] = s0;
+  out[1] = s1;
+  out[2] = s2;
+  out[3] = s3;
+#else
+  out[0] = dot<T>(r0, b, n);
+  out[1] = dot<T>(r1, b, n);
+  out[2] = dot<T>(r2, b, n);
+  out[3] = dot<T>(r3, b, n);
+#endif
+}
+
+// Four rows dotted with two weight vectors: sixteen independent FMA chains on
+// NEON, which is what four-cycle FMA latency needs to keep the units busy.
+// Each result is summed exactly as dot() sums it.
+template <typename T>
+static void dot4x2(const T* OMLE_RESTRICT row, int stride,
+                   const T* OMLE_RESTRICT b0, const T* OMLE_RESTRICT b1, int n,
+                   T* OMLE_RESTRICT out0, T* OMLE_RESTRICT out1) noexcept {
+#if defined(OMLE_NEON) && !defined(OMLE_AVX2)
+  using ST = SimdTraits<T>;
+  using V = decltype(ST::nzero());
+  const int nw = ST::NEON_WIDTH;
+  V a[4][2][2];
+  for (auto& r : a)
+    for (auto& o : r) o[0] = o[1] = ST::nzero();
+  int k = 0;
+  for (; k + 2 * nw <= n; k += 2 * nw) {
+    const V w00 = ST::nloadu(b0 + k), w01 = ST::nloadu(b0 + k + nw);
+    const V w10 = ST::nloadu(b1 + k), w11 = ST::nloadu(b1 + k + nw);
+    for (int i = 0; i < 4; ++i) {
+      const T* r = row + static_cast<std::size_t>(i) * stride;
+      const V x0 = ST::nloadu(r + k), x1 = ST::nloadu(r + k + nw);
+      a[i][0][0] = ST::nfma(a[i][0][0], x0, w00);
+      a[i][0][1] = ST::nfma(a[i][0][1], x1, w01);
+      a[i][1][0] = ST::nfma(a[i][1][0], x0, w10);
+      a[i][1][1] = ST::nfma(a[i][1][1], x1, w11);
+    }
+  }
+  for (int i = 0; i < 4; ++i) {
+    const T* r = row + static_cast<std::size_t>(i) * stride;
+    T s0 = ST::nhsum(ST::nadd(a[i][0][0], a[i][0][1]));
+    T s1 = ST::nhsum(ST::nadd(a[i][1][0], a[i][1][1]));
+    for (int kk = k; kk < n; ++kk) {
+      s0 += r[kk] * b0[kk];
+      s1 += r[kk] * b1[kk];
+    }
+    out0[i] = s0;
+    out1[i] = s1;
+  }
+#else
+  for (int i = 0; i < 4; ++i) {
+    out0[i] = dot<T>(row + static_cast<std::size_t>(i) * stride, b0, n);
+    out1[i] = dot<T>(row + static_cast<std::size_t>(i) * stride, b1, n);
+  }
+#endif
+}
+
 template <typename T>
 static void predict_single_output(const LinearModelT<T>& model,
                                   const T* OMLE_RESTRICT features,
@@ -185,13 +279,41 @@ static void predict_multi_output(const LinearModelT<T>& model,
   const int nout = model.n_outputs;
   const bool has_bias = !model.intercept.empty();
 
-  std::fill(output, output + static_cast<std::size_t>(n_samples) * nout, T(0));
-
-  for (int j = 0; j < nout; ++j) {
-    const T* wj = model.coefficients.data() + j * nf;
-    const T bj = has_bias ? model.intercept[j] : T(0);
-    for (int s = 0; s < n_samples; ++s)
-      output[s * nout + j] = dot<T>(features + s * nf, wj, nf) + bj;
+  // Rows outside, outputs inside: each row stays in L1 while it meets every
+  // output's weights (n_out x n_features, a few KB). Outputs outside made one
+  // pass over the whole batch per output -- ten for a ten-class model, 50 MB
+  // of reads for 10 000 rows of 64 float64 features.
+  const T* w = model.coefficients.data();
+  int s = 0;
+  for (; s + 4 <= n_samples; s += 4) {
+    const T* row = features + static_cast<std::size_t>(s) * nf;
+    T* out = output + static_cast<std::size_t>(s) * nout;
+    int j = 0;
+    for (; j + 2 <= nout; j += 2) {
+      T d0[4], d1[4];
+      dot4x2<T>(row, nf, w + static_cast<std::size_t>(j) * nf,
+                w + static_cast<std::size_t>(j + 1) * nf, nf, d0, d1);
+      const T b0 = has_bias ? model.intercept[j] : T(0);
+      const T b1 = has_bias ? model.intercept[j + 1] : T(0);
+      for (int i = 0; i < 4; ++i) {
+        out[i * nout + j] = d0[i] + b0;
+        out[i * nout + j + 1] = d1[i] + b1;
+      }
+    }
+    for (; j < nout; ++j) {
+      T d[4];
+      dot4<T>(row, row + nf, row + 2 * nf, row + 3 * nf,
+              w + static_cast<std::size_t>(j) * nf, nf, d);
+      const T bj = has_bias ? model.intercept[j] : T(0);
+      for (int i = 0; i < 4; ++i) out[i * nout + j] = d[i] + bj;
+    }
+  }
+  for (; s < n_samples; ++s) {
+    const T* row = features + static_cast<std::size_t>(s) * nf;
+    T* out = output + static_cast<std::size_t>(s) * nout;
+    for (int j = 0; j < nout; ++j)
+      out[j] = dot<T>(row, w + static_cast<std::size_t>(j) * nf, nf) +
+               (has_bias ? model.intercept[j] : T(0));
   }
 }
 
@@ -299,7 +421,8 @@ LinearNode::~LinearNode() = default;
 
 omle::rt::Status LinearNode::execute(ValueStore& vs, int n_rows) const {
   const omle::rt::DataType dt = impl_->dtype();
-  auto features = gather_slots(vs, in_names, n_rows, dt);
+  const SlotsRef features_ref(vs, in_names, n_rows, dt);
+  const Tensor& features = features_ref.get();
 
   const int n_out = impl_->n_outputs();
   const bool f64 = (dt == omle::rt::DataType::Float64);

@@ -83,6 +83,12 @@ class OpTest : public ::testing::Test {
     ASSERT_TRUE(st.ok()) << st.message();
   }
 
+  AttrVal ai(int64_t v) {
+    AttrVal a;
+    a.kind = AttrVal::Kind::Int;
+    a.i = v;
+    return a;
+  }
   AttrVal aint(std::vector<int64_t> v) {
     AttrVal a;
     a.kind = AttrVal::Kind::Ints;

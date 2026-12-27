@@ -372,7 +372,8 @@ void ClusteringNode::set_eigen(std::vector<double> root,
 
 omle::rt::Status ClusteringNode::execute(ValueStore& vs, int n_rows) const {
   const omle::rt::DataType dt = impl_->dtype();
-  auto features = gather_slots(vs, in_names, n_rows, dt);
+  const SlotsRef features_ref(vs, in_names, n_rows, dt);
+  const Tensor& features = features_ref.get();
 
   const int nc = impl_->n_clusters();
 

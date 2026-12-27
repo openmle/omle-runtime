@@ -914,3 +914,89 @@ TEST(CApiStrings, VerificationDecodesNullStrings) {
       << omle_last_error();
   if (model) omle_free_model(model);
 }
+
+// The *_f32 session calls convert their output to float32 by value. Anything
+// not float64 used to be copied as float32 bytes: an INT64 output came back
+// as garbage (7 read as 1e-44).
+TEST(CApiSession, PredictF32ConvertsAnIntegerOutputByValue) {
+  P::OMLEModel proto;
+  proto.add_inputs()->set_name("i");
+  proto.add_outputs()->set_name("label");
+  auto* node = proto.add_nodes();
+  node->set_domain("omle.feature");
+  node->set_op("MapValues");
+  node->add_inputs()->mutable_name()->set_value("i");
+  node->add_outputs()->set_name("label");
+  auto* keys = node->add_attributes();
+  keys->set_name("keys");
+  keys->mutable_tensor()->mutable_type()->set_dtype(P::FLOAT64);
+  keys->mutable_tensor()->mutable_type()->add_shape(2);
+  auto* vals = node->add_attributes();
+  vals->set_name("values");
+  vals->mutable_tensor()->mutable_type()->set_dtype(P::INT64);
+  vals->mutable_tensor()->mutable_type()->add_shape(2);
+  for (int k = 0; k < 2; ++k) {
+    keys->mutable_tensor()->mutable_float64_data()->add_values(k);
+    vals->mutable_tensor()->mutable_int64_data()->add_values(7 + k);
+  }
+  auto* odt = node->add_attributes();
+  odt->set_name("output_dtype");
+  odt->set_s("INT64");
+  std::string bytes;
+  ASSERT_TRUE(proto.SerializeToString(&bytes));
+  omle_model_t* model = nullptr;
+  ASSERT_EQ(omle_model_load_memory(bytes.data(), bytes.size(), nullptr, &model),
+            OMLE_OK);
+  omle_session_t* session = nullptr;
+  ASSERT_EQ(omle_session_create(model, &session), OMLE_OK);
+  const float in[] = {1.f, 0.f, 1.f};
+  float out[3] = {};
+  ASSERT_EQ(omle_session_predict_f32(session, "i", 3, 1, in, "label", out),
+            OMLE_OK);
+  EXPECT_EQ(out[0], 8.f);
+  EXPECT_EQ(out[1], 7.f);
+  EXPECT_EQ(out[2], 8.f);
+  omle_free_session(session);
+  omle_free_model(model);
+}
+
+// omle_session_predict_into: a float64 input read at full width, and the
+// output written at the caller's dtype.
+TEST(CApiSession, PredictIntoKeepsEachWidth) {
+  P::OMLEModel proto;
+  auto* in = proto.add_inputs();
+  in->set_name("x");
+  in->mutable_type()->set_dtype(P::FLOAT64);
+  in->mutable_type()->add_shape(-1);
+  in->mutable_type()->add_shape(1);
+  proto.add_outputs()->set_name("y");
+  auto* node = proto.add_nodes();
+  node->set_domain("omle.core");
+  node->set_op("Identity");
+  node->add_inputs()->mutable_name()->set_value("x");
+  node->add_outputs()->set_name("y");
+  std::string bytes;
+  ASSERT_TRUE(proto.SerializeToString(&bytes));
+  omle_model_t* model = nullptr;
+  ASSERT_EQ(omle_model_load_memory(bytes.data(), bytes.size(), nullptr, &model),
+            OMLE_OK);
+  omle_session_t* session = nullptr;
+  ASSERT_EQ(omle_session_create(model, &session), OMLE_OK);
+  const double x[] = {0.1, 1e10 + 0.5, 3.0};
+  double y[3] = {};
+  ASSERT_EQ(omle_session_predict_into(session, "x", 3, 1, x, OMLE_DTYPE_FLOAT64,
+                                      "y", y, OMLE_DTYPE_FLOAT64),
+            OMLE_OK);
+  EXPECT_EQ(y[0], 0.1);  // float32 would give 0.100000001
+  EXPECT_EQ(y[1], 1e10 + 0.5);
+  int64_t yi[3] = {};
+  ASSERT_EQ(omle_session_predict_into(session, "x", 3, 1, x, OMLE_DTYPE_FLOAT64,
+                                      "y", yi, OMLE_DTYPE_INT64),
+            OMLE_OK);
+  EXPECT_EQ(yi[2], 3);
+  EXPECT_EQ(omle_session_predict_into(session, "x", 3, 1, x, OMLE_DTYPE_STRING,
+                                      "y", y, OMLE_DTYPE_FLOAT64),
+            OMLE_ERR_INVALID_ARGUMENT);
+  omle_free_session(session);
+  omle_free_model(model);
+}

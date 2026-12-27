@@ -264,6 +264,16 @@ omle_status_t omle_session_predict_f32(omle_session_t* session,
                                        int n_cols, const float* input,
                                        const char* output_name, float* output);
 
+// As omle_session_predict_f32, at the caller's dtypes: input is FLOAT32 or
+// FLOAT64 (n_rows * n_cols values), and output holds the named output's
+// values converted to out_dtype (FLOAT32, FLOAT64, INT64 or INT32).
+omle_status_t omle_session_predict_into(omle_session_t* session,
+                                        const char* input_name, int n_rows,
+                                        int n_cols, const void* input,
+                                        omle_dtype_t in_dtype,
+                                        const char* output_name, void* output,
+                                        omle_dtype_t out_dtype);
+
 // ---------------------------------------------------------------------------
 // Tensor construction
 // ---------------------------------------------------------------------------
@@ -428,6 +438,12 @@ omle_status_t omle_session_predict_registered_f32(omle_session_t* session,
                                                   int n_rows,
                                                   const void* const* col_data,
                                                   float* output);
+
+// Bind the registered columns and run, keeping every output in the session at
+// its own dtype; read them with omle_session_get_output. The *_f32 calls
+// convert their one output to float32, by value.
+omle_status_t omle_session_run_registered(omle_session_t* session, int n_rows,
+                                          const void* const* col_data);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -205,7 +205,8 @@ NeuralNetworkNode::~NeuralNetworkNode() = default;
 
 omle::rt::Status NeuralNetworkNode::execute(ValueStore& vs, int n_rows) const {
   const omle::rt::DataType dt = impl_->dtype();
-  auto features = gather_slots(vs, in_names, n_rows, dt);
+  const SlotsRef features_ref(vs, in_names, n_rows, dt);
+  const Tensor& features = features_ref.get();
 
   const int n_out = impl_->n_outputs();
   const bool f64 = (dt == omle::rt::DataType::Float64);

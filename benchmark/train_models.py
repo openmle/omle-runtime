@@ -1,4 +1,4 @@
-"""Train XGBoost/LightGBM models and convert to OMLE protobuf + ONNX.
+"""Train XGBoost, LightGBM and scikit-learn models and convert to OMLE protobuf + ONNX.
 
 Datasets
 --------
@@ -16,6 +16,12 @@ Model configurations
   medium : n_estimators=500, max_depth=6  (mnist: 100 trees, depth 4)
   large  : n_estimators=1000, max_depth=8 (mnist: 200 trees, depth 5)
 
+scikit-learn (regression, binary and multiclass; no MNIST)
+  rf     : RandomForest{Regressor,Classifier}
+           small 100 trees depth 8, medium 300 depth 12, large 500 depth 16
+  linear : StandardScaler + Ridge / LogisticRegression, small only (a linear
+           model has no size to scale; it measures per-call overhead)
+
 Outputs written to ./models/
   {task}_{size}_xgb.json   — XGBoost native model (JSON)
   {task}_{size}_xgb.onnx   — XGBoost ONNX model
@@ -25,6 +31,10 @@ Outputs written to ./models/
   {task}_{size}_y_test.npy — float32 ground truth
   {task}_{size}.omle        — OMLE model (XGBoost source)
   {task}_{size}_lgb.omle   — OMLE model (LightGBM source)
+  {task}_{size}_rf.pkl     — scikit-learn random forest (joblib)
+  {task}_{size}_rf.onnx    — its ONNX model (skl2onnx)
+  {task}_{size}_rf.omle    — its OMLE model (sklearn converter)
+  {task}_small_linear.*    — the same for the linear pipeline
   adult_{size}_pipe.pkl    — sklearn Pipeline (joblib)
   adult_{size}_pipe.onnx   — ONNX model (skl2onnx)
   adult_{size}_pipe.omle   — OMLE model (sklearn converter)
@@ -35,6 +45,7 @@ Usage
 -----
   python train_models.py [--tasks regression binary multiclass mnist adult]
                          [--sizes small medium large]
+                         [--frameworks xgboost lgbm rf linear]
                          [--force]            # re-train even if outputs exist
 
 Note: MNIST downloads ~170 MB from OpenML on first run (cached by sklearn).
@@ -57,7 +68,19 @@ _BENCH = Path(__file__).resolve().parent
 _ROOT  = _BENCH.parent
 _SIBLING = _ROOT.parent
 
-sys.path.insert(0, str(_ROOT / "python"))
+# The runtime under test: this repository's build when there is one for this
+# interpreter (`pip install ../python` writes its extension into ../python),
+# else the installed omle-runtime package. The source folder without a build
+# used to shadow an installed wheel and fail to import.
+def _local_runtime_built() -> bool:
+    import importlib.machinery
+    pkg = _ROOT / "python" / "omle_runtime"
+    return any((pkg / f"omle_ext{suffix}").exists()
+               for suffix in importlib.machinery.EXTENSION_SUFFIXES)
+
+
+if _local_runtime_built():
+    sys.path.insert(0, str(_ROOT / "python"))
 sys.path.insert(0, str(_SIBLING / "omle" / "src"))
 sys.path.insert(0, str(_SIBLING / "omle-convert" / "src"))
 
@@ -111,6 +134,18 @@ LGB_MNIST_CONFIGS: dict[str, tuple[int, int, int, float]] = {
     "medium": (100, 4, 16, 0.1),
     "large":  (200, 5, 32, 0.05),
 }
+
+
+# scikit-learn random forest: (n_estimators, max_depth). Deeper than the
+# boosted trees, as random forests are grown: each tree fits the data alone.
+RF_SIZE_CONFIGS: dict[str, tuple[int, int]] = {
+    "small":  (100, 8),
+    "medium": (300, 12),
+    "large":  (500, 16),
+}
+
+# Frameworks trained on the numeric tasks, and the ones from scikit-learn.
+SKLEARN_FRAMEWORKS = ("rf", "linear")
 
 
 def _stamp(msg: str) -> None:
@@ -180,7 +215,9 @@ def load_multiclass():
 
 def load_mnist():
     _stamp("fetching MNIST-784 from OpenML (downloads ~170 MB on first run, then cached)")
-    data = fetch_openml("mnist_784", version=1, as_frame=False, parser="auto")
+    # liac-arff, not "auto": scikit-learn's pandas ARFF parser fails under
+    # pandas 3 (it renames MNIST's integer categories with a str regex).
+    data = fetch_openml("mnist_784", version=1, as_frame=False, parser="liac-arff")
     X = data.data.astype(np.float32)
     y = data.target.astype(np.int32)
     feat_names = [f"pixel_{i}" for i in range(X.shape[1])]
@@ -565,6 +602,82 @@ def convert_and_save_lgb(
     return True
 
 
+# ── scikit-learn: random forest and linear ────────────────────────────────────
+
+def train_sklearn(framework: str, task: str, size: str, X_tr, y_tr):
+    """A random forest, or StandardScaler + Ridge / LogisticRegression."""
+    from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+    from sklearn.linear_model import LogisticRegression, Ridge
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    if framework == "rf":
+        n_est, depth = RF_SIZE_CONFIGS[size]
+        cls = RandomForestRegressor if task == "regression" else RandomForestClassifier
+        model = cls(n_estimators=n_est, max_depth=depth, random_state=SEED, n_jobs=-1)
+    else:
+        last = Ridge(alpha=1.0) if task == "regression" else LogisticRegression(max_iter=2000)
+        model = make_pipeline(StandardScaler(), last)
+    y = y_tr if task == "regression" else y_tr.astype(np.int64)
+    return model.fit(X_tr, y)
+
+
+def _export_sklearn_onnx(model, n_feat: int, path: Path) -> None:
+    try:
+        from skl2onnx import convert_sklearn
+        from skl2onnx.common.data_types import FloatTensorType
+    except ImportError:
+        print("    [onnx] skl2onnx not found — skipping ONNX export")
+        return
+    # Probabilities as a tensor, not a ZipMap of dicts per row.
+    options = {id(model): {"zipmap": False}} if hasattr(model, "predict_proba") else None
+    onx = convert_sklearn(model, initial_types=[("float_input", FloatTensorType([None, n_feat]))],
+                          options=options)
+    with open(str(path), "wb") as f:
+        f.write(onx.SerializeToString())
+    _stamp(f"saved {path.name}  ({path.stat().st_size / 1024:.0f} KB)")
+
+
+def _run_sklearn(framework, task, size, feat_names, X_tr, X_te, y_tr, y_te, force):
+    import joblib
+    from omle_convert.sklearn import from_sklearn
+
+    if framework == "linear" and size != "small":
+        return
+    prefix = Path(str(MODELS_DIR / f"{task}_{size}") + f"_{framework}")
+    pb_path = Path(str(prefix) + ".omle")
+    desc = (f"{RF_SIZE_CONFIGS[size][0]} trees × depth {RF_SIZE_CONFIGS[size][1]}"
+            if framework == "rf" else "StandardScaler + "
+            + ("Ridge" if task == "regression" else "LogisticRegression"))
+    print(f"\n  [{framework}]  {size}: {desc}")
+    if pb_path.exists() and not force:
+        print(f"  skip   {pb_path.name} (exists; use --force to overwrite)")
+        return
+
+    _stamp(f"training {framework}")
+    t0 = time.perf_counter()
+    model = train_sklearn(framework, task, size, X_tr, y_tr)
+    _stamp(f"done in {time.perf_counter() - t0:.1f}s")
+    if framework == "rf":
+        model.set_params(n_jobs=None)   # the benchmark sets its own thread budget
+
+    X_path = Path(str(MODELS_DIR / f"{task}_{size}") + "_X_test.npy")
+    y_path = Path(str(MODELS_DIR / f"{task}_{size}") + "_y_test.npy")
+    if not X_path.exists():
+        np.save(str(X_path), X_te)
+        np.save(str(y_path), y_te)
+
+    joblib.dump(model, str(prefix) + ".pkl")
+    onnx_path = Path(str(prefix) + ".onnx")
+    _stamp(f"converting {task}/{size} {framework} → {onnx_path.name}")
+    _export_sklearn_onnx(model, len(feat_names), onnx_path)
+    _stamp(f"converting {task}/{size} {framework} → {pb_path.name}")
+    omle_model = from_sklearn(model, X=X_te, feature_names=feat_names,
+                              n_verify=min(5, len(X_te)), n_warmup=10,
+                              verify_atol=1e-3, verify_rtol=1e-3)
+    omle.save(omle_model, str(pb_path))
+    _stamp(f"saved {pb_path.name}  ({pb_path.stat().st_size / 1024:.0f} KB)")
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def _run_xgboost(task, size, is_mc, n_classes, feat_names, X_tr, X_te, y_tr, y_te, force):
@@ -654,7 +767,7 @@ def _run_lgbm(task, size, is_mc, n_classes, feat_names, X_tr, X_te, y_tr, y_te, 
 def run(tasks: list[str], sizes: list[str], force: bool,
         frameworks: list[str] | None = None) -> None:
     if frameworks is None:
-        frameworks = ["xgboost", "lgbm"]
+        frameworks = ["xgboost", "lgbm", *SKLEARN_FRAMEWORKS]
     MODELS_DIR.mkdir(exist_ok=True)
 
     # Adult pipeline task is handled separately (sklearn Pipeline, not bare XGB/LGB)
@@ -687,6 +800,11 @@ def run(tasks: list[str], sizes: list[str], force: bool,
             if "lgbm" in frameworks:
                 _run_lgbm(task, size, is_mc, n_classes, feat_names,
                           X_tr, X_te, y_tr, y_te, force)
+            # No MNIST: a deep forest over 784 features takes minutes to train,
+            # and XGBoost and LightGBM already cover the wide-input case.
+            for fw in SKLEARN_FRAMEWORKS:
+                if fw in frameworks and task != "mnist":
+                    _run_sklearn(fw, task, size, feat_names, X_tr, X_te, y_tr, y_te, force)
 
     print(f"\nAll done. Models written to: {MODELS_DIR}")
 
@@ -701,9 +819,9 @@ def main() -> None:
                         choices=["small", "medium", "large"],
                         default=["small", "medium", "large"])
     parser.add_argument("--frameworks", nargs="+",
-                        choices=["xgboost", "lgbm"],
-                        default=["xgboost", "lgbm"],
-                        help="frameworks to train (default: both)")
+                        choices=["xgboost", "lgbm", *SKLEARN_FRAMEWORKS],
+                        default=["xgboost", "lgbm", *SKLEARN_FRAMEWORKS],
+                        help="frameworks to train (default: all)")
     parser.add_argument("--force",  action="store_true",
                         help="re-train and overwrite existing model files")
     args = parser.parse_args()

@@ -114,6 +114,21 @@ class ModelSchemaNode final : public GraphNode {
   bool batch_mode = false;
   std::string batch_key;
 
+  // The features grouped by source input, with whether a group changes no
+  // value and its column range. prepare() computes them once (the loader
+  // calls it); execute() groups the features itself when it was not called.
+  // Grouping on every call compared 784 source names several times over for
+  // an MNIST input whose one ranged feature changes nothing: 4.7 us of a
+  // one-row prediction that otherwise takes 2.
+  struct SourceGroup {
+    std::string source;
+    std::vector<int> idx;
+    bool all_noop = true;
+    int min_col = 0, max_col = -1;
+  };
+  std::vector<SourceGroup> groups;
+  void prepare();
+
   // Reads each feature from its source column and applies its policies and
   // type, writing it under its name; a matrix source is also replaced, under
   // its own name, by its processed value (columns without a feature

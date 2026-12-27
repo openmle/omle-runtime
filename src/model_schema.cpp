@@ -4,6 +4,8 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "math_utils.h"
@@ -132,29 +134,77 @@ static double processed(const SchemaFeature& f, const Tensor& src, int r) {
   return apply_schema(f, src.get(r, f.col));
 }
 
+// A feature that changes no value: no domain (so nothing is invalid or an
+// outlier) and missing values kept missing. Converters write one per column
+// to carry names and measure levels; applying it used to cost a full pass
+// over the input, 30 columns x 50 000 rows on every call for a model that
+// only describes its columns.
+static bool changes_nothing(const SchemaFeature& f) {
+  const auto& d = f.domain;
+  return f.missing_policy == MissingPolicy::Propagate &&
+         d.kind == CompiledDomain::Kind::None && d.missing_str.empty() &&
+         d.invalid_str.empty() && d.valid_str.empty();
+}
+
+// Features grouped by source, in the order of their first appearance.
+static std::vector<ModelSchemaNode::SourceGroup> make_groups(
+    const std::vector<SchemaFeature>& features) {
+  std::vector<ModelSchemaNode::SourceGroup> gs;
+  for (int i = 0; i < static_cast<int>(features.size()); ++i) {
+    const auto& f = features[i];
+    auto it = std::find_if(gs.begin(), gs.end(),
+                           [&](const auto& g) { return g.source == f.source; });
+    if (it == gs.end()) {
+      gs.push_back({f.source, {}, true, f.col, f.col});
+      it = gs.end() - 1;
+    }
+    it->idx.push_back(i);
+    it->all_noop = it->all_noop && changes_nothing(f);
+    it->min_col = std::min(it->min_col, f.col);
+    it->max_col = std::max(it->max_col, f.col);
+  }
+  return gs;
+}
+
 }  // anonymous namespace
 
-omle::rt::Status ModelSchemaNode::execute(ValueStore& vs, int n_rows) const {
-  // Features grouped by source, in the order of their first appearance.
-  std::vector<std::string> sources;
-  for (const auto& f : features)
-    if (std::find(sources.begin(), sources.end(), f.source) == sources.end())
-      sources.push_back(f.source);
+void ModelSchemaNode::prepare() { groups = make_groups(features); }
 
-  for (const auto& source : sources) {
+omle::rt::Status ModelSchemaNode::execute(ValueStore& vs, int n_rows) const {
+  std::vector<SourceGroup> local;
+  if (groups.empty() && !features.empty()) local = make_groups(features);
+  const auto& gs = groups.empty() ? local : groups;
+
+  for (const auto& g : gs) {
+    const std::string& source = g.source;
     const Tensor& src = vs.get(source);
     // A matrix source is replaced by its processed value; an [N] one is the
     // value of its one feature, which is named after it.
     const bool matrix = src.n_cols > 1;
+    // A float or string matrix keeps its type, so a feature that changes
+    // nothing need not be applied in batch mode, where consumers read the
+    // processed source and no per-feature value is published. When no feature
+    // of the source changes anything, the source is left as it is.
+    const bool keeps_type = src.is_string() ||
+                            src.dtype == omle::rt::DataType::Float64 ||
+                            src.dtype == omle::rt::DataType::Float32;
+    const bool skip_noop = matrix && batch_mode && keeps_type;
+    if (skip_noop && g.all_noop && g.min_col >= 0 && g.max_col < src.n_cols)
+      continue;
     std::vector<std::pair<std::string, Tensor>> outs;
+    // Float32 stays float32; float64 and the integer types come out as
+    // float64, which holds every integer up to 2^53 and can hold a missing
+    // result. Integers used to come out as float32: past 2^24 they rounded,
+    // and the graph after the features computed in float32 where the type
+    // rules (promote_to_float) give float64 for integer inputs.
+    const auto num_dtype = src.dtype == omle::rt::DataType::Float32
+                               ? omle::rt::DataType::Float32
+                               : omle::rt::DataType::Float64;
     Tensor whole;
     if (matrix) {
-      whole = src.is_string() ? Tensor::strings(n_rows, src.n_cols)
-                              : omle::rt::Tensor::dense(
-                                    src.dtype == omle::rt::DataType::Float64
-                                        ? omle::rt::DataType::Float64
-                                        : omle::rt::DataType::Float32,
-                                    n_rows, src.n_cols);
+      whole = src.is_string()
+                  ? Tensor::strings(n_rows, src.n_cols)
+                  : omle::rt::Tensor::dense(num_dtype, n_rows, src.n_cols);
       for (int r = 0; r < n_rows; ++r)
         for (int c = 0; c < src.n_cols; ++c) {
           if (src.is_string()) {
@@ -166,20 +216,50 @@ omle::rt::Status ModelSchemaNode::execute(ValueStore& vs, int n_rows) const {
             whole.at(r, c) = static_cast<float>(src.get(r, c));
         }
     }
-    for (const auto& f : features) {
-      if (f.source != source) continue;
+    for (const int fi : g.idx) {
+      const SchemaFeature& f = features[fi];
       // A feature past the input's columns would read outside the tensor.
       if (f.col < 0 || f.col >= std::max(src.n_cols, 1))
         return {omle::rt::ErrorCode::InvalidArgument,
                 "input feature '" + f.name + "' is column " +
                     std::to_string(f.col) + " of '" + source + "', which has " +
                     std::to_string(src.n_cols) + " columns"};
+      if (skip_noop && changes_nothing(f)) continue;
+      // An [N] float or string input's one feature is published under the
+      // input's own name: one that changes nothing would only copy it.
+      if (!matrix && keeps_type && f.name == source && changes_nothing(f))
+        continue;
       Tensor col;
       if (src.is_string()) {
+        // One hash lookup per value for the common case, an ordinary value
+        // the domain lists as VALID (or does not list, without a VALID list):
+        // it is kept as it is. Anything else takes the full rules. Checking
+        // the three sets separately hashed every string up to three times.
+        constexpr uint8_t kValid = 1, kInvalid = 2, kMissing = 4;
+        const auto& dom = f.domain;
+        std::unordered_map<std::string_view, uint8_t> props;
+        props.reserve(dom.valid_str.size() + dom.invalid_str.size() +
+                      dom.missing_str.size());
+        for (const auto& v : dom.valid_str) props[v] |= kValid;
+        for (const auto& v : dom.invalid_str) props[v] |= kInvalid;
+        for (const auto& v : dom.missing_str) props[v] |= kMissing;
+        const bool closed = !dom.valid_str.empty();
         col = Tensor::strings(n_rows, 1);
         for (int r = 0; r < n_rows; ++r) {
-          const StrVal v = apply_schema(
-              f, StrVal{src.str_at(r, f.col), src.str_is_null(r, f.col)});
+          const std::string& raw = src.str_at(r, f.col);
+          const bool null = src.str_is_null(r, f.col);
+          uint8_t p = 0;
+          if (!null && !props.empty()) {
+            const auto it = props.find(std::string_view(raw));
+            if (it != props.end()) p = it->second;
+          }
+          if (!null && !(p & (kInvalid | kMissing)) &&
+              (!closed || (p & kValid))) {
+            col.str_at(r, 0) = raw;
+            if (matrix) whole.str_at(r, f.col) = raw;
+            continue;
+          }
+          const StrVal v = apply_schema(f, StrVal{raw, null});
           col.str_at(r, 0) = v.s;
           if (v.null) col.set_str_null(r, 0);
           if (matrix) {
@@ -187,7 +267,7 @@ omle::rt::Status ModelSchemaNode::execute(ValueStore& vs, int n_rows) const {
             whole.set_str_null(r, f.col, v.null);
           }
         }
-      } else if (src.dtype == omle::rt::DataType::Float64) {
+      } else if (num_dtype == omle::rt::DataType::Float64) {
         col = omle::rt::Tensor::dense(omle::rt::DataType::Float64, n_rows, 1);
         for (int r = 0; r < n_rows; ++r)
           col.f64_at(r, 0) = processed(f, src, r);

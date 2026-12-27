@@ -488,6 +488,33 @@ PYBIND11_MODULE(omle_ext, m) {
       "Run one predict cycle: zero-copy input view, write output into caller "
       "buffer.");
 
+  // session_predict_f32 at the arrays' own dtypes: a float32 or float64 input,
+  // and an output buffer of float32, float64, int64 or int32.
+  m.def(
+      "session_predict_into",
+      [](uintptr_t session_ptr, const char* in_name, py::array inp,
+         const char* out_name, py::array out) {
+        auto ri = inp.request();
+        auto ro = out.request(true);
+        if (ri.ndim != 2) throw std::invalid_argument("input must be 2-D");
+        if (!(inp.flags() & py::array::c_style) ||
+            !(out.flags() & py::array::c_style))
+          throw std::invalid_argument("arrays must be C-contiguous");
+        auto code = [](const py::dtype& d) -> omle_dtype_t {
+          if (d.is(py::dtype::of<float>())) return OMLE_DTYPE_FLOAT32;
+          if (d.is(py::dtype::of<double>())) return OMLE_DTYPE_FLOAT64;
+          if (d.is(py::dtype::of<int64_t>())) return OMLE_DTYPE_INT64;
+          if (d.is(py::dtype::of<int32_t>())) return OMLE_DTYPE_INT32;
+          throw std::invalid_argument("unsupported array dtype");
+        };
+        check(omle_session_predict_into(
+            reinterpret_cast<omle_session_t*>(session_ptr), in_name,
+            static_cast<int>(ri.shape[0]), static_cast<int>(ri.shape[1]),
+            ri.ptr, code(inp.dtype()), out_name, ro.ptr, code(out.dtype())));
+      },
+      py::arg("session_ptr"), py::arg("in_name"), py::arg("inp"),
+      py::arg("out_name"), py::arg("out"));
+
   // Bind columns + run + write output in one shot (avoids 3 extra Python
   // round-trips).
   m.def(
@@ -567,6 +594,26 @@ PYBIND11_MODULE(omle_ext, m) {
       py::arg("session_ptr"), py::arg("col_data"), py::arg("out"),
       "Predict using pre-registered column schema (no per-call name "
       "overhead).");
+
+  // Run with the registered columns; outputs stay in the session at their own
+  // dtype (session_get_output reads them).
+  m.def(
+      "session_run_registered",
+      [](uintptr_t session_ptr, py::list col_data_py) {
+        std::vector<int> col_types;
+        std::vector<const void*> col_data;
+        std::vector<std::vector<const char*>> str_bufs;
+        std::vector<F32Array> f32_arrs;
+        std::vector<F64Array> f64_arrs;
+        build_col_arrays(col_data_py, col_types, col_data, str_bufs, f32_arrs,
+                         f64_arrs);
+        check(omle_session_run_registered(
+            reinterpret_cast<omle_session_t*>(session_ptr),
+            n_rows_from_col_data(col_data_py), col_data.data()));
+      },
+      py::arg("session_ptr"), py::arg("col_data"),
+      "Run with the registered column schema; read outputs with "
+      "session_get_output.");
 
   // ------------------------------------------------------------------
   // Tensor

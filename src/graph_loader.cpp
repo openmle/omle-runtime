@@ -161,6 +161,13 @@ static void extract_doubles(const P::Tensor& tensor, std::vector<double>& dst) {
   }
 }
 
+// Whether a constant gets a full-precision (double) twin beside its float32
+// copy: FLOAT64, and the integer types, which float32 cannot hold past 2^24.
+static bool keeps_full_precision(const P::Tensor& t) {
+  const auto dt = t.type().dtype();
+  return dt == P::FLOAT64 || dt == P::INT64 || dt == P::INT32;
+}
+
 // Returns true when the tensor's stored dtype is float64.
 static bool tensor_is_f64(const P::Tensor& tensor) {
   if (tensor.type().dtype() == P::FLOAT64) return true;
@@ -370,7 +377,10 @@ static void register_tensor_in_cstore(const P::Tensor& t,
   // tree split threshold and send the row down the wrong branch. Keep a
   // full-precision twin for the operators that need it. The float32 entry
   // above stays the default so every existing kernel is unaffected.
-  if (t.type().dtype() == P::FLOAT64) {
+  // INT32 and INT64 constants too: float32 holds integers exactly only up
+  // to 2^24, so larger MapValues keys or integer labels (IDs, codes) used to
+  // round onto a neighbour, and two keys could collide.
+  if (keeps_full_precision(t)) {
     std::vector<double> d64;
     extract_doubles(t, d64);
     cstore[key + kF64Suffix] = std::make_shared<Tensor>(Tensor::from_doubles(
@@ -1565,6 +1575,27 @@ static IsolationTree convert_isolation_tree(const P::Tree& pt,
   return t;
 }
 
+// SAMMEVote's outputs in the registry's order, prediction then probability,
+// each placed by its declared role; an output without one keeps its position.
+// A slot the node does not declare is empty. Converters before 0.6.1 wrote
+// the probability first, so position alone would swap the two.
+static std::vector<std::string> samme_vote_outputs(const P::Node& node) {
+  std::vector<std::string> out(2);
+  std::vector<std::string> unplaced;
+  for (const auto& o : node.outputs()) {
+    if (o.role() == P::OutputRole::PREDICTION && out[0].empty())
+      out[0] = o.name();
+    else if (o.role() == P::OutputRole::PROBABILITY && out[1].empty())
+      out[1] = o.name();
+    else
+      unplaced.push_back(o.name());
+  }
+  std::size_t next = 0;
+  for (auto& slot : out)
+    if (slot.empty() && next < unplaced.size()) slot = unplaced[next++];
+  return out;
+}
+
 // Map declared node outputs to the score / decision_value / prediction roles of
 // the omle.ml/AnomalyDetection contract. Role is taken from the output's
 // declared role first, then its name; a single unlabelled output means score.
@@ -1916,6 +1947,8 @@ static std::unique_ptr<GraphNode> convert_node_impl(const P::Node& node,
       for (const auto& i : node.inputs())
         gn->in_names.push_back(i.name().value());
       for (const auto& o : node.outputs()) gn->out_names.push_back(o.name());
+      if (node.domain() == "omle.core" && node.op() == "SAMMEVote")
+        gn->out_names = samme_vote_outputs(node);
       gn->node_name = node.name();
       return gn;
     }
@@ -2108,6 +2141,7 @@ static std::unique_ptr<ModelSchemaNode> build_schema_node(
     }
   }
 
+  node->prepare();
   return node;
 }
 
@@ -2415,7 +2449,7 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
       // operator_registry.cpp quietly falls back to the float32 narrowing —
       // the kernels that ask for the twin are exactly the ones for which that
       // rounding is what they were trying to avoid.
-      if (t.type().dtype() == P::FLOAT64) {
+      if (keeps_full_precision(t)) {
         std::vector<double> d64;
         extract_doubles(t, d64);
         cstore[ckey + kF64Suffix] = std::make_shared<Tensor>(

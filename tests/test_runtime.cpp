@@ -864,6 +864,94 @@ TEST(Verification, NonFiniteValuesMustMatch) {
   check(1.1, 1, false);
 }
 
+// A batch split across threads comes back as one thread computes it, for
+// every output dtype. The per-thread chunks used to be joined as float32 or
+// float64 whatever their dtype: an INT64 output (a classifier's labels) came
+// back with half its bytes copied and the rest garbage, and a STRING one
+// crashed the process.
+TEST(Threading, ChunksJoinAtEachOutputsDtype) {
+  P::OMLEModel proto;
+  auto* in = proto.add_inputs();
+  in->set_name("i");
+  in->mutable_type()->set_dtype(P::FLOAT64);
+  in->mutable_type()->add_shape(-1);
+  for (const char* o : {"label", "code", "x"}) proto.add_outputs()->set_name(o);
+  auto* mv = add_op_node(proto, "omle.feature", "MapValues", {"i"}, {"label"});
+  auto* keys = mv->add_attributes();
+  keys->set_name("keys");
+  keys->mutable_tensor()->mutable_type()->set_dtype(P::FLOAT64);
+  keys->mutable_tensor()->mutable_type()->add_shape(3);
+  auto* vals = mv->add_attributes();
+  vals->set_name("values");
+  vals->mutable_tensor()->mutable_type()->set_dtype(P::STRING);
+  vals->mutable_tensor()->mutable_type()->add_shape(3);
+  for (int k = 0; k < 3; ++k) {
+    keys->mutable_tensor()->mutable_float64_data()->add_values(k);
+    vals->mutable_tensor()->mutable_string_data()->add_values(
+        std::string(k + 1, static_cast<char>('a' + k)));
+  }
+  // An INT64 output (Cast to an integer type keeps the float width, so that
+  // NaN stays missing; MapValues with output_dtype INT64 does not).
+  auto* codes =
+      add_op_node(proto, "omle.feature", "MapValues", {"i"}, {"code"});
+  auto* odt = codes->add_attributes();
+  odt->set_name("output_dtype");
+  odt->set_s("INT64");
+  auto* ckeys = codes->add_attributes();
+  ckeys->set_name("keys");
+  ckeys->mutable_tensor()->mutable_type()->set_dtype(P::FLOAT64);
+  ckeys->mutable_tensor()->mutable_type()->add_shape(4);
+  auto* cvals = codes->add_attributes();
+  cvals->set_name("values");
+  cvals->mutable_tensor()->mutable_type()->set_dtype(P::INT64);
+  cvals->mutable_tensor()->mutable_type()->add_shape(4);
+  for (int k = 0; k < 4; ++k) {
+    ckeys->mutable_tensor()->mutable_float64_data()->add_values(k);
+    cvals->mutable_tensor()->mutable_int64_data()->add_values(
+        (int64_t{1} << 40) + k);  // past float32's and int32's range
+  }
+  add_op_node(proto, "omle.core", "Identity", {"i"}, {"x"});
+  std::string bytes;
+  ASSERT_TRUE(proto.SerializeToString(&bytes));
+
+  LoadOptions opts1, opts4;
+  opts1.n_threads = 1;
+  opts4.n_threads = 4;
+  opts4.min_parallel_rows = 1;
+  auto m1 = Model::load(bytes.data(), bytes.size(), opts1).value();
+  auto m4 = Model::load(bytes.data(), bytes.size(), opts4).value();
+
+  // Uneven chunks (1001 rows over 4 threads); key 3 has no label: null.
+  const int n = 1001;
+  std::vector<double> idx(n);
+  for (int r = 0; r < n; ++r) idx[r] = r % 4;
+  Tensor input = Tensor::from_doubles(n, 1, idx);
+  auto res1 = m1->predict({{"i", input}}).value();
+  auto res4 = m4->predict({{"i", input}}).value();
+  for (const char* o : {"label", "code", "x"}) {
+    SCOPED_TRACE(o);
+    const Tensor& a = res1.at(o);
+    const Tensor& b = res4.at(o);
+    ASSERT_EQ(a.dtype, b.dtype);
+    ASSERT_EQ(a.n_rows, n);
+    ASSERT_EQ(b.n_rows, n);
+    ASSERT_EQ(a.n_cols, b.n_cols);
+    for (int r = 0; r < n; ++r) {
+      if (a.is_string()) {
+        ASSERT_EQ(a.str_is_null(r, 0), b.str_is_null(r, 0)) << "row " << r;
+        ASSERT_EQ(a.str_at(r, 0), b.str_at(r, 0)) << "row " << r;
+      } else {
+        ASSERT_EQ(a.get(r, 0), b.get(r, 0)) << "row " << r;
+      }
+    }
+  }
+  EXPECT_EQ(res4.at("code").dtype, omle::rt::DataType::Int64);
+  EXPECT_EQ(res4.at("code").i64_ptr()[1000], int64_t{1} << 40);
+  EXPECT_EQ(res4.at("code").i64_ptr()[999], (int64_t{1} << 40) + 3);
+  EXPECT_EQ(res4.at("label").str_at(1000, 0), "a");
+  EXPECT_TRUE(res4.at("label").str_is_null(999, 0));
+}
+
 TEST(CompositeLoader, OnlyDeclaredInputsAreVisibleUnderTheirLocalNames) {
   P::OMLEModel proto;
   proto.add_inputs()->set_name("X");
@@ -995,6 +1083,71 @@ TEST(InputFeatures, ColumnInputFeatureProcessesTheInput) {
   EXPECT_FLOAT_EQ(y.get(0, 0), 7.0f)
       << "missing replaced by the feature's policy";
   EXPECT_FLOAT_EQ(y.get(1, 0), 2.0f);
+}
+
+// A SAMMEVote model whose two outputs are declared in the given order, each
+// with the given role (OUTPUT_ROLE_UNSPECIFIED for none).
+static P::OMLEModel samme_vote_model(
+    const std::vector<std::pair<std::string, P::OutputRole>>& outs) {
+  P::OMLEModel proto;
+  proto.mutable_metadata()->set_format_version(OMLE_FORMAT_VERSION);
+  for (const char* name : {"v0", "v1"}) {
+    auto* in = proto.add_inputs();
+    in->set_name(name);
+    in->mutable_type()->set_dtype(P::FLOAT32);
+    in->mutable_type()->add_shape(-1);
+  }
+  auto* node = proto.add_nodes();
+  node->set_name("vote");
+  node->set_domain("omle.core");
+  node->set_op("SAMMEVote");
+  node->add_inputs()->mutable_name()->set_value("v0");
+  node->add_inputs()->mutable_name()->set_value("v1");
+  auto* w = node->add_attributes();
+  w->set_name("weights");
+  w->mutable_float64s()->add_values(3.0);
+  w->mutable_float64s()->add_values(1.0);
+  auto* k = node->add_attributes();
+  k->set_name("n_classes");
+  k->set_i(2);
+  for (const auto& [name, role] : outs) {
+    proto.add_outputs()->set_name(name);
+    auto* o = node->add_outputs();
+    o->set_name(name);
+    o->set_role(role);
+  }
+  return proto;
+}
+
+// SAMMEVote's outputs follow the registry, prediction then probability. Each
+// declared output is placed by its role, so a model written with the
+// probability first (converters before 0.6.1) still gets each value right; one
+// without roles is read in the registry's order.
+TEST(Runtime, SAMMEVoteOutputsArePlacedByRole) {
+  const auto check = [](const P::OMLEModel& proto, const std::string& pred,
+                        const std::string& prob) {
+    auto m = load_proto(proto);
+    ASSERT_TRUE(m.ok()) << m.status().message();
+    auto res = m.value()->predict({{"v0", Tensor::from_floats(1, 1, {1.0f})},
+                                   {"v1", Tensor::from_floats(1, 1, {0.0f})}});
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    // Label 1 gets 3/4 - 1/4 = 0.5, label 0 gets -0.5.
+    const Tensor& y = res.value().at(pred);
+    const Tensor& p = res.value().at(prob);
+    EXPECT_EQ(y.n_cols, 1);
+    EXPECT_FLOAT_EQ(y.get(0, 0), 1.0f);
+    ASSERT_EQ(p.n_cols, 2);
+    EXPECT_NEAR(p.get(0, 1), 1.0 / (1.0 + std::exp(-1.0)), 1e-6);
+  };
+  check(samme_vote_model({{"y", P::OutputRole::PREDICTION},
+                          {"p", P::OutputRole::PROBABILITY}}),
+        "y", "p");
+  check(samme_vote_model({{"p", P::OutputRole::PROBABILITY},
+                          {"y", P::OutputRole::PREDICTION}}),
+        "y", "p");
+  check(samme_vote_model({{"y", P::OutputRole::OUTPUT_ROLE_UNSPECIFIED},
+                          {"p", P::OutputRole::OUTPUT_ROLE_UNSPECIFIED}}),
+        "y", "p");
 }
 
 // Versions relative to the one this build reads (from omle.proto's header), so

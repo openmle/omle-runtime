@@ -816,6 +816,57 @@ struct Tensor {
   //
   // Move-only. Use clone() for explicit deep-copy.
   // -----------------------------------------------------------------------
+  // Large buffers are kept per thread when freed and reused for the next
+  // allocation of a similar size, so a model's intermediate tensors do not
+  // page-fault on every call. The system allocator returns large blocks to
+  // the OS on free; on macOS a fresh 5 MB buffer cost about 140 us more to
+  // fill than a reused one, which was a fifth of a 10 000-row linear model.
+  // Bounded: blocks of 256 KB or more, at most 16 of them and 32 MB per
+  // thread (a Spark executor runs many task threads), freed when the thread
+  // exits.
+  struct BlockCache {
+    static constexpr std::size_t kMinBytes = 256u << 10;
+    static constexpr std::size_t kMaxBytes = 32u << 20;
+    static constexpr std::size_t kMaxBlocks = 16;
+    struct Block {
+      uint8_t* ptr;
+      std::size_t cap;
+    };
+    std::vector<Block> blocks;
+    std::size_t bytes = 0;
+    ~BlockCache() {
+      for (auto& b : blocks) delete[] b.ptr;
+    }
+    static BlockCache& local() {
+      thread_local BlockCache cache;
+      return cache;
+    }
+    // A cached block of at least n bytes and at most 2n, best fit.
+    uint8_t* take(std::size_t n, std::size_t& cap) {
+      std::size_t best = blocks.size();
+      for (std::size_t i = 0; i < blocks.size(); ++i)
+        if (blocks[i].cap >= n && blocks[i].cap <= 2 * n &&
+            (best == blocks.size() || blocks[i].cap < blocks[best].cap))
+          best = i;
+      if (best == blocks.size()) return nullptr;
+      uint8_t* p = blocks[best].ptr;
+      cap = blocks[best].cap;
+      bytes -= cap;
+      blocks[best] = blocks.back();
+      blocks.pop_back();
+      return p;
+    }
+    // Keeps the block if there is room; false means the caller frees it.
+    bool give(uint8_t* p, std::size_t cap) {
+      if (cap < kMinBytes || blocks.size() >= kMaxBlocks ||
+          bytes + cap > kMaxBytes)
+        return false;
+      blocks.push_back({p, cap});
+      bytes += cap;
+      return true;
+    }
+  };
+
   class DenseStore {
    public:
     DenseStore() noexcept = default;
@@ -824,9 +875,14 @@ struct Tensor {
     DenseStore& operator=(const DenseStore&) = delete;
 
     DenseStore(DenseStore&& o) noexcept
-        : ptr_(o.ptr_), size_(o.size_), holder_(o.holder_), tag_(o.tag_) {
+        : ptr_(o.ptr_),
+          size_(o.size_),
+          cap_(o.cap_),
+          holder_(o.holder_),
+          tag_(o.tag_) {
       o.ptr_ = nullptr;
       o.size_ = 0;
+      o.cap_ = 0;
       o.holder_ = nullptr;
       o.tag_ = Tag::Empty;
     }
@@ -836,10 +892,12 @@ struct Tensor {
         release();
         ptr_ = o.ptr_;
         size_ = o.size_;
+        cap_ = o.cap_;
         holder_ = o.holder_;
         tag_ = o.tag_;
         o.ptr_ = nullptr;
         o.size_ = 0;
+        o.cap_ = 0;
         o.holder_ = nullptr;
         o.tag_ = Tag::Empty;
       }
@@ -851,18 +909,20 @@ struct Tensor {
     static DenseStore alloc(std::size_t n) {
       DenseStore s;
       if (n == 0) return s;
-      s.ptr_ = new uint8_t[n];
+      if (n >= BlockCache::kMinBytes)
+        s.ptr_ = BlockCache::local().take(n, s.cap_);
+      if (!s.ptr_) {
+        s.ptr_ = new uint8_t[n];
+        s.cap_ = n;
+      }
       s.size_ = n;
       s.tag_ = Tag::OwnedNew;
       return s;
     }
 
     static DenseStore alloc_zeroed(std::size_t n) {
-      DenseStore s;
-      if (n == 0) return s;
-      s.ptr_ = new uint8_t[n]();
-      s.size_ = n;
-      s.tag_ = Tag::OwnedNew;
+      DenseStore s = alloc(n);
+      if (s.ptr_) std::memset(s.ptr_, 0, n);
       return s;
     }
 
@@ -923,13 +983,14 @@ struct Tensor {
 
     uint8_t* ptr_ = nullptr;
     std::size_t size_ = 0;
+    std::size_t cap_ = 0;  // bytes allocated (OwnedNew); >= size_
     void* holder_ = nullptr;
     Tag tag_ = Tag::Empty;
 
     void release() noexcept {
       switch (tag_) {
         case Tag::OwnedNew:
-          delete[] ptr_;
+          if (!BlockCache::local().give(ptr_, cap_)) delete[] ptr_;
           break;
         case Tag::OwnedVecBytes:
           delete static_cast<std::vector<uint8_t>*>(holder_);
@@ -945,6 +1006,7 @@ struct Tensor {
       }
       ptr_ = nullptr;
       size_ = 0;
+      cap_ = 0;
       holder_ = nullptr;
       tag_ = Tag::Empty;
     }
