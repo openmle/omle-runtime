@@ -465,16 +465,19 @@ TEST_F(OpF64Test, OrdinalEncoderLargeNumericTableMatchesScan) {
 
 namespace {
 
-std::shared_ptr<Expr> times_two(const std::string& column) {
+// column * 2, the literal FLOAT64 (double_value), FLOAT32 (float_value) or
+// an integer.
+std::shared_ptr<Expr> times_two(
+    const std::string& column, ScalarVal::Kind kind = ScalarVal::Kind::Double) {
   auto e = std::make_shared<Expr>();
   ExprApply ap;
   ap.function = "mul";
   auto col = std::make_shared<Expr>();
   col->node = ExprColumn{column};
   auto two = std::make_shared<Expr>();
-  ScalarVal sv;
-  sv.kind = ScalarVal::Kind::Double;
-  sv.d = 2.0;
+  ScalarVal sv = kind == ScalarVal::Kind::Float ? ScalarVal::from_float(2.0f)
+                 : kind == ScalarVal::Kind::Int ? ScalarVal::from_int(2)
+                                                : ScalarVal::from_double(2.0);
   two->node = ExprLiteral{sv};
   ap.args = {col, two};
   e->node = ap;
@@ -483,16 +486,47 @@ std::shared_ptr<Expr> times_two(const std::string& column) {
 
 }  // namespace
 
-TEST_F(OpF64Test, DeriveOverFloat32IsFloat32) {
-  auto vs = make_vs();
-  vs.put("x", Tf(2, 1, {1.5f, -2.0f}));
-  AttrVal expr_attr;
-  expr_attr.expr = times_two("x");
-  exec_n(vs, 2, "omle.core", "Derive", {"x"}, {"y"}, {{"expr", expr_attr}});
-  const Tensor& y = vs.get("y");
-  EXPECT_FALSE(is_f64(y));
-  EXPECT_EQ(y.get(0, 0), 3.0);
-  EXPECT_EQ(y.get(1, 0), -4.0);
+TEST_F(OpF64Test, DeriveLiteralsSetThePrecision) {
+  // Format 0.6.2: float32 x times a FLOAT64 literal is float64, times a
+  // FLOAT32 or an integer literal float32.
+  for (auto [kind, f64] : {std::pair{ScalarVal::Kind::Double, true},
+                           std::pair{ScalarVal::Kind::Float, false},
+                           std::pair{ScalarVal::Kind::Int, false}}) {
+    auto vs = make_vs();
+    vs.put("x", Tf(2, 1, {1.5f, -2.0f}));
+    AttrVal expr_attr;
+    expr_attr.expr = times_two("x", kind);
+    exec_n(vs, 2, "omle.core", "Derive", {"x"}, {"y"}, {{"expr", expr_attr}});
+    const Tensor& y = vs.get("y");
+    EXPECT_EQ(is_f64(y), f64) << static_cast<int>(kind);
+    EXPECT_EQ(y.get(0, 0), 3.0);
+    EXPECT_EQ(y.get(1, 0), -4.0);
+  }
+}
+
+TEST_F(OpF64Test, ConstantsSetANodesPrecision) {
+  // A FLOAT64 mean widens float32 data, a FLOAT32 one narrows float64 data.
+  for (auto [x_f64, mean_f64] :
+       {std::pair{false, true}, std::pair{true, false}}) {
+    auto vs = make_vs();
+    if (x_f64)
+      vs.put("x", Td(1, 1, {0.1}));
+    else
+      vs.put("x", Tf(1, 1, {0.1f}));
+    AttrVal mean;
+    mean.kind = AttrVal::Kind::Floats;
+    mean.floats = {0.0};
+    OperatorNode node;
+    node.domain = "omle.feature";
+    node.op = "StandardScaler";
+    node.in_names = {"x"};
+    node.out_names = {"y"};
+    node.attrs = {{"mean", mean}};
+    node.const_width = mean_f64 ? 64 : 32;
+    ASSERT_TRUE(node.execute(vs, 1).ok());
+    EXPECT_EQ(is_f64(vs.get("y")), mean_f64);
+    EXPECT_EQ(is_f64(vs.get("x")), x_f64);  // the input itself is unchanged
+  }
 }
 
 TEST_F(OpF64Test, DeriveWithoutAnExpressionIsAnError) {

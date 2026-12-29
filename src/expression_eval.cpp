@@ -968,4 +968,93 @@ omle::rt::StatusOr<std::vector<uint8_t>> eval_pred(const Pred& pred,
       pred.node);
 }
 
+namespace {
+
+// The calls whose operands are numbers: arithmetic, math, comparisons and
+// the distribution functions. A literal in any other call (cast's target,
+// map_values' keys and values, if's branches) sets no precision.
+bool numeric_call(const std::string& fn) {
+  static const std::unordered_set<std::string> fns = {
+      "add",       "sub",           "mul",          "div",
+      "floordiv",  "mod",           "neg",          "abs",
+      "sum",       "avg",           "product",      "pow",
+      "sqrt",      "exp",           "log",          "log2",
+      "log10",     "ln1p",          "sin",          "cos",
+      "tan",       "asin",          "acos",         "atan",
+      "sinh",      "cosh",          "tanh",         "expm1",
+      "hypot",     "round",         "rint",         "floor",
+      "ceil",      "sign",          "threshold",    "min",
+      "max",       "clip",          "equal",        "not_equal",
+      "less_than", "less_or_equal", "greater_than", "greater_or_equal",
+      "erf",       "stdNormalPDF",  "stdNormalCDF", "stdNormalIDF",
+      "normalPDF", "normalCDF",     "normalIDF"};
+  return fns.count(fn) > 0;
+}
+
+bool boolean_call(const std::string& fn) {
+  static const std::unordered_set<std::string> fns = {
+      "equal",         "not_equal",    "less_than",
+      "less_or_equal", "greater_than", "greater_or_equal",
+      "threshold",     "and",          "or",
+      "xor",           "not",          "in",
+      "not_in",        "is_missing",   "isnull",
+      "is_not_missing"};
+  return fns.count(fn) > 0;
+}
+
+}  // namespace
+
+int literal_width(const std::string& function,
+                  const std::vector<ExprPtr>& args) {
+  if (!numeric_call(fn_base_of(function))) return 0;
+  int w = 0;
+  for (const auto& a : args) {
+    const auto* lit = std::get_if<ExprLiteral>(&a->node);
+    if (!lit) continue;
+    if (lit->value.kind == ScalarVal::Kind::Double)
+      w = 64;
+    else if (lit->value.kind == ScalarVal::Kind::Float && w == 0)
+      w = 32;
+  }
+  return w;
+}
+
+int expr_width(const Expr& expr, const ValueStore& vs) {
+  return std::visit(
+      [&](const auto& node) -> int {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ExprLiteral>) {
+          if (node.value.kind == ScalarVal::Kind::Double) return 64;
+          if (node.value.kind == ScalarVal::Kind::Float) return 32;
+          return 0;
+        } else if constexpr (std::is_same_v<T, ExprColumn>) {
+          if (!vs.has(node.name)) return 0;
+          const auto& t = vs.get(node.name);
+          if (t.is_string()) return 0;
+          return t.dtype == omle::rt::DataType::Float32 ? 32 : 64;
+        } else {
+          const std::string fn = fn_base_of(node.function);
+          if (boolean_call(fn)) return 0;
+          if (fn == "cast") {
+            const std::string to = cast_target(node);
+            if (to == "FLOAT32") return 32;
+            return to == "STRING" ? 0 : 64;
+          }
+          const int lw = literal_width(node.function, node.args);
+          if (lw) return lw;
+          // map_values: the keys (arguments 1, 3, ...) are not results.
+          int w = 0;
+          for (std::size_t k = 0; k < node.args.size(); ++k) {
+            if (fn == "map_values" && k % 2 == 1 && k + 1 < node.args.size())
+              continue;
+            if (fn == "if" && k == 0) continue;
+            const int aw = expr_width(*node.args[k], vs);
+            w = std::max(w, aw);
+          }
+          return w;
+        }
+      },
+      expr.node);
+}
+
 }  // namespace omle::rt::impl

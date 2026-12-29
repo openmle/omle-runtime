@@ -41,6 +41,11 @@ enum class PostTransform : uint8_t {
   Cauchit = 7,
   LogLog = 8,
   SigmoidBinary = 9,
+  // A sigmoid per output, normalized across outputs (one score: the sigmoid).
+  SigmoidNormalized = 10,
+  // (clip(s, -1, 1) + 1) / 2 per output, normalized across outputs, 1/K for a
+  // row of zeros (one score: the unnormalized value).
+  ModifiedHuber = 11,
 };
 
 enum class Aggregation : uint8_t {

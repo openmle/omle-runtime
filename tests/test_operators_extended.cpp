@@ -67,6 +67,34 @@ TEST_F(OpTest, Cast_StringAndUnknownDtypeAreRefused) {
   }
 }
 
+TEST_F(OpTest, Cast_SeveralInputsGiveOneOutputEach) {
+  // omle.core 0.4: out[k] is in[k] cast; the inputs need not share a shape.
+  auto vs = make_vs();
+  vs.put("a", Tf(2, 1, {1.5f, -2.5f}));
+  vs.put("b", Tf(2, 2, {0.1f, 0.2f, 0.3f, 0.4f}));
+  exec_n(vs, 2, "omle.core", "Cast", {"a", "b"}, {"a64", "b64"},
+         {{"output_dtype", astr("FLOAT64")}});
+  EXPECT_EQ(vs.get("a64").dtype, omle::rt::DataType::Float64);
+  EXPECT_EQ(vs.get("b64").dtype, omle::rt::DataType::Float64);
+  EXPECT_EQ(vs.get("a64").n_cols, 1);
+  EXPECT_EQ(vs.get("b64").n_cols, 2);
+  EXPECT_DOUBLE_EQ(vs.get("a64").f64_at(1, 0), -2.5);
+  EXPECT_DOUBLE_EQ(vs.get("b64").f64_at(1, 1), static_cast<double>(0.4f));
+}
+
+TEST_F(OpTest, Cast_NeedsOneOutputPerInput) {
+  auto vs = make_vs();
+  vs.put("a", Tf(1, 1, {1.0f}));
+  vs.put("b", Tf(1, 1, {2.0f}));
+  OperatorNode node;
+  node.domain = "omle.core";
+  node.op = "Cast";
+  node.in_names = {"a", "b"};
+  node.out_names = {"y"};
+  node.attrs = {{"output_dtype", astr("FLOAT64")}};
+  EXPECT_FALSE(node.execute(vs, 1).ok());
+}
+
 TEST_F(OpTest, Reshape) {
   auto vs = make_vs();
   vs.put("x", Tf(2, 3, {1, 2, 3, 4, 5, 6}));

@@ -75,6 +75,19 @@ omle::rt::StatusOr<std::vector<double>> eval_expr(const Expr& expr,
 // string function such as concat); evaluate those with eval_string_expr.
 bool is_string_expr(const Expr& expr, const ValueStore& vs);
 
+// Format 0.6.2: the precision a numeric call's floating-point literals set:
+// 32 when it has FLOAT32 literals and no FLOAT64 one, 64 when it has a
+// FLOAT64 literal, 0 when it has none (or the function is not numeric:
+// conversions, conditionals, mappings, strings and the rest).
+int literal_width(const std::string& function,
+                  const std::vector<ExprPtr>& args);
+
+// The precision of a numeric expression's result: 32 or 64, or 0 when nothing
+// in it sets one (a boolean or string result, a number from strings alone).
+// A literal sets the precision of its call; otherwise a call follows its
+// operands, the widest deciding; an integer column counts as FLOAT64.
+int expr_width(const Expr& expr, const ValueStore& vs);
+
 omle::rt::StatusOr<StrCol> eval_string_expr(const Expr& expr,
                                             const ValueStore& vs, int n_rows);
 

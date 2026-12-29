@@ -211,6 +211,10 @@ static PostTransform convert_pt(P::PostTransform pt) {
       return PostTransform::LogLog;
     case P::SIGMOID_BINARY:
       return PostTransform::SigmoidBinary;
+    case P::SIGMOID_NORMALIZED:
+      return PostTransform::SigmoidNormalized;
+    case P::MODIFIED_HUBER:
+      return PostTransform::ModifiedHuber;
     default:
       return PostTransform::Identity;
   }
@@ -256,6 +260,16 @@ ExprPtr convert_expression(const P::Expression& e) {
       std::vector<ExprPtr> args;
       for (const auto& arg : e.apply().arguments())
         args.push_back(convert_expression(arg));
+      // A FLOAT32 literal sets the precision of a numeric call (format
+      // 0.6.2): its other operands are narrowed to float32 first. The
+      // evaluator computes in double, which a FLOAT64 literal needs no
+      // rewrite for.
+      if (literal_width(e.apply().function(), args) == 32) {
+        for (auto& a : args)
+          if (!std::holds_alternative<ExprLiteral>(a->node))
+            a = make_apply(
+                "cast", {a, make_literal(ScalarVal::from_string("FLOAT32"))});
+      }
       return make_apply(e.apply().function(), std::move(args));
     }
     default:
@@ -469,6 +483,44 @@ static AttributeMap convert_attributes(
     m[a.name()] = std::move(val);
   }
   return m;
+}
+
+// The precision a generic node's floating-point constants set (format
+// 0.6.2): 64 when any FLOAT64 constant (attribute, inline tensor or tensor
+// entry) is present, 32 when all are FLOAT32, 0 when there is none. Integer,
+// string and boolean constants set no precision; an expression's literals set
+// the precision of their own calls (see convert_expression).
+static int constant_width(const P::Node& node, const ConstantMap& raw) {
+  int w = 0;
+  auto see = [&](P::DataType dt) {
+    if (dt == P::FLOAT64)
+      w = 64;
+    else if (dt == P::FLOAT32 && w == 0)
+      w = 32;
+  };
+  for (const auto& a : node.attributes()) {
+    switch (a.value_case()) {
+      case P::Attribute::kF32:
+      case P::Attribute::kFloat32S:
+        see(P::FLOAT32);
+        break;
+      case P::Attribute::kF64:
+      case P::Attribute::kFloat64S:
+        see(P::FLOAT64);
+        break;
+      case P::Attribute::kTensor:
+        see(a.tensor().type().dtype());
+        break;
+      case P::Attribute::kTensorRef: {
+        auto it = raw.find(a.tensor_ref().id());
+        if (it != raw.end() && it->second) see(it->second->type().dtype());
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return w;
 }
 
 // ---------------------------------------------------------------------------
@@ -1306,6 +1358,8 @@ static std::unique_ptr<GraphNode> convert_linear(const P::Node& node,
     gn = make_linear_node(std::move(coeff), std::move(intercept), pt,
                           n_features, n_outputs);
   }
+  gn->score_output = node.outputs_size() == 2 &&
+                     node.outputs(1).role() == P::OutputRole::SCORE;
 
   for (const auto& i : node.inputs()) gn->in_names.push_back(i.name().value());
   for (const auto& o : node.outputs()) gn->out_names.push_back(o.name());
@@ -1940,6 +1994,7 @@ static std::unique_ptr<GraphNode> convert_node_impl(const P::Node& node,
       gn->op = node.op();
       gn->attrs = convert_attributes(
           node.attributes(), const_cast<ConstantStore&>(cstore), node.name());
+      gn->const_width = constant_width(node, raw);
       if (node.domain() == "omle.feature" &&
           (node.op() == "OrdinalEncoder" || node.op() == "TargetEncoder" ||
            node.op() == "OneHotEncoder" || node.op() == "OneHotEncode"))

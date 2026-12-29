@@ -777,7 +777,7 @@ def test_dataframe_missing_an_input_raises():
 # array fed to a FLOAT64 model is computed in float64 (it used to drop the
 # whole model to float32), and float64 data fed to a FLOAT32 model in float32.
 
-def _centering_model(dtype):
+def _centering_model(dtype, const=None):
     import omle
     from omle.ir.enums import DataType
     from omle.ir.interface import InputSpec, OutputSpec
@@ -786,12 +786,14 @@ def _centering_model(dtype):
     from omle.ir.tensor import Tensor as IRTensor
     from omle.ir.types import NameRef, TensorType
     from omle.proto.convert import ir_to_bytes
+    const = DataType.FLOAT64 if const is None else const
+    key = "float64_data" if const == DataType.FLOAT64 else "float32_data"
     node = Node(domain="omle.feature", op="StandardScaler", inputs=[NodeInput(name=NameRef("x"))],
                 outputs=[NodeOutput(name="y")], attributes=[
                     omle.Attribute(name="mean", tensor=IRTensor(
-                        type=TensorType(dtype=DataType.FLOAT64, shape=[1]), float64_data=[1e-9])),
+                        type=TensorType(dtype=const, shape=[1]), **{key: [1e-9]})),
                     omle.Attribute(name="scale", tensor=IRTensor(
-                        type=TensorType(dtype=DataType.FLOAT64, shape=[1]), float64_data=[1.0]))])
+                        type=TensorType(dtype=const, shape=[1]), **{key: [1.0]}))])
     model = OMLEModel(inputs=[InputSpec(name="x", type=TensorType(dtype=dtype, shape=[-1, 1]))],
                       outputs=[OutputSpec(name="y")], nodes=[node])
     return omr.load_bytes(ir_to_bytes(model))
@@ -804,11 +806,14 @@ def test_float64_model_computes_in_float64_whatever_the_array():
         assert np.asarray(m.predict(arr), float).ravel()[0] == 1.0 - 1e-9
 
 
-def test_float32_model_computes_in_float32_whatever_the_array():
+def test_float32_model_computes_at_its_constants_precision_whatever_the_array():
+    # Format 0.6.2: the FLOAT64 mean widens float32 data, so 1 - 1e-9 is kept;
+    # a FLOAT32 mean makes it compute in float32, where 1 - 1e-9 rounds to 1.
     from omle.ir.enums import DataType
-    m = _centering_model(DataType.FLOAT32)
-    for arr in (np.array([[1.0]], np.float32), np.array([[1.0]], np.float64)):
-        assert np.asarray(m.predict(arr), float).ravel()[0] == 1.0   # 1 - 1e-9 rounds to 1
+    for const, want in ((DataType.FLOAT64, 1.0 - 1e-9), (DataType.FLOAT32, 1.0)):
+        m = _centering_model(DataType.FLOAT32, const)
+        for arr in (np.array([[1.0]], np.float32), np.array([[1.0]], np.float64)):
+            assert np.asarray(m.predict(arr), float).ravel()[0] == want, const
 
 
 def _session_mixed_model():
