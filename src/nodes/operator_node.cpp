@@ -20,7 +20,27 @@ omle::rt::Status OperatorNode::execute(ValueStore& vs, int n_rows) const {
   if (!fn)
     return {omle::rt::ErrorCode::UnknownOperator,
             "unknown operator: " + domain + "/" + op};
-  return (*fn)(vs, n_rows, in_names, out_names, attrs);
+  if (const_width == 0) return (*fn)(vs, n_rows, in_names, out_names, attrs);
+  // Each floating-point constant sets the precision of the arithmetic it
+  // takes part in, so a dense float input of the other width is converted
+  // first. The converted copy goes under a name of its own: other readers of
+  // the value keep the original.
+  const auto want = const_width == 64 ? omle::rt::DataType::Float64
+                                      : omle::rt::DataType::Float32;
+  std::vector<std::string> names = in_names;
+  for (auto& name : names) {
+    if (!vs.has(name)) continue;
+    const Tensor& t = vs.get(name);
+    if (t.is_sparse() || t.is_string() || t.dtype == want ||
+        (t.dtype != omle::rt::DataType::Float32 &&
+         t.dtype != omle::rt::DataType::Float64))
+      continue;
+    std::string as = name + (const_width == 64 ? "\001as_f64" : "\001as_f32");
+    if (!vs.has(as))
+      vs.put(as, const_width == 64 ? t.to_float64() : t.to_float32());
+    name = std::move(as);
+  }
+  return (*fn)(vs, n_rows, names, out_names, attrs);
 }
 
 }  // namespace omle::rt::impl

@@ -133,7 +133,11 @@ def footprint(d) -> str:
                     f"{lab[fw]}/{task}" if fw == "linear" else f"{lab[fw]}/{task}/{size}")
             rows.append(f"| {name} | {kb(r.native_file_kb)} | {onnx} | {omle} | "
                         f"{ort_rss} | {omle_rss} |")
-            if fw in ("xgboost", "lgbm") and task == "mnist" and size == "medium":
+            # A run without MNIST large (it was once left out for memory) keeps
+            # its row, marked as not run.
+            if (fw in ("xgboost", "lgbm") and task == "mnist" and size == "medium"
+                    and not ((d.framework == fw) & (d.task == "mnist")
+                             & (d["size"] == "large")).any()):
                 rows.append(f"| {lab[fw]}/mnist/large | — | — | — | — | — |")
     return "\n".join(rows)
 

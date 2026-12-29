@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <vector>
+
 #include "linear_node.h"
 #include "post_transform.h"
 #include "runtime_tensor.h"
@@ -146,4 +148,31 @@ TEST(PostTransformTest, InverseLinks) {
   EXPECT_DOUBLE_EQ(apply(0.5, PostTransform::CLogLog), 0.807704354452035);
   EXPECT_DOUBLE_EQ(apply(2.0, PostTransform::Cauchit), 0.8524163823495667);
   EXPECT_DOUBLE_EQ(apply(0.5, PostTransform::LogLog), 0.545239211892605);
+}
+
+// SIGMOID_NORMALIZED and MODIFIED_HUBER: scikit-learn's SGDClassifier
+// predict_proba for log_loss over K > 2 classes and for modified_huber. The
+// expected values are computed from their formulas.
+TEST(PostTransformTest, SigmoidNormalizedAndModifiedHuber) {
+  std::vector<double> s = {0.5, -1.0, 2.0};
+  apply_post_transform(s.data(), 1, 3, PostTransform::SigmoidNormalized);
+  EXPECT_DOUBLE_EQ(s[0], 0.35123580475706206);
+  EXPECT_DOUBLE_EQ(s[1], 0.15175586874890262);
+  EXPECT_DOUBLE_EQ(s[2], 0.49700832649403537);
+
+  std::vector<double> h = {0.4,  -3.0, 1.5,    // clipped: q = 0.7, 0, 1
+                           -2.0, -1.0, -5.0};  // all q = 0: uniform
+  apply_post_transform(h.data(), 2, 3, PostTransform::ModifiedHuber);
+  EXPECT_DOUBLE_EQ(h[0], 0.4117647058823529);
+  EXPECT_DOUBLE_EQ(h[1], 0.0);
+  EXPECT_DOUBLE_EQ(h[2], 0.5882352941176471);
+  for (int j = 3; j < 6; ++j) EXPECT_DOUBLE_EQ(h[j], 1.0 / 3.0);
+
+  // One score (two classes): the positive class's value, unnormalized.
+  double b = 0.5;
+  apply_post_transform(&b, 1, 1, PostTransform::SigmoidNormalized);
+  EXPECT_DOUBLE_EQ(b, 0.6224593312018546);
+  b = 0.4;
+  apply_post_transform(&b, 1, 1, PostTransform::ModifiedHuber);
+  EXPECT_DOUBLE_EQ(b, 0.7);
 }

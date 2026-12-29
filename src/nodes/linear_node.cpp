@@ -21,9 +21,13 @@ struct LinearNode::Impl {
   virtual int n_outputs() const noexcept = 0;
   virtual omle::rt::DataType dtype() const noexcept = 0;
   virtual PostTransform post_transform() const noexcept = 0;
-  // Compute raw scores. features and output must match dtype().
+  // Compute scores, post-transform applied. features and output must match
+  // dtype().
   virtual void compute(const void* features, int n_rows,
                        void* output) const = 0;
+  // The scores before the post-transform.
+  virtual void compute_raw(const void* features, int n_rows,
+                           void* output) const = 0;
   virtual ~Impl() = default;
 };
 
@@ -334,15 +338,21 @@ struct LinearImplT final : LinearNode::Impl {
                                           : omle::rt::DataType::Float32;
   }
 
-  void compute(const void* features_raw, int n_rows,
-               void* output_raw) const override {
+  void compute_raw(const void* features_raw, int n_rows,
+                   void* output_raw) const override {
     const T* features = static_cast<const T*>(features_raw);
     T* output = static_cast<T*>(output_raw);
     if (model.n_outputs == 1)
       predict_single_output(model, features, n_rows, output);
     else
       predict_multi_output(model, features, n_rows, output);
-    apply_post_transform(output, n_rows, model.n_outputs, model.post_transform);
+  }
+
+  void compute(const void* features_raw, int n_rows,
+               void* output_raw) const override {
+    compute_raw(features_raw, n_rows, output_raw);
+    apply_post_transform(static_cast<T*>(output_raw), n_rows, model.n_outputs,
+                         model.post_transform);
   }
 };
 
@@ -427,10 +437,29 @@ omle::rt::Status LinearNode::execute(ValueStore& vs, int n_rows) const {
   const int n_out = impl_->n_outputs();
   const bool f64 = (dt == omle::rt::DataType::Float64);
   omle::rt::Tensor scores = omle::rt::Tensor::dense(dt, n_rows, n_out);
+  // A multiclass modified Huber's label is the largest decision value, not
+  // the largest probability: clipping ties the probabilities of every class
+  // whose value is 1 or more. Its labels come from the raw scores.
+  const bool raw_label =
+      impl_->post_transform() == PostTransform::ModifiedHuber && n_out > 1 &&
+      out_names.size() == 2;
+  std::vector<int64_t> raw_labels;
   with_width(f64, [&](auto tag) {
     using T = decltype(tag);
-    impl_->compute((const void*)data_w<T>(features), n_rows,
-                   (void*)data_w<T>(scores));
+    if (!raw_label) {
+      impl_->compute((const void*)data_w<T>(features), n_rows,
+                     (void*)data_w<T>(scores));
+      return;
+    }
+    T* sp = data_w<T>(scores);
+    impl_->compute_raw((const void*)data_w<T>(features), n_rows, (void*)sp);
+    raw_labels.resize(static_cast<std::size_t>(n_rows));
+    for (int r = 0; r < n_rows; ++r) {
+      const T* row = sp + static_cast<std::size_t>(r) * n_out;
+      raw_labels[r] = static_cast<int64_t>(
+          std::distance(row, std::max_element(row, row + n_out)));
+    }
+    apply_post_transform(sp, n_rows, n_out, PostTransform::ModifiedHuber);
   });
 
   if (out_names.size() == 2) {
@@ -438,7 +467,16 @@ omle::rt::Status LinearNode::execute(ValueStore& vs, int n_rows) const {
     omle::rt::Tensor pred =
         omle::rt::Tensor::dense(omle::rt::DataType::Int64, n_rows, 1);
     int64_t* pp = pred.i64_ptr();
-    if (n_out == 1) {
+    if (n_out == 1 && score_output) {
+      // Binary decision value d: the label is d > 0 (sklearn's
+      // LinearClassifierMixin.predict), and d is the score itself.
+      with_width(f64, [&](auto tag) {
+        using T = decltype(tag);
+        const T* sp = data_w<T>(scores);
+        for (int r = 0; r < n_rows; ++r) pp[r] = sp[r] > T(0) ? 1 : 0;
+      });
+      vs.put(out_names[1], std::move(scores));
+    } else if (n_out == 1) {
       // Binary: expand (n,1) → (n,2): [1-p, p]
       omle::rt::Tensor prob2 = omle::rt::Tensor::dense(dt, n_rows, 2);
       with_width(f64, [&](auto tag) {
@@ -465,8 +503,9 @@ omle::rt::Status LinearNode::execute(ValueStore& vs, int n_rows) const {
         const T* sp = data_w<T>(scores);
         for (int r = 0; r < n_rows; ++r) {
           const T* row = sp + r * n_out;
-          pp[r] = static_cast<int64_t>(
-              std::distance(row, std::max_element(row, row + n_out)));
+          pp[r] = raw_label ? raw_labels[r]
+                            : static_cast<int64_t>(std::distance(
+                                  row, std::max_element(row, row + n_out)));
         }
       });
     }

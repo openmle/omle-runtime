@@ -136,37 +136,37 @@ memory are in [`benchmark/README.md`](benchmark/README.md).
 
 | Model | batch 1 | batch 10 | batch 100 | batch 1 000 | batch 10 000 |
 |-------|----------:|----------:|----------:|----------:|----------:|
-| xgb/regression | 12.56x / **27.86x** | 5.00x / **9.95x** | 0.98x / **2.61x** | 0.32x / **1.48x** | 0.26x / **1.38x** |
-| xgb/binary | 9.50x / **20.46x** | 3.94x / **10.00x** | 0.87x / **2.92x** | 0.53x / **1.65x** | 0.50x / **1.39x** |
-| xgb/multiclass | 6.48x / **16.47x** | 1.36x / **4.36x** | 0.31x / **1.71x** | 0.24x / **1.18x** | 0.23x / **1.09x** |
-| xgb/mnist | 7.22x / **16.39x** | 1.86x / **4.46x** | 0.39x / **2.06x** | 0.28x / **1.47x** | 0.27x / **1.56x** |
-| lgbm/regression | 4.12x / **7.03x** | 2.99x / **4.55x** | 2.03x / **3.66x** | 0.86x / **3.58x** | 0.75x / **3.59x** |
-| lgbm/binary | 2.97x / **6.41x** | 1.21x / **4.46x** | 1.34x / **3.63x** | 1.43x / **3.38x** | 1.55x / **3.44x** |
-| lgbm/multiclass | 2.01x / **3.97x** | 1.18x / **3.39x** | 0.78x / **3.72x** | 0.70x / **3.79x** | 0.69x / **3.72x** |
-| lgbm/mnist | 2.23x / **4.20x** | 1.30x / **3.22x** | 0.77x / **3.13x** | 0.67x / **3.00x** | 0.66x / **2.59x** |
+| xgb/regression | 12.16x / **24.67x** | 5.01x / **10.02x** | 1.01x / **2.61x** | 0.33x / **1.48x** | 0.28x / **1.36x** |
+| xgb/binary | 9.45x / **20.59x** | 3.94x / **10.20x** | 0.89x / **2.92x** | 0.53x / **1.65x** | 0.49x / **1.40x** |
+| xgb/multiclass | 6.59x / **16.41x** | 1.28x / **4.38x** | 0.31x / **1.75x** | 0.24x / **1.19x** | 0.23x / **1.09x** |
+| xgb/mnist | 7.09x / **15.97x** | 1.86x / **4.48x** | 0.40x / **2.06x** | 0.29x / **1.78x** | 0.27x / **1.53x** |
+| lgbm/regression | 3.94x / **7.28x** | 2.92x / **4.70x** | 2.21x / **3.57x** | 0.87x / **3.60x** | 0.74x / **3.52x** |
+| lgbm/binary | 3.03x / **6.48x** | 1.21x / **4.36x** | 1.36x / **3.52x** | 1.57x / **3.58x** | 1.55x / **3.40x** |
+| lgbm/multiclass | 1.97x / **3.95x** | 1.27x / **3.32x** | 0.77x / **3.64x** | 0.69x / **3.70x** | 0.69x / **3.72x** |
+| lgbm/mnist | 2.25x / **4.06x** | 1.38x / **2.89x** | 0.79x / **3.00x** | 0.70x / **3.07x** | 0.67x / **2.21x** |
 | sklearn-rf/regression | 655.28x / **1050.40x** | 176.76x / **179.61x** | 13.48x / **34.65x** | 2.02x / **9.41x** | 1.01x / **5.12x** |
 | sklearn-rf/binary | 603.44x / **930.56x** | 203.88x / **258.24x** | 25.54x / **36.57x** | 4.01x / **4.24x** | 1.22x / **1.34x** |
 | sklearn-rf/multiclass | 419.16x / **596.10x** | 90.09x / **128.89x** | 8.34x / **23.60x** | 1.36x / **4.56x** | 0.39x / **1.31x** |
-| sklearn-linear/regression | 40.92x / **73.44x** | 39.28x / **62.84x** | 29.86x / **47.78x** | 9.24x / **15.69x** | 2.25x / **5.03x** |
-| sklearn-linear/binary | 37.61x / **69.36x** | 33.31x / **59.08x** | 16.43x / **24.26x** | 3.14x / **5.48x** | 0.98x / **2.36x** |
-| sklearn-linear/multiclass | 35.31x / **61.13x** | 27.73x / **39.72x** | 9.68x / **10.75x** | 1.98x / **2.36x** | 0.99x / **1.18x** |
-| adult pipeline | 20.33x / **131.39x** | 18.32x / **92.09x** | 12.86x / **31.51x** | 3.24x / **6.15x** | 1.57x / **2.62x** |
+| sklearn-linear/regression | 40.01x / **66.99x** | 37.96x / **59.89x** | 28.70x / **43.97x** | 8.85x / **17.49x** | 2.25x / **6.68x** |
+| sklearn-linear/binary | 38.11x / **62.71x** | 33.71x / **57.23x** | 16.59x / **35.67x** | 3.18x / **9.98x** | 0.93x / **2.90x** |
+| sklearn-linear/multiclass | 35.06x / **59.12x** | 28.05x / **44.90x** | 9.53x / **14.89x** | 1.94x / **3.36x** | 1.00x / **1.99x** |
+| adult pipeline | 19.55x / **138.34x** | 18.68x / **101.25x** | 13.15x / **32.86x** | 3.16x / **6.11x** | 1.43x / **2.20x** |
 
 **OMLE is ahead of ONNX Runtime in every cell above**, and in all but one of the
-185 cells of the full run (every model at three sizes, five batch sizes each):
+195 cells of the full run (every model at three sizes, five batch sizes each):
 the large binary random forest at batch 1, by 0.3 µs of 7.
 
 **Small batches are where the margin over native is largest.** At batch 1 OMLE
-is 16–28x faster than XGBoost and 4.0–7.0x faster than LightGBM, because neither
+is 16–25x faster than XGBoost and 4.0–7.3x faster than LightGBM, because neither
 framework's entry point is built for one row — XGBoost constructs a `DMatrix`
 per call. scikit-learn's per-call validation and dispatch cost more still, so
-OMLE is 61–73x faster on its linear models, about 600–1 050x on its random forests,
-and 131x on the adult pipeline, whose native path re-runs the whole
+OMLE is 59–67x faster on its linear models, about 600–1 050x on its random forests,
+and 138x on the adult pipeline, whose native path re-runs the whole
 `ColumnTransformer` every call while OMLE compiles it into the graph.
 
 **The margin narrows with batch size but does not invert.** At batch 10 000 OMLE
-holds 1.09–1.56x over XGBoost, 2.6–3.7x over LightGBM, 5.0–5.1x on the random forest
-regressor and linear regression, 1.2–2.4x on the classifiers, and 2.6x on the
+holds 1.09–1.53x over XGBoost, 2.2–3.7x over LightGBM, 5.1x on the random forest
+regressor, 6.7x on linear regression, 1.3–2.9x on the classifiers, and 2.2x on the
 adult pipeline. ORT is the contrast: at batch 10 000 it falls below native on most
 models, to 0.23x on `xgb/multiclass`, so it is a latency engine here.
 

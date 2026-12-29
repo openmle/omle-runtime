@@ -541,45 +541,52 @@ static omle::rt::Status op_cast(ValueStore& vs, int n_rows,
                                 const std::vector<std::string>& out,
                                 const AttributeMap& attrs) {
   if (in.empty() || out.empty()) return {};
+  // One output per input, in order (omle.core 0.4): out[k] is in[k] cast.
+  if (in.size() != out.size())
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.core/Cast: one output per input; the node has " +
+                std::to_string(in.size()) + " inputs and " +
+                std::to_string(out.size()) + " outputs"};
   // A DataType name; the capitals are the spec's, lowercase is still read.
   std::string dtype = attr_s(attrs, "output_dtype", "FLOAT32");
   for (auto& ch : dtype)
     ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-  const Tensor& src = vs.get(in[0]);
-  if (src.is_string())
-    return {omle::rt::ErrorCode::InvalidArgument,
-            "omle.core/Cast: a STRING input is not cast"};
   if (dtype != "FLOAT32" && dtype != "FLOAT64" && dtype != "INT32" &&
       dtype != "INT64")
     return {omle::rt::ErrorCode::InvalidArgument,
             "omle.core/Cast: output_dtype '" + dtype +
                 "' is not FLOAT32, FLOAT64, INT32 or INT64"};
 
-  // Cast used to funnel every request through to_float32(), so the one thing
-  // the operator exists to do -- change width -- it could not do. Asking for
-  // float64 gave float32, and asking for an integer type rounded in float32:
-  // above 2^24 consecutive integers are not representable, so the rounding
-  // landed on a neighbour of the intended value.
-  if (dtype == "FLOAT64") {
-    vs.put(out[0], src.to_float64());
-    return {};
+  for (size_t k = 0; k < in.size(); ++k) {
+    const Tensor& src = vs.get(in[k]);
+    if (src.is_string())
+      return {omle::rt::ErrorCode::InvalidArgument,
+              "omle.core/Cast: a STRING input is not cast"};
+
+    // Cast used to funnel every request through to_float32(), so the one
+    // thing the operator exists to do -- change width -- it could not do.
+    // Asking for float64 gave float32, and asking for an integer type rounded
+    // in float32: above 2^24 consecutive integers are not representable, so
+    // the rounding landed on a neighbour of the intended value.
+    if (dtype == "FLOAT64") {
+      vs.put(out[k], src.to_float64());
+    } else if (dtype == "INT32" || dtype == "INT64") {
+      // Truncate toward zero (numpy astype, Spark CAST), keeping the width:
+      // narrowing here would undo the exactness that made the integer cast
+      // meaningful. NaN (missing) stays NaN. Up to 0.5.6 this rounded.
+      Tensor result = with_width(wants_f64(src), [&](auto tag) {
+        using T = decltype(tag);
+        Tensor res = owned_of(src, Width<T>::kDtype);
+        T* p = data_w<T>(res);
+        for (int i = 0, n = static_cast<int>(res.numel()); i < n; ++i)
+          p[i] = std::trunc(p[i]);
+        return res;
+      });
+      vs.put(out[k], std::move(result));
+    } else {
+      vs.put(out[k], src.to_float32());
+    }
   }
-  if (dtype == "INT32" || dtype == "INT64") {
-    // Truncate toward zero (numpy astype, Spark CAST), keeping the width:
-    // narrowing here would undo the exactness that made the integer cast
-    // meaningful. NaN (missing) stays NaN. Up to 0.5.6 this rounded.
-    Tensor result = with_width(wants_f64(src), [&](auto tag) {
-      using T = decltype(tag);
-      Tensor res = owned_of(src, Width<T>::kDtype);
-      T* p = data_w<T>(res);
-      for (int i = 0, n = static_cast<int>(res.numel()); i < n; ++i)
-        p[i] = std::trunc(p[i]);
-      return res;
-    });
-    vs.put(out[0], std::move(result));
-    return {};
-  }
-  vs.put(out[0], src.to_float32());
   return {};
 }
 
@@ -719,9 +726,12 @@ static omle::rt::Status op_derive(ValueStore& vs, int n_rows,
 
   // Multi-column fast path: evaluate expr once per input column via a
   // child scope that shadows the input name with a 1-column slice.
+  // The result's precision (format 0.6.2): what the expression's literals
+  // and operands set, or the inputs' when nothing in it sets one.
+  const int width = expr_width(*it->second.expr, vs);
   if (!in.empty() && vs.get(in[0]).n_cols > 1) {
     const int n_cols = vs.get(in[0]).n_cols;
-    OutBuf result(any_f64(vs, in), n_rows, n_cols);
+    OutBuf result(width ? width == 64 : any_f64(vs, in), n_rows, n_cols);
     for (int c = 0; c < n_cols; ++c) {
       ValueStore child = vs.child_scope(&vs);
       const Tensor& src = vs.get(in[0]);
@@ -758,7 +768,7 @@ static omle::rt::Status op_derive(ValueStore& vs, int n_rows,
   for (const auto& nm : in)
     if (vs.has(nm) && vs.get(nm).dtype == omle::rt::DataType::Float32)
       any_f32 = true;
-  if (any_f64(vs, in) || !any_f32) {
+  if (width == 64 || (width == 0 && (any_f64(vs, in) || !any_f32))) {
     t.set_doubles(std::move(values));
   } else {
     std::vector<float> narrowed(values.begin(), values.end());
@@ -3089,7 +3099,13 @@ static omle::rt::Status op_map_values(ValueStore& vs, int n_rows,
     vs.put(out[0], std::move(t).value());
     return {};
   }
-  OutBuf result(!src.is_string() && wants_f64(src), n_rows, src.n_cols);
+  // A float output_dtype is the result's type (the registry's type rule);
+  // without one, the width the node computes at (its constants', format
+  // 0.6.2: the input has been widened or narrowed to it).
+  const bool f64 = dt == "FLOAT64"   ? true
+                   : dt == "FLOAT32" ? false
+                                     : !src.is_string() && wants_f64(src);
+  OutBuf result(f64, n_rows, src.n_cols);
   for (int i = 0, n = static_cast<int>(src.numel()); i < n; ++i)
     result.set(i / nc, i % nc, value_at(i / nc, i % nc));
   vs.put(out[0], result.take());

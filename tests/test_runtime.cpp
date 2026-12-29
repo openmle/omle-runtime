@@ -1150,6 +1150,100 @@ TEST(Runtime, SAMMEVoteOutputsArePlacedByRole) {
         "y", "p");
 }
 
+// A binary Linear classifier without probabilities (RidgeClassifier, a
+// Perceptron): no post-transform, its second output a SCORE. The label is
+// d > 0 and the score is d in one column; read as a probability, d = 0.3
+// would have been labelled 0 and expanded to [0.7, 0.3].
+TEST(Runtime, LinearScoreOutputIsTheDecisionValue) {
+  P::OMLEModel proto;
+  proto.mutable_metadata()->set_format_version(OMLE_FORMAT_VERSION);
+  auto* in = proto.add_inputs();
+  in->set_name("x");
+  in->mutable_type()->set_dtype(P::FLOAT64);
+  in->mutable_type()->add_shape(-1);
+  auto* node = proto.add_nodes();
+  node->set_name("ridge");
+  node->set_domain("omle.ml");
+  node->set_op("Linear");
+  node->add_inputs()->mutable_name()->set_value("x");
+  auto* lin = node->mutable_linear();
+  lin->set_task_type(P::BINARY);
+  auto* coef = lin->mutable_coefficients()->mutable_tensor();
+  coef->mutable_type()->set_dtype(P::FLOAT64);
+  coef->mutable_type()->add_shape(1);
+  coef->mutable_float64_data()->add_values(1.0);
+  for (const auto& [name, role] :
+       std::vector<std::pair<std::string, P::OutputRole>>{
+           {"y", P::OutputRole::PREDICTION}, {"d", P::OutputRole::SCORE}}) {
+    proto.add_outputs()->set_name(name);
+    auto* o = node->add_outputs();
+    o->set_name(name);
+    o->set_role(role);
+  }
+  auto m = load_proto(proto);
+  ASSERT_TRUE(m.ok()) << m.status().message();
+  auto x = Tensor::dense(omle::rt::DataType::Float64, 3, 1);
+  x.f64_at(0, 0) = 0.3;
+  x.f64_at(1, 0) = -0.2;
+  x.f64_at(2, 0) = 0.0;
+  auto res = m.value()->predict({{"x", std::move(x)}});
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  const Tensor& y = res.value().at("y");
+  const Tensor& d = res.value().at("d");
+  EXPECT_EQ(d.n_cols, 1);
+  EXPECT_DOUBLE_EQ(d.get(0, 0), 0.3);
+  EXPECT_DOUBLE_EQ(d.get(1, 0), -0.2);
+  EXPECT_EQ(y.get(0, 0), 1.0);
+  EXPECT_EQ(y.get(1, 0), 0.0);
+  EXPECT_EQ(y.get(2, 0), 0.0) << "d = 0 is class 0, as in scikit-learn";
+}
+
+// A multiclass MODIFIED_HUBER Linear classifier: its label is the largest
+// decision value, as SGDClassifier(loss="modified_huber").predict gives it.
+// Decision values [1.5, 3, 0] give probabilities [0.4, 0.4, 0.2]: their first
+// maximum is class 0, the decision values' is class 1.
+TEST(Runtime, ModifiedHuberLabelIsTheLargestDecisionValue) {
+  P::OMLEModel proto;
+  proto.mutable_metadata()->set_format_version(OMLE_FORMAT_VERSION);
+  auto* in = proto.add_inputs();
+  in->set_name("x");
+  in->mutable_type()->set_dtype(P::FLOAT64);
+  in->mutable_type()->add_shape(-1);
+  auto* node = proto.add_nodes();
+  node->set_name("sgd");
+  node->set_domain("omle.ml");
+  node->set_op("Linear");
+  node->add_inputs()->mutable_name()->set_value("x");
+  auto* lin = node->mutable_linear();
+  lin->set_task_type(P::MULTICLASS);
+  lin->set_post_transform(P::MODIFIED_HUBER);
+  auto* coef = lin->mutable_coefficients()->mutable_tensor();
+  coef->mutable_type()->set_dtype(P::FLOAT64);
+  coef->mutable_type()->add_shape(3);
+  coef->mutable_type()->add_shape(1);
+  for (double w : {1.5, 3.0, 0.0}) coef->mutable_float64_data()->add_values(w);
+  for (const auto& [name, role] :
+       std::vector<std::pair<std::string, P::OutputRole>>{
+           {"y", P::OutputRole::PREDICTION},
+           {"p", P::OutputRole::PROBABILITY}}) {
+    proto.add_outputs()->set_name(name);
+    auto* o = node->add_outputs();
+    o->set_name(name);
+    o->set_role(role);
+  }
+  auto m = load_proto(proto);
+  ASSERT_TRUE(m.ok()) << m.status().message();
+  auto x = Tensor::dense(omle::rt::DataType::Float64, 1, 1);
+  x.f64_at(0, 0) = 1.0;
+  auto res = m.value()->predict({{"x", std::move(x)}});
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  const Tensor& p = res.value().at("p");
+  EXPECT_DOUBLE_EQ(p.get(0, 0), 0.4);
+  EXPECT_DOUBLE_EQ(p.get(0, 1), 0.4);
+  EXPECT_DOUBLE_EQ(p.get(0, 2), 0.2);
+  EXPECT_EQ(res.value().at("y").get(0, 0), 1.0);
+}
+
 // Versions relative to the one this build reads (from omle.proto's header), so
 // a format bump needs no edit here. This MAJOR at the same or an older MINOR
 // is read; a newer MINOR or another MAJOR warns.

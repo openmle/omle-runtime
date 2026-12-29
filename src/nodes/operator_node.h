@@ -14,6 +14,10 @@ class OperatorNode final : public GraphNode {
   std::string domain;
   std::string op;
   AttributeMap attrs;
+  // The precision the node's floating-point constants set (format 0.6.2):
+  // 64 when any is FLOAT64, 32 when all are FLOAT32, 0 when it has none.
+  // Its float inputs are widened or narrowed to it before it runs.
+  int const_width = 0;
 
   omle::rt::Status execute(ValueStore& vs, int n_rows) const override;
 };

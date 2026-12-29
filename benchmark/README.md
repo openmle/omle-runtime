@@ -73,8 +73,8 @@ Five frameworks, 80/20 train/test split, seed 42:
 | large | 1 000 | 8 (mc: 5) | 200, depth 5 | 500 trees, depth 16 |
 
 MNIST uses fewer estimators because its 56k-row training set is 40× larger than
-Digits, making each boosting round proportionally more expensive. MNIST `large`
-is not run (see *Footprint*), and the scikit-learn models skip MNIST: a deep
+Digits, making each boosting round proportionally more expensive. The
+scikit-learn models skip MNIST: a deep
 forest over 784 features takes minutes to train, and the boosted models already
 cover the wide-input case. A linear model has no size to scale; it is there to
 measure per-call overhead, where the computation itself is negligible.
@@ -83,7 +83,8 @@ measure per-call overhead, where the computation itself is negligible.
 
 OMLE and ORT predictions are both verified against the native framework before
 benchmarking, on the full test set. Tolerance: absolute error ≤ 1e-4 (5e-2 for
-the adult pipeline, explained below). Every model passes for both engines.
+the adult pipeline, where ORT needs it, explained below). Every model passes
+for both engines.
 
 A converter that produces a fast but inaccurate model should not be able to
 hide behind a good latency number, so both engines are checked on every task
@@ -100,33 +101,41 @@ comparison itself.
 | lgbm/regression | 0.00e+00 | 3.34e-06 – 1.19e-05 |
 | lgbm/binary | 0.00e+00 | 1.19e-07 – 6.56e-07 |
 | lgbm/multiclass | 0.00e+00 | 2.98e-07 – 1.19e-06 |
-| lgbm/mnist | 0.00e+00 | 3.58e-07 – 5.36e-07 |
+| lgbm/mnist | 0.00e+00 | 3.58e-07 – 7.75e-07 |
 | sklearn-rf/regression | 0.00e+00 | 1.91e-06 – 1.26e-05 |
 | sklearn-rf/binary | 0.00e+00 | 6.56e-07 – 5.78e-06 |
 | sklearn-rf/multiclass | 0.00e+00 | 6.56e-07 – 5.78e-06 |
 | sklearn-linear/regression | 1.91e-06 | 9.54e-07 |
-| sklearn-linear/binary | 1.19e-07 | 1.19e-07 |
-| sklearn-linear/multiclass | 6.41e-07 | 2.38e-07 |
-| adult pipeline | 9.89e-03 – 1.99e-02 | 9.89e-03 – 1.99e-02 |
+| sklearn-linear/binary | 5.96e-08 | 1.19e-07 |
+| sklearn-linear/multiclass | 6.56e-07 | 2.38e-07 |
+| adult pipeline | 0.00e+00 | 9.89e-03 – 1.99e-02 |
 
-OMLE is bit-exact on every LightGBM model and every scikit-learn random forest,
-and on XGBoost regression; the XGBoost classifiers differ by float32 rounding in
-the sigmoid or softmax, which XGBoost itself computes in float32. ORT stays
-within 2e-5 everywhere. Earlier revisions of this file reported the LightGBM
+OMLE is bit-exact on every LightGBM model, every scikit-learn random forest, the
+adult pipeline, and XGBoost regression; the XGBoost classifiers differ by
+float32 rounding in the sigmoid or softmax, which XGBoost itself computes in
+float32. The linear models compute in float32, as scikit-learn does on this
+float32 data, and differ from it in the last bits of a float32 sum. ORT stays
+within 2e-5 everywhere but the adult pipeline. Earlier revisions of this file reported the LightGBM
 regression `.onnx` export drifting to 7e-2 – 9e-2 as the forest grew; with
 onnxmltools 1.17 that is gone (7.15e-06 at 500 trees, 1.19e-05 at 1000).
 
 ### Adult pipeline
 
-Tolerance here is 5e-2 rather than 1e-4 because the error is not rounding but
-routing, and OMLE and ORT agree with each other to three significant figures
-(1.80e-02, 9.89e-03 and 1.99e-02 for small, medium and large). The model
-declares its six numeric columns as `FLOAT32`, as the training data is, so a
-value is rounded at the boundary before any scaling, while scikit-learn's
-`StandardScaler` carries it in float64. That is enough for a sample sitting on
-a split threshold to go down the other branch of one tree; one tree changing its
-leaf moves the averaged probability by a fraction of 1/n_trees, which is why the
-error stays near 1e-2 rather than growing with the forest.
+The six numeric columns are float32, so scikit-learn's `StandardScaler` computes
+in float32: it subtracts the mean and divides by the scale, both rounded to
+float32. The `.omle` model carries those constants as `FLOAT32` and does the
+same arithmetic, so its scaled values are scikit-learn's to the bit and every
+sample takes the same path through the forest.
+
+ORT needs the 5e-2 tolerance because its error is not rounding but routing. The
+skl2onnx export writes the scaler as ONNX `Scaler`, which multiplies by the
+float32 reciprocal of the scale instead of dividing by it. The result can
+differ in the last bit, which is enough for a sample sitting on a split
+threshold to go down the other branch of one tree. One tree changing its leaf
+moves the averaged probability by a fraction of 1/n_trees, which is why the
+error stays near 1e-2 (1.80e-02, 9.89e-03 and 1.99e-02 for small, medium and
+large) rather than growing with the forest. Earlier `.omle` files widened the
+columns to float64 before scaling and had an error of the same size.
 
 ## Benchmark paths
 
@@ -154,21 +163,21 @@ up to 3x between runs; the boosted and forest figures repeat to within 10%.
 
 | Batch | regression | binary | multiclass | mnist |
 |------:|-----------:|-----------:|-----------:|-----------:|
-| 1 | 12.56x / **27.86x** | 9.50x / **20.46x** | 6.48x / **16.47x** | 7.22x / **16.39x** |
-| 10 | 5.00x / **9.95x** | 3.94x / **10.00x** | 1.36x / **4.36x** | 1.86x / **4.46x** |
-| 100 | 0.98x / **2.61x** | 0.87x / **2.92x** | 0.31x / **1.71x** | 0.39x / **2.06x** |
-| 1 000 | 0.32x / **1.48x** | 0.53x / **1.65x** | 0.24x / **1.18x** | 0.28x / **1.47x** |
-| 10 000 | 0.26x / **1.38x** | 0.50x / **1.39x** | 0.23x / **1.09x** | 0.27x / **1.56x** |
+| 1 | 12.16x / **24.67x** | 9.45x / **20.59x** | 6.59x / **16.41x** | 7.09x / **15.97x** |
+| 10 | 5.01x / **10.02x** | 3.94x / **10.20x** | 1.28x / **4.38x** | 1.86x / **4.48x** |
+| 100 | 1.01x / **2.61x** | 0.89x / **2.92x** | 0.31x / **1.75x** | 0.40x / **2.06x** |
+| 1 000 | 0.33x / **1.48x** | 0.53x / **1.65x** | 0.24x / **1.19x** | 0.29x / **1.78x** |
+| 10 000 | 0.28x / **1.36x** | 0.49x / **1.40x** | 0.23x / **1.09x** | 0.27x / **1.53x** |
 
 **LightGBM** — ORT / OMLE
 
 | Batch | regression | binary | multiclass | mnist |
 |------:|-----------:|-----------:|-----------:|-----------:|
-| 1 | 4.12x / **7.03x** | 2.97x / **6.41x** | 2.01x / **3.97x** | 2.23x / **4.20x** |
-| 10 | 2.99x / **4.55x** | 1.21x / **4.46x** | 1.18x / **3.39x** | 1.30x / **3.22x** |
-| 100 | 2.03x / **3.66x** | 1.34x / **3.63x** | 0.78x / **3.72x** | 0.77x / **3.13x** |
-| 1 000 | 0.86x / **3.58x** | 1.43x / **3.38x** | 0.70x / **3.79x** | 0.67x / **3.00x** |
-| 10 000 | 0.75x / **3.59x** | 1.55x / **3.44x** | 0.69x / **3.72x** | 0.66x / **2.59x** |
+| 1 | 3.94x / **7.28x** | 3.03x / **6.48x** | 1.97x / **3.95x** | 2.25x / **4.06x** |
+| 10 | 2.92x / **4.70x** | 1.21x / **4.36x** | 1.27x / **3.32x** | 1.38x / **2.89x** |
+| 100 | 2.21x / **3.57x** | 1.36x / **3.52x** | 0.77x / **3.64x** | 0.79x / **3.00x** |
+| 1 000 | 0.87x / **3.60x** | 1.57x / **3.58x** | 0.69x / **3.70x** | 0.70x / **3.07x** |
+| 10 000 | 0.74x / **3.52x** | 1.55x / **3.40x** | 0.69x / **3.72x** | 0.67x / **2.21x** |
 
 **scikit-learn random forest** — ORT / OMLE
 
@@ -184,57 +193,59 @@ up to 3x between runs; the boosted and forest figures repeat to within 10%.
 
 | Batch | regression | binary | multiclass |
 |------:|-----------:|-----------:|-----------:|
-| 1 | 40.92x / **73.44x** | 37.61x / **69.36x** | 35.31x / **61.13x** |
-| 10 | 39.28x / **62.84x** | 33.31x / **59.08x** | 27.73x / **39.72x** |
-| 100 | 29.86x / **47.78x** | 16.43x / **24.26x** | 9.68x / **10.75x** |
-| 1 000 | 9.24x / **15.69x** | 3.14x / **5.48x** | 1.98x / **2.36x** |
-| 10 000 | 2.25x / **5.03x** | 0.98x / **2.36x** | 0.99x / **1.18x** |
+| 1 | 40.01x / **66.99x** | 38.11x / **62.71x** | 35.06x / **59.12x** |
+| 10 | 37.96x / **59.89x** | 33.71x / **57.23x** | 28.05x / **44.90x** |
+| 100 | 28.70x / **43.97x** | 16.59x / **35.67x** | 9.53x / **14.89x** |
+| 1 000 | 8.85x / **17.49x** | 3.18x / **9.98x** | 1.94x / **3.36x** |
+| 10 000 | 2.25x / **6.68x** | 0.93x / **2.90x** | 1.00x / **1.99x** |
 
 **Adult pipeline** (every engine from the same DataFrame) — ORT / OMLE
 
 | Batch | ORT / OMLE |
 |------:|-----------:|
-| 1 | 20.33x / **131.39x** |
-| 10 | 18.32x / **92.09x** |
-| 100 | 12.86x / **31.51x** |
-| 1 000 | 3.24x / **6.15x** |
-| 10 000 | 1.57x / **2.62x** |
+| 1 | 19.55x / **138.34x** |
+| 10 | 18.68x / **101.25x** |
+| 100 | 13.15x / **32.86x** |
+| 1 000 | 3.16x / **6.11x** |
+| 10 000 | 1.43x / **2.20x** |
 
 **Adult pipeline, engine only** — both engines on inputs prepared outside the timed call
 
 | Batch | small: ORT / OMLE | medium: ORT / OMLE | large: ORT / OMLE |
 |------:|---:|---:|---:|
-| 1 | 15.6 µs / **10.2 µs** | 22.7 µs / **16.5 µs** | 36.9 µs / **26.9 µs** |
-| 10 | 25.7 µs / **21.0 µs** | **59.2 µs** † / 67.3 µs | 192.9 µs / **149.8 µs** |
-| 100 | 126.5 µs / **101.4 µs** | 919.5 µs / **371.2 µs** | 2.56 ms / **909.0 µs** |
-| 1 000 | 1.67 ms / **858.1 µs** | 10.26 ms / **3.81 ms** | 26.61 ms / **11.94 ms** |
-| 10 000 | 18.09 ms / **10.01 ms** | 103.18 ms / **39.35 ms** | 266.32 ms / **122.70 ms** |
+| 1 | 14.8 µs / **9.1 µs** | 22.2 µs / **16.0 µs** | 34.1 µs / **25.2 µs** |
+| 10 | 23.6 µs / **18.1 µs** | **58.3 µs** † / 58.6 µs | 212.8 µs / **139.7 µs** |
+| 100 | 114.2 µs / **93.5 µs** | 875.3 µs / **364.0 µs** | 2.51 ms / **896.1 µs** |
+| 1 000 | 1.61 ms / **893.1 µs** | 10.22 ms / **3.73 ms** | 26.51 ms / **11.62 ms** |
+| 10 000 | 17.49 ms / **10.83 ms** | 101.71 ms / **38.96 ms** | 265.94 ms / **120.61 ms** |
 
 † ORT faster: medium at batch 10. A batch size that is not a multiple of eight leaves rows outside OMLE's eight-row groups, and those go through the forest one row at a time, at about twice the cost per row. Measured on its own the gap is about 2%; within a full run it reads larger, as cells this small vary by more than that between runs.
 
 At batch 10 000 the picture holds across sizes: OMLE is 1.09–1.59x ahead of
-XGBoost and 2.59–7.27x ahead of LightGBM at every size, and the LightGBM lead
-grows with the forest (6.97x at medium and 7.27x at large on regression). On the
+XGBoost and 2.21–7.33x ahead of LightGBM at every size, and the LightGBM lead
+grows with the forest (6.96x at medium and 7.33x at large on regression). On the
 scikit-learn random forest it is 5.00–5.52x ahead on regression at every size,
 0.97–1.34x on binary, and 1.31x, 0.85x and 0.92x on multiclass at small, medium
-and large. On the adult pipeline it is 2.34–2.97x ahead at every size.
+and large. On the adult pipeline it is 2.20–2.91x ahead at every size.
 
 ## ONNX Runtime
 
 ORT executes the `.onnx` export of the same trained model, so the comparison is
 engine-versus-engine on identical maths.
 
-OMLE is ahead of ORT in all but one of the 185 cells of the full run (every
+OMLE is ahead of ORT in all but one of the 195 cells of the full run (every
 model and size, five batch sizes each): the large binary random forest at batch
 1, by 0.3 µs of 7, which is within run-to-run noise. On the boosted models it is
-ahead at every batch size, by 2.2–5.8x at batch 10 000 and by 1.6–2.3x at batch
+ahead at every batch size, by 2.2–5.6x at batch 10 000 and by 1.6–2.3x at batch
 1 on MNIST, where ORT used to lead. ORT is a latency engine there: it beats the
-native frameworks at small batches and falls to 0.23–0.75x of them at 10 000,
+native frameworks at small batches and falls to 0.23–0.74x of them at 10 000,
 except on `lgbm/binary`, where it stays 1.55x ahead.
 
 The ten-class linear model, where ORT used to lead at large batches, is now
-OMLE's too (1.19x at batch 10 000), although the skl2onnx export runs it in
-float32 throughout while OMLE computes in float64, as scikit-learn does. What
+OMLE's too (1.99x at batch 10 000). Both now compute in float32, as
+scikit-learn does on this data; the `.omle` file used to widen the input to
+float64 first, and dropping that conversion made the binary and ten-class
+models 15–25% faster from batch 100 up. What
 had been behind was memory, not arithmetic: each call allocated fresh 5 MB
 tensors, and the system allocator returns large blocks to the OS on free, so
 every call paid page faults again on first write. The runtime now keeps a few
@@ -242,7 +253,7 @@ large freed buffers per thread for reuse (blocks of 256 KB and up, at most 32
 MB per thread).
 
 On the adult pipeline every engine starts from the same DataFrame, and OMLE is
-ahead at every batch size and model size: 2.5–6.5x at batch 1 to 100, 1.7–2.7x
+ahead at every batch size and model size: 2.5–7.1x at batch 1 to 100, 1.5–2.7x
 at 1 000 and 10 000. Building ORT's per-column arrays from the DataFrame,
 `astype(str)` on each string column included, costs ORT about 190 µs a call,
 more than the inference at batch 1. With both engines given their inputs
@@ -262,30 +273,30 @@ LightGBM, a joblib `.pkl` for scikit-learn).
 
 | Model | native | `.onnx` | `.omle` | ORT RSS | OMLE RSS |
 |-------|-------:|--------:|--------:|--------:|--------:|
-| xgb/regression/small | 192 KB | 92 KB | **57 KB** | **0.0 MB** | 0.1 MB |
-| xgb/regression/medium | 3.1 MB | 1.8 MB | **1.0 MB** | **0.0 MB** | 3.8 MB |
-| xgb/regression/large | 18.9 MB | 11.6 MB | **6.7 MB** | 73.6 MB | **34.5 MB** |
-| xgb/binary/small | 94 KB | 32 KB | **26 KB** | 0.0 MB | 0.0 MB |
-| xgb/binary/medium | 300 KB | 68 KB | **67 KB** | 0.0 MB | 0.0 MB |
-| xgb/binary/large | 598 KB | 135 KB | **130 KB** | **0.0 MB** | 0.5 MB |
-| xgb/multiclass/small | 981 KB | 365 KB | **254 KB** | 1.8 MB | **0.2 MB** |
-| xgb/multiclass/medium | 3.1 MB | 832 KB | **720 KB** | **0.5 MB** | 3.9 MB |
-| xgb/multiclass/large | 6.4 MB | 1.7 MB | **1.4 MB** | **4.5 MB** | 8.7 MB |
-| xgb/mnist/small | 592 KB | 240 KB | **213 KB** | **0.0 MB** | 0.1 MB |
-| xgb/mnist/medium | 2.0 MB | 957 KB | **626 KB** | 2.9 MB | **2.1 MB** |
-| xgb/mnist/large | — | — | — | — | — |
-| lgbm/regression/small | 147 KB | 105 KB | **73 KB** | 0.1 MB | **0.0 MB** |
-| lgbm/regression/medium | 1.7 MB | 1.3 MB | **883 KB** | 5.0 MB | **3.3 MB** |
-| lgbm/regression/large | 6.3 MB | 5.3 MB | **3.5 MB** | **5.5 MB** | 20.5 MB |
-| lgbm/binary/small | 125 KB | 70 KB | **53 KB** | 0.1 MB | **0.0 MB** |
-| lgbm/binary/medium | 419 KB | 214 KB | **162 KB** | 0.5 MB | **0.3 MB** |
-| lgbm/binary/large | 932 KB | 502 KB | **360 KB** | 3.5 MB | **1.6 MB** |
-| lgbm/multiclass/small | 958 KB | 533 KB | **383 KB** | **2.6 MB** | 2.8 MB |
-| lgbm/multiclass/medium | 2.7 MB | 1.2 MB | **1013 KB** | **5.3 MB** | 6.2 MB |
-| lgbm/multiclass/large | 6.1 MB | 3.0 MB | **2.3 MB** | 23.1 MB | **14.5 MB** |
-| lgbm/mnist/small | 520 KB | 280 KB | **256 KB** | 0.7 MB | **0.5 MB** |
-| lgbm/mnist/medium | 1.8 MB | 1.1 MB | **802 KB** | 7.2 MB | **3.9 MB** |
-| lgbm/mnist/large | — | — | — | — | — |
+| xgb/regression/small | 192 KB | 92 KB | **57 KB** | 0.4 MB | **0.3 MB** |
+| xgb/regression/medium | 3.1 MB | 1.8 MB | **1.0 MB** | **0.5 MB** | 4.3 MB |
+| xgb/regression/large | 18.9 MB | 11.6 MB | **6.7 MB** | 30.3 MB | **8.0 MB** |
+| xgb/binary/small | 94 KB | 32 KB | **26 KB** | 0.1 MB | 0.1 MB |
+| xgb/binary/medium | 300 KB | 68 KB | **67 KB** | **0.2 MB** | 0.3 MB |
+| xgb/binary/large | 598 KB | 135 KB | **130 KB** | **0.4 MB** | 0.8 MB |
+| xgb/multiclass/small | 981 KB | 365 KB | **254 KB** | **0.0 MB** | 0.2 MB |
+| xgb/multiclass/medium | 3.1 MB | 832 KB | **720 KB** | **2.4 MB** | 3.5 MB |
+| xgb/multiclass/large | 6.4 MB | 1.7 MB | **1.4 MB** | **2.4 MB** | 12.2 MB |
+| xgb/mnist/small | 592 KB | 240 KB | **213 KB** | 1.0 MB | **0.1 MB** |
+| xgb/mnist/medium | 2.0 MB | 957 KB | **626 KB** | 4.1 MB | **3.6 MB** |
+| xgb/mnist/large | 6.8 MB | 3.5 MB | **2.0 MB** | 30.4 MB | **14.6 MB** |
+| lgbm/regression/small | 147 KB | 105 KB | **73 KB** | 0.2 MB | 0.2 MB |
+| lgbm/regression/medium | 1.7 MB | 1.3 MB | **883 KB** | 13.8 MB | **3.7 MB** |
+| lgbm/regression/large | 6.3 MB | 5.3 MB | **3.5 MB** | 58.0 MB | **22.1 MB** |
+| lgbm/binary/small | 125 KB | 70 KB | **53 KB** | 0.3 MB | **0.2 MB** |
+| lgbm/binary/medium | 419 KB | 214 KB | **162 KB** | 0.5 MB | **0.4 MB** |
+| lgbm/binary/large | 932 KB | 502 KB | **360 KB** | 2.0 MB | **1.2 MB** |
+| lgbm/multiclass/small | 958 KB | 533 KB | **383 KB** | 4.6 MB | **3.3 MB** |
+| lgbm/multiclass/medium | 2.7 MB | 1.2 MB | **1013 KB** | **7.9 MB** | 8.5 MB |
+| lgbm/multiclass/large | 6.1 MB | 3.0 MB | **2.3 MB** | 27.4 MB | **10.1 MB** |
+| lgbm/mnist/small | 520 KB | 280 KB | **256 KB** | 2.2 MB | **1.4 MB** |
+| lgbm/mnist/medium | 1.8 MB | 1.1 MB | **802 KB** | 8.9 MB | **4.3 MB** |
+| lgbm/mnist/large | 6.4 MB | 4.2 MB | **2.7 MB** | 27.9 MB | **16.2 MB** |
 | sklearn-rf/regression/small | 3.2 MB | 1.7 MB | **958 KB** | 8.5 MB | **7.6 MB** |
 | sklearn-rf/regression/medium | 69.8 MB | 38.5 MB | **20.8 MB** | 515.0 MB | **129.0 MB** |
 | sklearn-rf/regression/large | 347.0 MB | 193.1 MB | **103.6 MB** | **844.5 MB** | 941.9 MB |
@@ -295,14 +306,14 @@ LightGBM, a joblib `.pkl` for scikit-learn).
 | sklearn-rf/multiclass/small | 3.0 MB | 1.8 MB | **1.1 MB** | 23.6 MB | **6.1 MB** |
 | sklearn-rf/multiclass/medium | 14.0 MB | 9.0 MB | **5.3 MB** | 102.7 MB | **24.2 MB** |
 | sklearn-rf/multiclass/large | 23.8 MB | 15.6 MB | **9.0 MB** | 203.1 MB | **32.6 MB** |
-| sklearn-linear/regression | 1 KB | **0 KB** | 2 KB | 0.0 MB | 0.0 MB |
+| sklearn-linear/regression | 1 KB | **0 KB** | 2 KB | 0.1 MB | 0.1 MB |
 | sklearn-linear/binary | 2 KB | **1 KB** | 5 KB | 0.0 MB | 0.0 MB |
-| sklearn-linear/multiclass | 5 KB | **4 KB** | 13 KB | 0.0 MB | 0.0 MB |
-| adult/small | 282 KB | 111 KB | **86 KB** | 8.5 MB | **1.3 MB** |
-| adult/medium | 4.0 MB | 1.8 MB | **1.0 MB** | 6.8 MB | **6.5 MB** |
-| adult/large | 20.9 MB | 10.0 MB | **5.8 MB** | 102.1 MB | **36.8 MB** |
+| sklearn-linear/multiclass | 5 KB | **4 KB** | 10 KB | 0.2 MB | **0.0 MB** |
+| adult/small | 282 KB | 111 KB | **85 KB** | 8.6 MB | **1.4 MB** |
+| adult/medium | 4.0 MB | 1.8 MB | **1.0 MB** | **6.7 MB** | 7.2 MB |
+| adult/large | 20.9 MB | 10.0 MB | **5.8 MB** | 68.7 MB | **30.2 MB** |
 
-**On disk `.omle` is the smaller file for 34 of the 37 models**, by up to 1.9x
+**On disk `.omle` is the smaller file for 36 of the 39 models**, by up to 1.9x
 against the equivalent `.onnx`. The three exceptions are the linear models,
 where a few KB of schema and verification data outweigh a handful of
 coefficients. The random forest classifiers store each leaf's class distribution
@@ -314,15 +325,11 @@ forests 2.2–2.4x the `.onnx` and larger than the pickle.
 noise** that should not be read as a ranking at all; even larger figures move by
 tens of MB between runs. The differences that keep their direction are on the
 larger models: OMLE holds 2–4x less on `xgb/regression/large` (34.5 against
-73.6 MB), on the adult pipeline (36.8 against 102.1 at large) and on the medium
+73.6 MB), on the adult pipeline (30.2 against 68.7 at large) and on the medium
 random forest regressor (129 against 515), and 6x less on the large Digits
 forest (32.6 against 203.1). The largest random forest regressor costs both
 engines most of a GB. These are load-time deltas; at inference OMLE also keeps
 up to 32 MB of freed buffers per thread for reuse.
-
-MNIST `large` is absent from both boosting frameworks: those two models exhaust
-memory on this machine, and the run was scoped to `small` and `medium` rather
-than reporting figures taken under swap pressure.
 
 ## Threading
 
@@ -390,8 +397,8 @@ runtime.
 
 **The boosted models have no crossover.** OMLE stays ahead of XGBoost and
 LightGBM at every batch size and every size of model, bottoming out at 1.09x
-(`xgboost/multiclass`, batch 10 000) and holding 2.6–7.3x across LightGBM at
-10 000. MNIST, the widest input at 784 features, is 1.56x on XGBoost and 2.59x
+(`xgboost/multiclass`, batch 10 000) and holding 2.2–7.3x across LightGBM at
+10 000. MNIST, the widest input at 784 features, is 1.53x on XGBoost and 2.21x
 on LightGBM at batch 10 000, where an earlier revision measured 0.68x on
 XGBoost.
 
@@ -410,18 +417,21 @@ takes rows in L2-sized blocks so that each tree serves thousands of rows per
 load. The binary random forest inside the adult pipeline gains the same way.
 
 **Linear models are all overhead.** A dot product on 8–64 features costs
-nothing, so the timings measure what each engine does around it. OMLE is 5.0x,
-2.4x and 1.2x faster than scikit-learn at batch 10 000 on regression, binary
+nothing, so the timings measure what each engine does around it. OMLE is 6.7x,
+2.9x and 2.0x faster than scikit-learn at batch 10 000 on regression, binary
 and ten-class multiclass. Four runtime changes made the difference: large
 buffers are reused across calls instead of page-faulting afresh (a fifth of a
 10 000-row call), a model node reads its input in place instead of copying it
 (every model node used to copy its whole input on every call), a multi-output
 linear model takes four rows and two outputs at a time, and a StandardScaler
-makes one branch-free pass instead of copying and then scaling.
+makes one branch-free pass instead of copying and then scaling. Since format
+0.6.2 the models also compute in float32, as scikit-learn does on this data,
+instead of widening the input to float64 first, which made the binary and
+ten-class ones 15–25% faster from batch 100 up.
 
 **The adult pipeline is the widest margin over native.** The native path re-runs
-the whole `ColumnTransformer` on every call, so OMLE is 131–472x faster at batch
-1 and 2.3–3.0x at batch 10 000, where it used to be behind (0.50–0.78x) before
+the whole `ColumnTransformer` on every call, so OMLE is 138–507x faster at batch
+1 and 2.2–2.9x at batch 10 000, where it used to be behind (0.50–0.78x) before
 its binary random forest took the vector-leaf fast path. OMLE's Python binding
 reads the DataFrame's columns straight from pandas' blocks, Arrow-backed string
 columns included; building a pandas Series per column made the batch-1 call 3x

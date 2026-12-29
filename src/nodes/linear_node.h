@@ -18,6 +18,12 @@ class LinearNode final : public GraphNode {
   ~LinearNode();
   omle::rt::Status execute(ValueStore& vs, int n_rows) const override;
 
+  // The second output is a SCORE (raw decision values, no post-transform)
+  // rather than probabilities: a classifier without them, such as
+  // RidgeClassifier. Its binary label is d > 0, not p > 0.5, and its one
+  // decision value stays one column.
+  bool score_output = false;
+
  private:
   std::unique_ptr<Impl> impl_;
 };

@@ -75,6 +75,33 @@ inline void apply_post_transform(T* OMLE_RESTRICT scores, int n_samples,
         scores[i] = std::exp(-std::exp(-scores[i]));
       break;
 
+    case PostTransform::SigmoidNormalized:
+      // scikit-learn's one-vs-rest probabilities (SGDClassifier, log_loss).
+      for (int i = 0; i < total; ++i)
+        scores[i] = T(1) / (T(1) + std::exp(-scores[i]));
+      if (n_outputs > 1)
+        for (int s = 0; s < n_samples; ++s) {
+          T* row = scores + s * n_outputs;
+          T sum = T(0);
+          for (int j = 0; j < n_outputs; ++j) sum += row[j];
+          for (int j = 0; j < n_outputs; ++j) row[j] /= sum;
+        }
+      break;
+
+    case PostTransform::ModifiedHuber:
+      // SGDClassifier(loss="modified_huber").predict_proba.
+      for (int i = 0; i < total; ++i)
+        scores[i] = (std::min(std::max(scores[i], T(-1)), T(1)) + T(1)) / T(2);
+      if (n_outputs > 1)
+        for (int s = 0; s < n_samples; ++s) {
+          T* row = scores + s * n_outputs;
+          T sum = T(0);
+          for (int j = 0; j < n_outputs; ++j) sum += row[j];
+          for (int j = 0; j < n_outputs; ++j)
+            row[j] = sum == T(0) ? T(1) / T(n_outputs) : row[j] / sum;
+        }
+      break;
+
     case PostTransform::SigmoidBinary:
       // n_outputs == 2; col 0 holds the raw sum, col 1 is zero-initialised.
       // Apply sigmoid to col 0 then set col 1 = 1 - p.
