@@ -559,8 +559,8 @@ TEST_F(OpF64Test, Float32ScalerRoundsAfterEachStep) {
 TEST_F(OpF64Test, Float32NormalizerDividesByTheNorm) {
   // A row divided by its max norm has an exact 1 where the maximum was.
   // Compiled as x * (1 / n), which -ffast-math allows, it came out
-  // 0.99999994f (GCC -mavx2, even with -fno-reciprocal-math); the kernel
-  // divides a float32 row in double and rounds once.
+  // 0.99999994f; the build keeps divisions with -fno-reciprocal-math, and on
+  // x86 with -mrecip=none (GCC's vectorized rcpps division).
   auto vs = make_vs();
   vs.put("x", Tf(1, 4, {0.40373525f, 76.542145f, 87672.555f, 10.123978f}));
   exec_n(vs, 1, "omle.feature", "Normalizer", {"x"}, {"y"},
