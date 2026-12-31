@@ -12,6 +12,7 @@
 #include <regex>
 #include <sstream>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1597,7 +1598,18 @@ static void normalizer_impl(T* row, int nf, const std::string& norm,
     n = std::pow(n, T(1) / pt);
   }
   if (n == T(0) || n < static_cast<T>(zero_threshold)) return;
-  for (int f = 0; f < nf; ++f) row[f] /= n;
+  if constexpr (std::is_same_v<T, float>) {
+    // A float32 row is divided in double and rounded once: the quotient of
+    // two floats computed in double rounds to the correctly rounded float
+    // quotient, whatever the compiler does with the division. GCC with
+    // -ffast-math -mavx2 still computed x / n as x * (1 / n) in float despite
+    // -fno-reciprocal-math, turning the largest value, x / x, into 0.99999994.
+    const double nd = static_cast<double>(n);
+    for (int f = 0; f < nf; ++f)
+      row[f] = static_cast<float>(static_cast<double>(row[f]) / nd);
+  } else {
+    for (int f = 0; f < nf; ++f) row[f] /= n;
+  }
 }
 
 static omle::rt::Status op_normalizer(ValueStore& vs, int n_rows,

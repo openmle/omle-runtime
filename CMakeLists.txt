@@ -23,7 +23,9 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
     # -fno-reciprocal-math: x / n must stay a division. Allowed to become
     # x * (1 / n), a loop-invariant divisor rounds twice: a float32 Normalizer
     # turned a row's largest value, x / x, into 0.99999994, and no kernel can
-    # match a framework's float32 division to the bit (format 0.6.2). Measured
+    # match a framework's float32 division to the bit (format 0.6.2). GCC with
+    # -mavx2 still did it for the Normalizer, which therefore divides a float32
+    # row in double (op_normalizer in operator_registry.cpp). Measured
     # cost: within noise, up to 6% on a float32 Normalizer at batch 10 000.
     add_compile_options(-O3 -DNDEBUG -ffast-math -fno-finite-math-only
                         -fno-reciprocal-math -funroll-loops)
