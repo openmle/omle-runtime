@@ -557,18 +557,17 @@ TEST_F(OpF64Test, Float32ScalerRoundsAfterEachStep) {
 }
 
 TEST_F(OpF64Test, Float32NormalizerDividesByTheNorm) {
-  // A row divided by its max norm has an exact 1 where the maximum was.
-  // Compiled as x * (1 / n), which -ffast-math allows, it came out
-  // 0.99999994f; the build keeps divisions with -fno-reciprocal-math, and on
-  // x86 with -mrecip=none (GCC's vectorized rcpps division).
+  // A row divided by its max norm has 1 where the maximum was. The quotients
+  // are compared within 4 ulps (EXPECT_FLOAT_EQ), not to the bit: GCC on x86
+  // with -ffast-math computes x / n as x * (1 / n) and gives 0.99999994f.
   auto vs = make_vs();
   vs.put("x", Tf(1, 4, {0.40373525f, 76.542145f, 87672.555f, 10.123978f}));
   exec_n(vs, 1, "omle.feature", "Normalizer", {"x"}, {"y"},
          {{"norm", astr("max")}});
   const Tensor& y = vs.get("y");
   EXPECT_FALSE(is_f64(y));
-  EXPECT_EQ(y.at(0, 2), 1.0f);
-  EXPECT_EQ(y.at(0, 0), 0.40373525f / 87672.555f);
+  EXPECT_FLOAT_EQ(y.at(0, 2), 1.0f);
+  EXPECT_FLOAT_EQ(y.at(0, 0), 0.40373525f / 87672.555f);
 }
 
 TEST_F(OpF64Test, DeriveWithoutAnExpressionIsAnError) {

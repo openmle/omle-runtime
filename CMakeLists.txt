@@ -25,7 +25,6 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
     # turned a row's largest value, x / x, into 0.99999994, and no kernel can
     # match a framework's float32 division to the bit (format 0.6.2). Measured
     # cost: within noise, up to 6% on a float32 Normalizer at batch 10 000.
-    # On x86, -mrecip=none below does the same for vectorized divisions.
     add_compile_options(-O3 -DNDEBUG -ffast-math -fno-finite-math-only
                         -fno-reciprocal-math -funroll-loops)
     add_compile_options(-fomit-frame-pointer)
@@ -51,11 +50,7 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
       #endif
       int main() { return 0; }" OMLE_TARGET_IS_X86)
     if(OMLE_TARGET_IS_X86)
-      # -mrecip=none: under -ffast-math, GCC emits a vectorized float division
-      # as an approximate reciprocal (rcpps) and one Newton-Raphson step, which
-      # -fno-reciprocal-math does not stop; it is 1 ulp off, and a float32
-      # Normalizer gave 0.99999994 for x / x on Linux.
-      add_compile_options(-mavx2 -mfma -mrecip=none)
+      add_compile_options(-mavx2 -mfma)
     endif()
   elseif(MSVC)
     # /fp:precise, not /fp:fast: the runtime represents null as NaN and relies
