@@ -529,6 +529,47 @@ TEST_F(OpF64Test, ConstantsSetANodesPrecision) {
   }
 }
 
+TEST_F(OpF64Test, Float32ScalerRoundsAfterEachStep) {
+  // FLOAT32 mean and scale: (x - mean) / scale in float32, rounded after the
+  // subtraction as well, as scikit-learn computes it on float32 data. In
+  // double with one rounding at the end, this row gives -1.5523269f.
+  const float x = 14415.9609375f, m = 151833.265625f, s = 88523.4296875f;
+  const float want = (x - m) / s;
+  ASSERT_EQ(want, -1.552327036857605f);
+  for (const char* op : {"StandardScaler", "RobustScaler"}) {
+    auto vs = make_vs();
+    vs.put("x", Tf(1, 1, {x}));
+    put_const("m", 1, 1, {m});
+    put_const("s", 1, 1, {s});
+    OperatorNode node;
+    node.domain = "omle.feature";
+    node.op = op;
+    node.in_names = {"x"};
+    node.out_names = {"y"};
+    const bool robust = std::string(op) == "RobustScaler";
+    node.attrs = {{robust ? "center" : "mean", atensor("m")},
+                  {"scale", atensor("s")}};
+    node.const_width = 32;
+    ASSERT_TRUE(node.execute(vs, 1).ok()) << op;
+    EXPECT_FALSE(is_f64(vs.get("y"))) << op;
+    EXPECT_EQ(vs.get("y").at(0, 0), want) << op;
+  }
+}
+
+TEST_F(OpF64Test, Float32NormalizerDividesByTheNorm) {
+  // A row divided by its max norm has 1 where the maximum was. The quotients
+  // are compared within 4 ulps (EXPECT_FLOAT_EQ), not to the bit: GCC on x86
+  // with -ffast-math computes x / n as x * (1 / n) and gives 0.99999994f.
+  auto vs = make_vs();
+  vs.put("x", Tf(1, 4, {0.40373525f, 76.542145f, 87672.555f, 10.123978f}));
+  exec_n(vs, 1, "omle.feature", "Normalizer", {"x"}, {"y"},
+         {{"norm", astr("max")}});
+  const Tensor& y = vs.get("y");
+  EXPECT_FALSE(is_f64(y));
+  EXPECT_FLOAT_EQ(y.at(0, 2), 1.0f);
+  EXPECT_FLOAT_EQ(y.at(0, 0), 0.40373525f / 87672.555f);
+}
+
 TEST_F(OpF64Test, DeriveWithoutAnExpressionIsAnError) {
   auto vs = make_vs();
   vs.put("x", Td(1, 1, {1.0}));

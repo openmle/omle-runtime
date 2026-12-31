@@ -460,9 +460,9 @@ TEST_F(SchemaTest, Float64KeepsPrecisionFloat32WouldLose) {
   EXPECT_DOUBLE_EQ(out.f64_at(0, 0), exact);
 }
 
-TEST_F(SchemaTest, Float64BatchPathKeepsPrecision) {
-  // batch_mode: the features cover every column of one source in order, so
-  // the node emits only the processed source, under its own name.
+TEST_F(SchemaTest, Float64MatrixPathKeepsPrecision) {
+  // A matrix input: the node emits only the processed input, under its own
+  // name.
   const double exact = 1.118033988749895;
   ModelSchemaNode node;
   for (int c = 0; c < 2; ++c) {
@@ -470,10 +470,10 @@ TEST_F(SchemaTest, Float64BatchPathKeepsPrecision) {
     f.name = (c == 0) ? "a" : "b";
     f.source = "X";
     f.col = c;
+    f.matrix = true;
+    f.missing_policy = MissingPolicy::AsValue;  // so the feature is applied
     node.features.push_back(f);
   }
-  node.batch_mode = true;
-  node.batch_key = "X";
 
   ValueStore vs(cs);
   vs.put("X", f64_source(1, 2, {exact, 2.5}));
@@ -652,12 +652,14 @@ TEST_F(SchemaTest, StringPolicies) {
 
 TEST_F(SchemaTest, MatrixInputIsProcessedAsAWhole) {
   // A feature on column 1 of a 3-column input: X itself becomes the processed
-  // matrix, columns 0 and 2 unchanged, and the feature is published too.
+  // matrix, columns 0 and 2 unchanged. Its name names a column of X, not a
+  // value of its own.
   ModelSchemaNode node;
   SchemaFeature f;
   f.name = "b";
   f.source = "X";
   f.col = 1;
+  f.matrix = true;
   f.missing_policy = MissingPolicy::AsValue;
   f.missing_replacement = 7.0;
   node.features.push_back(f);
@@ -672,11 +674,11 @@ TEST_F(SchemaTest, MatrixInputIsProcessedAsAWhole) {
   EXPECT_FLOAT_EQ(x.at(0, 0), 1.f);
   EXPECT_FLOAT_EQ(x.at(0, 1), 7.f);
   EXPECT_FLOAT_EQ(x.at(0, 2), 3.f);
-  EXPECT_FLOAT_EQ(vs.get("b").at(0, 0), 7.f);
+  EXPECT_FALSE(vs.has("b"));
 }
 
-TEST_F(SchemaTest, BatchFeaturesThatChangeNothingAreSkipped) {
-  // Batch mode, features on every column. Those with no domain and missing
+TEST_F(SchemaTest, MatrixFeaturesThatChangeNothingAreSkipped) {
+  // A matrix input, features on every column. Those with no domain and missing
   // kept missing change nothing and are not applied; one that replaces a
   // missing value still is. With only no-op features, X is left as it is
   // (it used to be copied and every cell re-read on every call).
@@ -689,14 +691,13 @@ TEST_F(SchemaTest, BatchFeaturesThatChangeNothingAreSkipped) {
       f.name = std::string(1, static_cast<char>('a' + c));
       f.source = "X";
       f.col = c;
+      f.matrix = true;
       if (with_active && c == 1) {
         f.missing_policy = MissingPolicy::AsValue;
         f.missing_replacement = 7.0;
       }
       node.features.push_back(f);
     }
-    node.batch_mode = true;
-    node.batch_key = "X";
     ValueStore vs(cs);
     vs.put("X", f64_source(2, 3, {1.0, nan, 3.0, nan, 5.0, 6.0}));
     const void* before = vs.get("X").raw_data();

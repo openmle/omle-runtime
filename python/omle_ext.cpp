@@ -237,6 +237,17 @@ PYBIND11_MODULE(omle_ext, m) {
     return py::make_tuple(spec.name ? spec.name : "", (int)spec.dtype, shape);
   });
 
+  m.def("model_input_feature_names", [](uintptr_t ptr, int idx) {
+    const auto* model = reinterpret_cast<const omle_model_t*>(ptr);
+    std::vector<std::string> names;
+    const int n = omle_model_input_num_feature_names(model, idx);
+    for (int j = 0; j < n; ++j) {
+      const char* f = omle_model_input_feature_name(model, idx, j);
+      names.emplace_back(f ? f : "");
+    }
+    return names;
+  });
+
   m.def("model_output_spec", [](uintptr_t ptr, int idx) -> py::tuple {
     omle_tensor_spec_t spec{};
     check(omle_model_output_spec(reinterpret_cast<const omle_model_t*>(ptr),

@@ -36,6 +36,7 @@ enum class TaskType : uint8_t {
   Multiclass = 3,
   Clustering = 4,
   AnomalyDetection = 5,
+  Transform = 6,
 };
 
 // -----------------------------------------------------------------------
@@ -64,6 +65,10 @@ struct InputSpec {
   std::string name;
   DataType dtype = DataType::Unknown;
   std::vector<int64_t> shape;  // leading dim = batch (dynamic = -1)
+  // A matrix input's column names, from its features (InputSpec.features,
+  // a name range expanded): one per column, "" for a column they do not
+  // name. Empty for an [N] input and for one whose features name nothing.
+  std::vector<std::string> feature_names;
 };
 
 // -----------------------------------------------------------------------

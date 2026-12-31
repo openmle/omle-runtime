@@ -39,7 +39,7 @@ from __future__ import annotations
 import os
 import sys
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Dict, List, Optional, Union
 
@@ -153,6 +153,10 @@ class InputSpec:
     name:  str
     dtype: DataType
     shape: List[int]
+    # A matrix input's column names, from its features (format 0.7): one per
+    # column, "" for a column they do not name. Empty for an [N] input and for
+    # one whose features name none of its columns.
+    feature_names: List[str] = field(default_factory=list)
 
     def __repr__(self) -> str:
         return f"InputSpec(name='{self.name}', shape={self.shape})"
@@ -186,7 +190,8 @@ def _read_spec(model_ptr: int, idx: int, is_output: bool):
         return OutputSpec(name=name, dtype=dtype, shape=list(shape), role=role)
     name, dtype_int, shape = result
     dtype = DataType(dtype_int)
-    return InputSpec(name=name, dtype=dtype, shape=list(shape))
+    return InputSpec(name=name, dtype=dtype, shape=list(shape),
+                     feature_names=list(_ext.model_input_feature_names(model_ptr, idx)))
 
 
 def _dict_to_array(d: dict, output_specs: List[OutputSpec]) -> np.ndarray:
@@ -203,13 +208,23 @@ def _align_frame(X, inputs):
     a model with several named inputs as-is: a frame whose columns came in a
     different order than the model's inputs silently predicted from the wrong
     columns. A frame holding every input name is reordered to the inputs'
-    order; one missing an input raises. Anything else passes through.
+    order; one missing an input raises. A frame holding every column a single
+    matrix input's features name is reordered to them. Anything else passes
+    through.
     """
     try:
         import pandas as pd
     except ImportError:
         return X
-    if not isinstance(X, pd.DataFrame) or len(inputs) < 2:
+    if not isinstance(X, pd.DataFrame):
+        return X
+    if len(inputs) == 1:
+        names = inputs[0].feature_names
+        if names and all(names) and list(X.columns) != names and \
+                all(n in X.columns for n in names):
+            return X[names]
+        return X
+    if len(inputs) < 2:
         return X
     names = [s.name for s in inputs]
     if list(X.columns) == names:

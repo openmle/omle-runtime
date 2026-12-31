@@ -21,12 +21,16 @@ import omle_runtime as omr
 from conftest import make_model_bytes
 
 # Versions relative to the one this build reads, so a format bump needs no edit
-# here. Before 1.0 only this MINOR is read.
+# here. This MINOR and older ones back to 0.6 (the oldest whose field numbers
+# the format keeps) are read; a newer MINOR warns; older ones and another
+# MAJOR are refused.
 _MAJ, _MIN, _ = (int(x) for x in omr.FORMAT_VERSION.split("."))
+_OLDEST_MIN = 6
 CURRENT = omr.FORMAT_VERSION
-OLDER = [f"{_MAJ}.{m}.0" for m in range(_MIN)]
+OLDER = [f"{_MAJ}.{m}.{p}" for m in range(_OLDEST_MIN, _MIN) for p in (0, 3)]
+UNREADABLE = [f"{_MAJ}.{m}.0" for m in range(_OLDEST_MIN)]
 NEWER = f"{_MAJ}.{_MIN + 1}.0"
-pytestmark = pytest.mark.skipif(_MAJ != 0, reason="these pin the pre-1.0 rule")
+pytestmark = pytest.mark.skipif(_MAJ != 0, reason="these pin the pre-1.0 floor")
 
 
 def _stump_ir():
@@ -57,7 +61,7 @@ def _load_capturing(data: bytes):
                    and "omle-runtime" in str(c.message)]
 
 
-@pytest.mark.parametrize("version", [CURRENT, f"{_MAJ}.{_MIN}.7"])
+@pytest.mark.parametrize("version", [CURRENT, f"{_MAJ}.{_MIN}.7", *OLDER])
 def test_supported_version_loads_without_warning(version):
     model, msgs = _load_capturing(_with_version(version))
     assert model.num_inputs == 1
@@ -71,10 +75,16 @@ def test_absent_version_loads_without_warning():
     assert msgs == []
 
 
-@pytest.mark.parametrize("version", [*OLDER, NEWER, f"{_MAJ + 1}.0.0", "99.9.9"])
-def test_another_version_is_refused(version):
+@pytest.mark.parametrize("version", [*UNREADABLE, f"{_MAJ + 1}.0.0", "99.9.9"])
+def test_an_unreadable_version_is_refused(version):
     with pytest.raises(Exception, match=version.replace(".", r"\.")):
         omr.Model.load_bytes(_with_version(version))
+
+
+def test_a_newer_minor_loads_with_a_warning():
+    model, msgs = _load_capturing(_with_version(NEWER))
+    assert model.num_inputs == 1
+    assert len(msgs) == 1 and NEWER in msgs[0] and "verification" in msgs[0]
 
 
 def test_the_advisory_is_a_warning_and_so_can_be_escalated():
@@ -93,8 +103,10 @@ def test_the_advisory_is_a_warning_and_so_can_be_escalated():
             omr.Model.load_bytes(data)
 
 
-def test_verification_does_not_rescue_another_version():
-    """Before 1.0 the cases were decoded against the wrong field numbers too."""
+@pytest.mark.parametrize("version", [NEWER, "0.5.0"])
+def test_verification_settles_a_newer_minor_only(version):
+    """A newer MINOR that verifies loads silently; a version older than the
+    floor is refused, its cases decoded against the wrong field numbers too."""
     import omle
     from omle.ir.verification import (
         ModelVerification,
@@ -108,7 +120,7 @@ def test_verification_does_not_rescue_another_version():
     TensorType, DataType = omle.TensorType, omle.DataType
 
     model = _stump_ir()
-    model.metadata.format_version = NEWER
+    model.metadata.format_version = version
 
     # X = [[1.0, 0.0]] → feat0 = 1.0 ≥ 0.5 → right leaf, −2.0
     model.tensor_entries = list(model.tensor_entries or []) + [
@@ -128,5 +140,9 @@ def test_verification_does_not_rescue_another_version():
                                    rtol=omle.Scalar(float_value=1e-5)),
     )
 
-    with pytest.raises(Exception, match=NEWER.replace(".", r"\.")):
-        omr.Model.load_bytes(ir_to_bytes(model))
+    if version == NEWER:
+        loaded, msgs = _load_capturing(ir_to_bytes(model))
+        assert loaded.num_inputs == 1 and msgs == []
+    else:
+        with pytest.raises(Exception, match=version.replace(".", r"\.")):
+            omr.Model.load_bytes(ir_to_bytes(model))

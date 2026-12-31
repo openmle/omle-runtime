@@ -32,10 +32,10 @@ threadpoolctl       # holds numpy's BLAS to --threads, as every engine is held
 # Both scripts put sibling checkouts (../../omle/src, ../../omle-convert/src)
 # ahead of these on sys.path, so in a checkout of all three repositories the
 # local sources are what run. The figures in README.md come from those
-# sources; omle-convert 0.6.0 on PyPI still writes a multiclass random forest
+# sources; omle-convert 0.6.0 on PyPI wrote a multiclass random forest
 # as one copy of every tree per class, which this README no longer measures.
-omle>=0.6.0
-omle-convert>=0.6.0
+omle>=0.7.0
+omle-convert>=0.7.0
 
 # --- the runtime under test -----------------------------------------------
 # The released runtime. Both scripts use this repository's build instead when
@@ -46,4 +46,4 @@ omle-convert>=0.6.0
 # which builds the runtime (CMake, a C++17 compiler; see the top-level README)
 # and leaves its compiled extension in ../python, where the scripts look for
 # it. run_benchmark.py prints which runtime it loaded.
-omle-runtime>=0.6.0
+omle-runtime>=0.7.0

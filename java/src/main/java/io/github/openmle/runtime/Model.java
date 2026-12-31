@@ -450,7 +450,13 @@ public final class Model implements AutoCloseable {
         for (int i = 0; i < n; i++) {
             Lib.TensorSpec s = new Lib.TensorSpec();
             if (lib.omle_model_input_spec(model, i, s) != 0) break;
-            list.add(new InputSpec(s.name.getString(0), DataType.fromCode(s.dtype), readShape(s)));
+            String[] names = new String[lib.omle_model_input_num_feature_names(model, i)];
+            for (int j = 0; j < names.length; j++) {
+                String f = lib.omle_model_input_feature_name(model, i, j);
+                names[j] = f == null ? "" : f;
+            }
+            list.add(new InputSpec(s.name.getString(0), DataType.fromCode(s.dtype), readShape(s),
+                                   names));
         }
         return list.toArray(new InputSpec[0]);
     }

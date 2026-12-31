@@ -178,17 +178,16 @@ omle::rt::Status ModelSchemaNode::execute(ValueStore& vs, int n_rows) const {
   for (const auto& g : gs) {
     const std::string& source = g.source;
     const Tensor& src = vs.get(source);
-    // A matrix source is replaced by its processed value; an [N] one is the
-    // value of its one feature, which is named after it.
-    const bool matrix = src.n_cols > 1;
-    // A float or string matrix keeps its type, so a feature that changes
-    // nothing need not be applied in batch mode, where consumers read the
-    // processed source and no per-feature value is published. When no feature
-    // of the source changes anything, the source is left as it is.
+    // A matrix input is replaced by its processed value, its features naming
+    // its columns; an [N] input by the value of its one feature.
+    const bool matrix = features[g.idx.front()].matrix;
+    // A float or string input keeps its type, so a feature that changes
+    // nothing need not be applied, and when none of the input's does, the
+    // input is left as it is.
     const bool keeps_type = src.is_string() ||
                             src.dtype == omle::rt::DataType::Float64 ||
                             src.dtype == omle::rt::DataType::Float32;
-    const bool skip_noop = matrix && batch_mode && keeps_type;
+    const bool skip_noop = matrix && keeps_type;
     if (skip_noop && g.all_noop && g.min_col >= 0 && g.max_col < src.n_cols)
       continue;
     std::vector<std::pair<std::string, Tensor>> outs;
@@ -283,8 +282,8 @@ omle::rt::Status ModelSchemaNode::execute(ValueStore& vs, int n_rows) const {
           else
             whole.at(r, f.col) = static_cast<float>(col.get(r, 0));
         }
-      // In batch mode the consumers read the processed source instead.
-      if (!(batch_mode && matrix)) outs.emplace_back(f.name, std::move(col));
+      // A matrix's columns are published only as part of the matrix.
+      if (!matrix) outs.emplace_back(f.name, std::move(col));
     }
     for (auto& [name, t] : outs) vs.put(name, std::move(t));
     if (matrix) vs.put(source, std::move(whole));
