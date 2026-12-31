@@ -1004,6 +1004,281 @@ static void validate_node_scope(const P::Node& node, const Names& visible,
   for (const auto& name : outputs) publish(name);
 }
 
+// ── Field references ────────────────────────────────────────────────────────
+//
+// A NameRef with field set reads one named column of an [N, D] value: a
+// NodeOutput's field_names, or a matrix input's feature names (format 0.7,
+// validation rules 8.9-8.11). Before the graph is built, each one is replaced
+// by a reference to a value of its own, which an omle.runtime/Field node
+// placed ahead of its first reader extracts from the named value, keeping its
+// dtype. TakeSlots "names" resolve against its inputs' column names.
+
+static std::string expand_range_name(const P::NameRange& r, int i);
+
+struct FieldValue {
+  bool known = false;              // its shape or column names are declared
+  bool column = false;             // declared [N]: it has no fields
+  int width = -1;                  // its slot count, -1 when unknown
+  std::vector<std::string> names;  // per column, "" for an unnamed one
+};
+using FieldScope = std::unordered_map<std::string, FieldValue>;
+
+static int declared_width(const P::TensorType& t) {
+  if (t.shape_size() <= 1) return 1;
+  int64_t w = 1;
+  for (int d = 1; d < t.shape_size(); ++d) {
+    if (t.shape(d) < 0) return -1;
+    w *= t.shape(d);
+  }
+  return static_cast<int>(w);
+}
+
+static FieldValue input_field_value(const P::InputSpec& in) {
+  FieldValue v;
+  v.known = in.has_type();
+  v.column = in.type().shape_size() <= 1;
+  v.width = declared_width(in.type());
+  if (v.column) {
+    v.names = {in.name()};
+    return v;
+  }
+  if (v.width > 0) v.names.assign(v.width, "");
+  for (const auto& f : in.features()) {
+    std::vector<std::string> names;
+    if (f.naming_case() == P::Feature::kRange)
+      for (int i = f.range().start(); i < f.range().end(); ++i)
+        names.push_back(expand_range_name(f.range(), i));
+    else
+      names.push_back(f.name());
+    for (std::size_t k = 0; k < names.size(); ++k) {
+      const std::size_t col = static_cast<std::size_t>(f.index()) + k;
+      if (col >= v.names.size()) v.names.resize(col + 1);
+      v.names[col] = names[k];
+    }
+  }
+  return v;
+}
+
+static FieldValue output_field_value(const P::NodeOutput& out) {
+  FieldValue v;
+  v.known = out.has_type() || out.field_names_size() > 0;
+  v.column = out.has_type() && out.type().shape_size() <= 1;
+  v.width = out.has_type() ? declared_width(out.type()) : -1;
+  v.names.assign(out.field_names().begin(), out.field_names().end());
+  return v;
+}
+
+static bool has_field_ref(const P::Node& node) {
+  for (const auto& in : node.inputs())
+    if (in.has_name() && !in.name().field().empty()) return true;
+  bool found = false;
+  auto expr = [&](auto& self, const P::Expression& e) -> void {
+    if (e.has_ref() && !e.ref().field().empty()) found = true;
+    if (e.has_apply())
+      for (const auto& arg : e.apply().arguments()) self(self, arg);
+  };
+  auto pred = [&](auto& self, const P::Predicate& p) -> void {
+    if (p.has_simple() && !p.simple().column().field().empty()) found = true;
+    if (p.has_simple_set() && !p.simple_set().column().field().empty())
+      found = true;
+    if (p.has_compound())
+      for (const auto& child : p.compound().predicates()) self(self, child);
+  };
+  for (const auto& a : node.attributes()) {
+    if (a.has_expr()) expr(expr, a.expr());
+    if (a.has_predicate()) pred(pred, a.predicate());
+  }
+  auto trees = [&](const P::Tree& t) {
+    for (const auto& cp : t.complex_predicates()) pred(pred, cp.predicate());
+  };
+  if (node.has_tree()) trees(node.tree());
+  if (node.has_tree_ensemble())
+    for (const auto& t : node.tree_ensemble().trees()) trees(t);
+  if (node.op() == "TakeSlots")
+    for (const auto& a : node.attributes())
+      if (a.name() == "names") found = true;
+  if (node.has_composite())
+    for (const auto& child : node.composite().nodes())
+      found = found || has_field_ref(child);
+  return found;
+}
+
+// The column a field reference names, or an error naming the reference.
+static int resolve_field(const FieldScope& scope, const P::NameRef& ref,
+                         const std::string& where) {
+  const std::string label = "'" + ref.value() + "' field '" + ref.field() + "'";
+  const auto it = scope.find(ref.value());
+  if (it == scope.end())
+    throw std::runtime_error(where + ": unknown input " + label);
+  const FieldValue& v = it->second;
+  if (v.column)
+    throw std::runtime_error(where + ": " + label + ": '" + ref.value() +
+                             "' is an [N] value, which has no fields");
+  int col = -1, count = 0;
+  for (int k = 0; k < static_cast<int>(v.names.size()); ++k)
+    if (v.names[k] == ref.field()) {
+      if (count++ == 0) col = k;
+    }
+  if (count != 1)
+    throw std::runtime_error(
+        where + ": " + label +
+        (count == 0
+             ? ": no column of that name"
+             : ": the name is given to " + std::to_string(count) + " columns"));
+  if (v.width >= 0 && col >= v.width)
+    throw std::runtime_error(where + ": " + label + " is column " +
+                             std::to_string(col) + ", past its " +
+                             std::to_string(v.width) + " columns");
+  return col;
+}
+
+// The flat slot names of a node's inputs, or false when one is not known.
+static bool slot_names(const FieldScope& scope, const P::Node& node,
+                       std::vector<std::string>& out) {
+  for (const auto& in : node.inputs()) {
+    if (!in.has_name()) return false;
+    const auto it = scope.find(in.name().value());
+    if (it == scope.end()) return false;
+    const FieldValue& v = it->second;
+    if (v.column || v.width == 1) {
+      // An [N] value's slot is named by its one field_names entry, else by
+      // its name.
+      out.push_back(v.names.size() == 1 && !v.names[0].empty()
+                        ? v.names[0]
+                        : in.name().value());
+      continue;
+    }
+    if (v.width < 0 || static_cast<int>(v.names.size()) != v.width)
+      return false;
+    out.insert(out.end(), v.names.begin(), v.names.end());
+  }
+  return true;
+}
+
+static void resolve_fields(google::protobuf::RepeatedPtrField<P::Node>* nodes,
+                           FieldScope scope, const std::string& where_scope) {
+  google::protobuf::RepeatedPtrField<P::Node> out;
+  std::unordered_set<std::string> made;
+  for (auto& node : *nodes) {
+    const std::string where = where_scope + " / " + node.name();
+    // A reference with a field becomes one to the value a Field node
+    // extracts, made the first time the column is read in this scope.
+    auto use = [&](P::NameRef* ref) {
+      if (ref->field().empty()) return;
+      const int col = resolve_field(scope, *ref, where);
+      const std::string name = ref->value() + "\x1f" + ref->field();
+      if (made.insert(name).second) {
+        P::Node* f = out.Add();
+        f->set_name(
+            "\x1f"
+            "field " +
+            name);
+        f->set_domain("omle.runtime");
+        f->set_op("Field");
+        f->add_inputs()->mutable_name()->set_value(ref->value());
+        f->add_outputs()->set_name(name);
+        auto* a = f->add_attributes();
+        a->set_name("column");
+        a->set_i(col);
+        FieldValue v;
+        v.known = true;
+        v.column = true;
+        v.width = 1;
+        scope[name] = v;
+      }
+      ref->set_value(name);
+      ref->clear_field();
+    };
+    auto expr = [&](auto& self, P::Expression* e) -> void {
+      if (e->has_ref()) use(e->mutable_ref());
+      if (e->has_apply())
+        for (auto& arg : *e->mutable_apply()->mutable_arguments())
+          self(self, &arg);
+    };
+    auto pred = [&](auto& self, P::Predicate* p) -> void {
+      if (p->has_simple()) use(p->mutable_simple()->mutable_column());
+      if (p->has_simple_set()) use(p->mutable_simple_set()->mutable_column());
+      if (p->has_compound())
+        for (auto& child : *p->mutable_compound()->mutable_predicates())
+          self(self, &child);
+    };
+
+    if (node.has_composite()) {
+      // A composite's inputs are whole values (rule 11.17); its internal
+      // nodes read fields of what it inherits, under its local names.
+      FieldScope local;
+      std::unordered_map<std::string, std::string> alias;
+      for (const auto& a : node.composite().input_aliases())
+        alias[a.from_name()] = a.to_name();
+      for (const auto& in : node.inputs()) {
+        if (!in.has_name()) continue;
+        if (!in.name().field().empty())
+          throw std::runtime_error(where + ": a composite's input '" +
+                                   in.name().value() + "' names field '" +
+                                   in.name().field() +
+                                   "': its inputs are whole values");
+        const auto it = scope.find(in.name().value());
+        const auto al = alias.find(in.name().value());
+        const std::string& local_name =
+            al == alias.end() ? in.name().value() : al->second;
+        if (it != scope.end()) local[local_name] = it->second;
+      }
+      resolve_fields(node.mutable_composite()->mutable_nodes(),
+                     std::move(local), where);
+    } else {
+      for (auto& in : *node.mutable_inputs())
+        if (in.has_name()) use(in.mutable_name());
+      for (auto& a : *node.mutable_attributes()) {
+        if (a.has_expr()) expr(expr, a.mutable_expr());
+        if (a.has_predicate()) pred(pred, a.mutable_predicate());
+      }
+      auto trees = [&](P::Tree* t) {
+        for (auto& cp : *t->mutable_complex_predicates())
+          pred(pred, cp.mutable_predicate());
+      };
+      if (node.has_tree()) trees(node.mutable_tree());
+      if (node.has_tree_ensemble())
+        for (auto& t : *node.mutable_tree_ensemble()->mutable_trees())
+          trees(&t);
+      // TakeSlots names are the column names of its own inputs, resolved to
+      // indices here.
+      if (node.op() == "TakeSlots" &&
+          (node.domain().empty() || node.domain() == "omle.core")) {
+        auto& attrs = *node.mutable_attributes();
+        for (int k = 0; k < attrs.size(); ++k) {
+          if (attrs[k].name() != "names" || !attrs[k].has_strings()) continue;
+          std::vector<std::string> slots;
+          if (!slot_names(scope, node, slots))
+            throw std::runtime_error(
+                where +
+                ": TakeSlots names need its inputs' columns: each input "
+                "must declare its shape and name every column");
+          P::Int64List idx;
+          for (const auto& nm : attrs[k].strings().values()) {
+            int at = -1, count = 0;
+            for (int j = 0; j < static_cast<int>(slots.size()); ++j)
+              if (slots[j] == nm && count++ == 0) at = j;
+            if (count != 1)
+              throw std::runtime_error(
+                  where + ": TakeSlots name '" + nm + "' " +
+                  (count == 0 ? "names no column of its inputs"
+                              : "names " + std::to_string(count) +
+                                    " columns of its inputs"));
+            idx.add_values(at);
+          }
+          attrs[k].set_name("indices");
+          *attrs[k].mutable_ints() = std::move(idx);
+          break;
+        }
+      }
+    }
+    for (const auto& o : node.outputs())
+      scope[o.name()] = output_field_value(o);
+    *out.Add() = std::move(node);
+  }
+  nodes->Swap(&out);
+}
+
 static std::unique_ptr<GraphNode> convert_composite(const P::Node& node,
                                                     const ConstantStore& cstore,
                                                     const ConstantMap& raw) {
@@ -2081,6 +2356,7 @@ static void compile_feature(const P::Feature& pf, const P::InputSpec& input,
                             std::vector<SchemaFeature>& out) {
   const bool column = input.type().shape_size() <= 1;
   auto fill_policies = [&](SchemaFeature& sf) {
+    sf.matrix = !column;
     switch (pf.missing_value_policy()) {
       case P::Feature::MISSING_AS_VALUE:
         sf.missing_policy = MissingPolicy::AsValue;
@@ -2157,44 +2433,9 @@ static std::unique_ptr<ModelSchemaNode> build_schema_node(
   // read from the model, and an unnamed node is indistinguishable from a
   // converter bug when it shows up in a trace or an error.
   node->node_name = "input_features";
-  bool any_string_feature = false;
   for (const auto& input : proto.inputs())
-    for (const auto& pf : input.features()) {
-      if (input.type().dtype() == P::STRING) any_string_feature = true;
+    for (const auto& pf : input.features())
       compile_feature(pf, input, node->features);
-    }
-
-  // Enable batch mode when all features share the same source and cover all of
-  // its columns, in order. Then execute() emits only the processed source,
-  // under its own name, instead of n_features individual [n_rows,1] tensors,
-  // eliminating O(n_features) allocations and hash-map inserts per call; the
-  // loader points consumers that list every feature in order at it.
-  if (!node->features.empty()) {
-    const std::string& src0 = node->features[0].source;
-    int width = -1;
-    for (const auto& input : proto.inputs())
-      if (input.name() == src0)
-        width = input.type().shape_size() <= 1
-                    ? 1
-                    : static_cast<int>(
-                          input.type().shape(input.type().shape_size() - 1));
-    bool can_batch = width == static_cast<int>(node->features.size());
-    for (int f = 0; f < static_cast<int>(node->features.size()); ++f) {
-      const auto& feat = node->features[f];
-      if (feat.source != src0 || feat.col != f) {
-        can_batch = false;
-        break;
-      }
-    }
-    // execute() only emits the wide batch tensor for numeric sources -- a
-    // string source falls through to the per-feature path. Claiming batch mode
-    // anyway made the loader rewire consumers to a batch_key that nothing ever
-    // produced, and the model failed to load with "graph value not found".
-    if (can_batch && !any_string_feature) {
-      node->batch_mode = true;
-      node->batch_key = src0;
-    }
-  }
 
   node->prepare();
   return node;
@@ -2575,12 +2816,28 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
     exec->input_width.push_back(width);
   }
 
-  // Keep composites as scoped nodes. Inlining their children into the parent
-  // would let a private intermediate overwrite a value in the enclosing graph.
-  if (std::any_of(proto.nodes().begin(), proto.nodes().end(),
-                  [](const P::Node& n) { return n.has_composite(); })) {
+  // Field references become references to values Field nodes extract. The
+  // nodes are copied only when the model has one.
+  google::protobuf::RepeatedPtrField<P::Node> resolved_nodes;
+  const bool any_field =
+      std::any_of(proto.nodes().begin(), proto.nodes().end(),
+                  [](const P::Node& n) { return has_field_ref(n); });
+  if (any_field) {
+    resolved_nodes = proto.nodes();
+    FieldScope scope;
+    for (const auto& in : proto.inputs())
+      scope[in.name()] = input_field_value(in);
+    resolve_fields(&resolved_nodes, std::move(scope), "graph");
+  }
+  const auto& graph_nodes = any_field ? resolved_nodes : proto.nodes();
+
+  // Every reference resolves in its scope: the model's inputs and earlier
+  // nodes' outputs (a feature name is not a value), and inside a composite
+  // its own inputs and nodes. Composites stay scoped nodes: inlining their
+  // children would let a private intermediate overwrite an enclosing value.
+  {
     Names visible(exec->input_names.begin(), exec->input_names.end());
-    for (const auto& node : proto.nodes()) {
+    for (const auto& node : graph_nodes) {
       validate_node_scope(node, visible, "graph");
       for (const auto& out : node.outputs()) visible.insert(out.name());
     }
@@ -2598,80 +2855,15 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
   }
 
   // The inputs' features (InputSpec.features), if any, are applied first.
-  ModelSchemaNode* schema_ptr = nullptr;
   bool any_features = false;
   for (const auto& input : proto.inputs())
     any_features = any_features || input.features_size() > 0;
   if (any_features) {
-    auto schema = build_schema_node(proto);
-    schema_ptr = schema.get();
-    exec->nodes.push_back(std::move(schema));
+    exec->nodes.push_back(build_schema_node(proto));
   }
 
-  // Build feature-name→index map for batch-mode patching.
-  std::unordered_map<std::string, int> schema_feat_idx;
-  if (schema_ptr && schema_ptr->batch_mode) {
-    for (int f = 0; f < static_cast<int>(schema_ptr->features.size()); ++f)
-      schema_feat_idx[schema_ptr->features[f].name] = f;
-  }
-
-  // Convert all graph nodes. When the schema is in batch mode and a node's
-  // in_names are exactly the schema feature names in order, replace them
-  // with the single batch key to skip O(n_features) hash-map lookups in
-  // gather_slots.
-  for (const auto& node : proto.nodes()) {
-    auto gn = convert_node_impl(node, exec->constants, raw);
-    if (!node.has_composite() && schema_ptr && schema_ptr->batch_mode &&
-        !gn->in_names.empty() &&
-        gn->in_names.size() == schema_ptr->features.size()) {
-      bool all_in_order = true;
-      for (int i = 0; i < static_cast<int>(gn->in_names.size()); ++i) {
-        auto it = schema_feat_idx.find(gn->in_names[i]);
-        if (it == schema_feat_idx.end() || it->second != i) {
-          all_in_order = false;
-          break;
-        }
-      }
-      if (all_in_order) gn->in_names = {schema_ptr->batch_key};
-    }
-    exec->nodes.push_back(std::move(gn));
-  }
-
-  // Resolve TakeSlots "names" attribute (list of feature names) → "indices"
-  // (column ints). This allows the graph to carry readable column names while
-  // the operator still uses integer indices at runtime.
-  if (schema_ptr && !schema_ptr->features.empty()) {
-    std::unordered_map<std::string, int> feat_col_idx;
-    for (const auto& feat : schema_ptr->features)
-      feat_col_idx[feat.name] = feat.col;
-
-    auto resolve_slots = [&](auto& self, const auto& nodes) -> void {
-      for (const auto& gn : nodes) {
-        if (auto* cn = dynamic_cast<CompositeNode*>(gn.get())) {
-          self(self, cn->nodes);
-          continue;
-        }
-        auto* op = dynamic_cast<OperatorNode*>(gn.get());
-        if (!op || op->op != "TakeSlots") continue;
-        auto it = op->attrs.find("names");
-        if (it == op->attrs.end() || it->second.kind != AttrVal::Kind::Strings)
-          continue;
-
-        AttrVal idx_val;
-        idx_val.kind = AttrVal::Kind::Ints;
-        for (const auto& nm : it->second.strings) {
-          auto col_it = feat_col_idx.find(nm);
-          if (col_it == feat_col_idx.end())
-            throw std::runtime_error("TakeSlots: unknown feature name '" + nm +
-                                     "'");
-          idx_val.ints.push_back(col_it->second);
-        }
-        op->attrs["indices"] = std::move(idx_val);
-        op->attrs.erase("names");
-      }
-    };
-    resolve_slots(resolve_slots, exec->nodes);
-  }
+  for (const auto& node : graph_nodes)
+    exec->nodes.push_back(convert_node_impl(node, exec->constants, raw));
 
   // Populate output specs.
   for (const auto& out : proto.outputs()) {
@@ -2696,6 +2888,12 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
     info.name = inp.name();
     info.dtype = convert_dtype_gl(inp.type().dtype());
     for (int64_t d : inp.type().shape()) info.shape.push_back(d);
+    if (inp.type().shape_size() >= 2 && inp.features_size() > 0) {
+      auto names = input_field_value(inp).names;
+      bool any = false;
+      for (const auto& n : names) any = any || !n.empty();
+      if (any) info.feature_names = std::move(names);
+    }
     result.inputs.push_back(std::move(info));
   }
   for (const auto& out : proto.outputs()) {
@@ -2716,14 +2914,21 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
 // header, which CMake reads into omle_format_version.h. The omle package's
 // FORMAT_VERSION is checked against the same line by that repository's tests.
 //
-// The rule omle.proto states. Before 1.0 (MAJOR 0) every MINOR may renumber
-// fields, so a model is read only when it declares this build's MINOR; any
-// other is refused before it is used, since decoding it against these field
-// numbers can put values in the wrong fields without an error. From 1.0: this
-// MAJOR and a MINOR no newer than this build's, a mismatch warning unless
-// verification cases settle the question.
+// The rule omle.proto states. A model of this MAJOR is read when it declares
+// this build's MINOR or an older one back to the oldest whose field numbers
+// the format keeps (0.6, which renumbered fields; omle's
+// OLDEST_FORMAT_VERSION), an older MINOR with the meaning it gave. A newer
+// MINOR may use fields this build cannot see: a warning unless verification
+// cases settle the question. An older MINOR than that, or another MAJOR, is
+// refused before it is used, since decoding it against these field numbers
+// can put values in the wrong fields without an error.
 constexpr int kFormatMajor = OMLE_FORMAT_VERSION_MAJOR;
 constexpr int kFormatMinor = OMLE_FORMAT_VERSION_MINOR;
+constexpr int kOldestFormatMajor = 0;
+constexpr int kOldestFormatMinor = 6;
+static_assert(kOldestFormatMajor == kFormatMajor &&
+                  kOldestFormatMinor <= kFormatMinor,
+              "the oldest readable format is of this MAJOR and not newer");
 
 // Strict MAJOR[.MINOR[.PATCH]] parse. Returns false on anything else, so a
 // malformed version is refused rather than coerced to 0.0.0.
@@ -2745,11 +2950,16 @@ static bool parse_format_version(const std::string& v, int out[3]) {
   return digits_in_part;
 }
 
-enum class FormatStatus { Absent, Supported, Unsupported, Malformed };
+// Supported: this MINOR or an older readable one. Newer: a newer MINOR of
+// this MAJOR. Unreadable: older than the oldest readable MINOR, or another
+// MAJOR.
+enum class FormatStatus { Absent, Supported, Newer, Unreadable, Malformed };
 
 static std::string supported_format_string() {
-  return std::to_string(kFormatMajor) + "." + std::to_string(kFormatMinor) +
-         (kFormatMajor == 0 ? ".x" : ".x and earlier");
+  return std::to_string(kOldestFormatMajor) + "." +
+         std::to_string(kOldestFormatMinor) + " through " +
+         std::to_string(kFormatMajor) + "." + std::to_string(kFormatMinor) +
+         ".x";
 }
 
 static FormatStatus format_status(const P::OMLEModel& proto,
@@ -2762,10 +2972,9 @@ static FormatStatus format_status(const P::OMLEModel& proto,
 
   int n[3];
   if (!parse_format_version(v, n)) return FormatStatus::Malformed;
-  const bool ok = kFormatMajor == 0
-                      ? n[0] == 0 && n[1] == kFormatMinor
-                      : n[0] == kFormatMajor && n[1] <= kFormatMinor;
-  return ok ? FormatStatus::Supported : FormatStatus::Unsupported;
+  if (n[0] != kFormatMajor || n[1] < kOldestFormatMinor)
+    return FormatStatus::Unreadable;
+  return n[1] <= kFormatMinor ? FormatStatus::Supported : FormatStatus::Newer;
 }
 
 }  // anonymous namespace
@@ -2778,16 +2987,17 @@ LoadedModel build_graph_executor(const void* data, std::size_t size,
 
   std::string declared_version;
   const FormatStatus fstatus = format_status(proto, &declared_version);
-  // Before 1.0 another MINOR may number its fields differently: nothing in it
-  // can be trusted, verification cases included, so it is refused here.
-  if (kFormatMajor == 0 && fstatus == FormatStatus::Unsupported)
+  // An older MINOR than the oldest readable one, or another MAJOR, may number
+  // its fields differently: nothing in it can be trusted, verification cases
+  // included, so it is refused here.
+  if (fstatus == FormatStatus::Unreadable)
     throw std::runtime_error(
         "omle: model declares schema version " + declared_version +
         " and this runtime reads " + supported_format_string() +
-        " only; before 1.0 another minor version may number its fields "
-        "differently. Re-export the model with a matching omle-convert");
-  // From 1.0 the version is only consulted if verification cannot settle
-  // the question; see the decision below.
+        "; that version may number its fields differently. Re-export the "
+        "model with a current omle-convert");
+  // A newer MINOR is consulted only if verification cannot settle the
+  // question; see the decision below.
 
   LoadedModel result = build_from_proto(proto);
 
@@ -2828,8 +3038,7 @@ LoadedModel build_graph_executor(const void* data, std::size_t size,
       // A mismatch here, on a model from an unsupported schema, is very likely
       // that schema difference rather than a corrupt file. Say so: it is the
       // difference between a five-minute fix and an afternoon.
-      if (fstatus == FormatStatus::Unsupported ||
-          fstatus == FormatStatus::Malformed)
+      if (fstatus == FormatStatus::Newer || fstatus == FormatStatus::Malformed)
         throw std::runtime_error(
             std::string(e.what()) + " — the model declares schema version " +
             declared_version + " and this runtime reads " +
@@ -2841,7 +3050,7 @@ LoadedModel build_graph_executor(const void* data, std::size_t size,
   }
 
   if (!verified) {
-    if (fstatus == FormatStatus::Unsupported)
+    if (fstatus == FormatStatus::Newer)
       result.warnings.push_back(
           "model declares schema version " + declared_version +
           " and this runtime reads " + supported_format_string() +

@@ -770,6 +770,47 @@ def test_dataframe_missing_an_input_raises():
         _two_input_model().predict(pd.DataFrame({"first": [0.1], "other": [0.2]}))
 
 
+def _named_matrix_model():
+    """X [N, 2] whose features name its columns first, second; the stump
+    reads column 0 (first)."""
+    from omle.ir.bodies import TreeEnsemble
+    from omle.ir.enums import DataType, PostTransform, TreeAggregation
+    from omle.ir.interface import Feature, InputSpec, OutputSpec
+    from omle.ir.model import OMLEModel
+    from omle.ir.node import Node, NodeInput, NodeOutput
+    from omle.ir.types import NameRef, TensorType
+    from omle.proto.convert import ir_to_bytes
+    from conftest import _make_stump
+    te = TreeEnsemble(aggregation=TreeAggregation.SUM, post_transform=PostTransform.IDENTITY,
+                      trees=[_make_stump(0, 0.5, 1.0, -1.0)])
+    node = Node(domain="omle.ml", op="TreeEnsemble", inputs=[NodeInput(name=NameRef("X"))],
+                outputs=[NodeOutput(name="score")], tree_ensemble=te)
+    x = InputSpec(name="X", type=TensorType(dtype=DataType.FLOAT32, shape=[-1, 2]),
+                  features=[Feature(name="first", index=0), Feature(name="second", index=1)])
+    return omr.load_bytes(ir_to_bytes(OMLEModel(
+        inputs=[x], outputs=[OutputSpec(name="score")], nodes=[node])))
+
+
+def test_input_feature_names():
+    assert _named_matrix_model().inputs[0].feature_names == ["first", "second"]
+    assert _two_input_model().inputs[0].feature_names == []   # an [N] input
+
+
+def test_dataframe_columns_matched_to_feature_names():
+    """A frame holding every column a matrix input's features name is read in
+    the features' order, not by position."""
+    pd = pytest.importorskip("pandas")
+    m = _named_matrix_model()
+    in_order = pd.DataFrame({"first": [0.1, 0.9], "second": [0.9, 0.1]})
+    reordered = in_order[["second", "first"]]
+    np.testing.assert_array_equal(m.predict(in_order), [1.0, -1.0])
+    np.testing.assert_array_equal(m.predict(reordered), [1.0, -1.0])
+    np.testing.assert_array_equal(m.create_session().predict(reordered), [1.0, -1.0])
+    # Without every named column the frame is read by position, as before.
+    other = pd.DataFrame({"a": [0.1, 0.9], "b": [0.9, 0.1]})
+    np.testing.assert_array_equal(m.predict(other), [1.0, -1.0])
+
+
 # ===========================================================================
 # Precision follows the model, not the caller's array
 # ===========================================================================

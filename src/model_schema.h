@@ -85,9 +85,13 @@ struct CompiledDomain {
 // -----------------------------------------------------------------------
 
 struct SchemaFeature {
-  std::string name;    // logical name published to ValueStore
-  std::string source;  // source input name in ValueStore
-  int col = 0;         // column index within source tensor
+  // The input's name for the feature of an [N] input, whose processed value
+  // is published under it; for a matrix input, the column's name, which is a
+  // field of the input and not a value of its own.
+  std::string name;
+  std::string source;   // source input name in ValueStore
+  int col = 0;          // column index within source tensor
+  bool matrix = false;  // its input is declared [N, D]
 
   MissingPolicy missing_policy = MissingPolicy::Propagate;
   double missing_replacement = 0.0;
@@ -108,12 +112,6 @@ class ModelSchemaNode final : public GraphNode {
  public:
   std::vector<SchemaFeature> features;
 
-  // When true: emit one [n_rows, n_features] tensor under batch_key instead of
-  // n_features individual [n_rows, 1] tensors. Enabled when all features share
-  // the same source and are in sequential column order (col == feature index).
-  bool batch_mode = false;
-  std::string batch_key;
-
   // The features grouped by source input, with whether a group changes no
   // value and its column range. prepare() computes them once (the loader
   // calls it); execute() groups the features itself when it was not called.
@@ -129,10 +127,10 @@ class ModelSchemaNode final : public GraphNode {
   std::vector<SourceGroup> groups;
   void prepare();
 
-  // Reads each feature from its source column and applies its policies and
-  // type, writing it under its name; a matrix source is also replaced, under
-  // its own name, by its processed value (columns without a feature
-  // unchanged). In batch mode that processed source is the only output.
+  // Applies each feature's policies to its source column. An [N] input is
+  // replaced, under its name, by its processed value; a matrix input too, its
+  // columns without a feature unchanged. Feature names are not values: a
+  // matrix's columns are read through field references.
   omle::rt::Status execute(ValueStore& vs, int n_rows) const override;
 };
 

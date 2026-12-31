@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <map>
@@ -715,6 +716,51 @@ static omle::rt::Status op_take_slots(ValueStore& vs, int n_rows,
   return {};
 }
 
+// omle.runtime/Field: one column of a value, for a field reference (the
+// loader makes these; models do not name the operator). The column keeps the
+// value's dtype, strings and their nulls included.
+static omle::rt::Status op_field(ValueStore& vs, int n_rows,
+                                 const std::vector<std::string>& in,
+                                 const std::vector<std::string>& out,
+                                 const AttributeMap& attrs) {
+  if (in.empty() || out.empty()) return {};
+  const auto it = attrs.find("column");
+  const int col = it == attrs.end() ? 0 : static_cast<int>(it->second.i);
+  const Tensor& given = vs.get(in[0]);
+  Tensor dense_copy;
+  const Tensor& src =
+      given.is_sparse() ? (dense_copy = given.to_dense()) : given;
+  if (col < 0 || col >= src.n_cols)
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "field of '" + in[0] + "': column " + std::to_string(col) +
+                " of a value with " + std::to_string(src.n_cols) + " columns"};
+  const int rows = src.n_rows;
+  if (src.n_cols == 1) {
+    vs.put(out[0], src);
+    return {};
+  }
+  if (src.is_string()) {
+    Tensor t = Tensor::strings(rows, 1);
+    for (int r = 0; r < rows; ++r) {
+      t.str_at(r, 0) = src.str_at(r, col);
+      if (src.str_is_null(r, col)) t.set_str_null(r, 0);
+    }
+    vs.put(out[0], std::move(t));
+    return {};
+  }
+  const std::size_t esz = static_cast<std::size_t>(dtype_size(src.dtype));
+  const auto* base = static_cast<const uint8_t*>(src.raw_data());
+  std::vector<uint8_t> bytes(static_cast<std::size_t>(rows) * esz);
+  for (int r = 0; r < rows; ++r)
+    std::memcpy(bytes.data() + static_cast<std::size_t>(r) * esz,
+                base + (static_cast<std::size_t>(r) * src.n_cols + col) * esz,
+                esz);
+  vs.put(out[0],
+         Tensor::from_ptr(src.dtype, rows, 1, bytes.data(), bytes.size()));
+  (void)n_rows;
+  return {};
+}
+
 static omle::rt::Status op_derive(ValueStore& vs, int n_rows,
                                   const std::vector<std::string>& in,
                                   const std::vector<std::string>& out,
@@ -1307,21 +1353,19 @@ static omle::rt::Status op_samme_vote(ValueStore& vs, int n_rows,
 // ---------------------------------------------------------------------------
 
 template <typename T>
-// T is the storage width; the arithmetic is double either way.
-//
-// Training frameworks scale in float64 and only the ingest into a float32
-// model rounds. Repeating the arithmetic in float32 rounds a second time and
-// lands up to an ulp away -- invisible to a linear head, but a tree split
-// threshold sits exactly on such a value often enough that one ulp low takes
-// the other branch and returns the sibling leaf. So the parameters arrive as
-// double and the row is widened, adjusted, and rounded once on write-back.
-static void standard_scaler_impl(T* row, const double* mean,
-                                 const double* scale, int nf) {
+// (x - mean) / scale, each step at width T (format 0.6.2: the constants set
+// the precision of the scaling, and OperatorNode has already converted the
+// data to their width). FLOAT64 constants make T double; FLOAT32 ones make
+// both the subtraction and the division float32, rounding after each, as
+// scikit-learn does on float32 data. Widening to double and rounding once
+// at the end, as this used to, lands up to an ulp away from that.
+static void standard_scaler_impl(T* row, const T* mean, const T* scale,
+                                 int nf) {
   for (int f = 0; f < nf; ++f) {
-    double v = static_cast<double>(row[f]);
+    T v = row[f];
     if (mean) v -= mean[f];
-    if (scale && scale[f] != 0.0) v /= scale[f];
-    row[f] = static_cast<T>(v);
+    if (scale && scale[f] != T(0)) v /= scale[f];
+    row[f] = v;
   }
 }
 
@@ -1338,10 +1382,6 @@ static omle::rt::Status op_standard_scaler(ValueStore& vs, int n_rows,
   const Tensor* scale_t =
       resolve_t64(vs, in, multi ? in.size() : 2, attrs, "scale");
 
-  Tensor m64, s64;
-  const double* mp = view_w<double>(mean_t, m64);
-  const double* sp = view_w<double>(scale_t, s64);
-
   const Tensor& one = vs.get(in[0]);
   if (!multi && one.is_dense() && !one.is_scalar() && !one.is_string() &&
       (one.dtype == omle::rt::DataType::Float32 ||
@@ -1351,25 +1391,29 @@ static omle::rt::Status op_standard_scaler(ValueStore& vs, int n_rows,
     // give exactly what skipping the step gives (x - 0 and x / 1 are exact).
     // The division stays a division, as scikit-learn's. This used to copy
     // the input whole and then scale the copy element by element.
+    // The arithmetic is at the data's width, which OperatorNode has set to
+    // the constants' (see standard_scaler_impl).
     const int nf = one.n_cols;
-    std::vector<double> m(static_cast<std::size_t>(nf), 0.0),
-        sc(static_cast<std::size_t>(nf), 1.0);
-    for (int f = 0; f < nf; ++f) {
-      if (mp) m[f] = mp[f];
-      if (sp && sp[f] != 0.0) sc[f] = sp[f];
-    }
     Tensor dst = Tensor::dense(one.dtype, n_rows, nf);
     with_width(one.dtype == omle::rt::DataType::Float64, [&](auto tag) {
       using T = decltype(tag);
+      Tensor ms, ss_;
+      const T* mp = view_w<T>(mean_t, ms);
+      const T* sp = view_w<T>(scale_t, ss_);
+      std::vector<T> m(static_cast<std::size_t>(nf), T(0)),
+          sc(static_cast<std::size_t>(nf), T(1));
+      for (int f = 0; f < nf; ++f) {
+        if (mp) m[f] = mp[f];
+        if (sp && sp[f] != T(0)) sc[f] = sp[f];
+      }
       const T* xin = data_w<T>(one);
       T* xout = data_w<T>(dst);
-      const double* OMLE_RESTRICT mm = m.data();
-      const double* OMLE_RESTRICT ss = sc.data();
+      const T* OMLE_RESTRICT mm = m.data();
+      const T* OMLE_RESTRICT ss = sc.data();
       for (int r = 0; r < n_rows; ++r) {
         const T* OMLE_RESTRICT xr = xin + static_cast<std::size_t>(r) * nf;
         T* OMLE_RESTRICT yr = xout + static_cast<std::size_t>(r) * nf;
-        for (int f = 0; f < nf; ++f)
-          yr[f] = static_cast<T>((static_cast<double>(xr[f]) - mm[f]) / ss[f]);
+        for (int f = 0; f < nf; ++f) yr[f] = (xr[f] - mm[f]) / ss[f];
       }
     });
     vs.put(out[0], std::move(dst));
@@ -1380,6 +1424,9 @@ static omle::rt::Status op_standard_scaler(ValueStore& vs, int n_rows,
   const int nf = src.n_cols;
   with_width(wants_f64(src), [&](auto tag) {
     using T = decltype(tag);
+    Tensor ms, ss;
+    const T* mp = view_w<T>(mean_t, ms);
+    const T* sp = view_w<T>(scale_t, ss);
     for (int r = 0; r < n_rows; ++r)
       standard_scaler_impl<T>(row_w<T>(src, r), mp, sp, nf);
   });
@@ -1446,12 +1493,11 @@ static omle::rt::Status op_robust_scaler(ValueStore& vs, int n_rows,
   const Tensor* center_t = rt(1, "center");
   const Tensor* scale_t = rt(2, "scale");
 
-  Tensor c64, s64;
-  const double* cp = view_w<double>(center_t, c64);
-  const double* sp = view_w<double>(scale_t, s64);
-
   with_width(wants_f64(src), [&](auto tag) {
     using T = decltype(tag);
+    Tensor cs, ss;
+    const T* cp = view_w<T>(center_t, cs);
+    const T* sp = view_w<T>(scale_t, ss);
     for (int r = 0; r < n_rows; ++r)
       standard_scaler_impl<T>(row_w<T>(src, r), cp, sp, nf);
   });
@@ -1521,36 +1567,37 @@ static omle::rt::Status op_binarizer(ValueStore& vs, int n_rows,
 // A row whose norm is 0 or below zero_threshold is left unchanged (the spec;
 // scikit-learn's threshold is 10 * eps, Spark's 0). The runtime used to skip
 // rows below 1e-12, which matched neither.
+// The norm and the division are at the data's width T: the operator has no
+// tensor constants, so it follows its operands (format 0.6.2), as
+// scikit-learn's float32 normalize() does. The sums run left to right, which
+// is numpy's order for rows of fewer than eight values; wider rows can differ
+// from numpy's pairwise sum in the last bit.
 template <typename T>
 static void normalizer_impl(T* row, int nf, const std::string& norm,
                             double p_norm, double zero_threshold) {
-  double n = 0.0;
+  T n = T(0);
   const double p = p_norm > 0.0    ? p_norm
                    : norm == "l1"  ? 1.0
                    : norm == "max" ? std::numeric_limits<double>::infinity()
                                    : 2.0;
   if (p == 1.0) {
-    for (int f = 0; f < nf; ++f) n += std::fabs(static_cast<double>(row[f]));
+    for (int f = 0; f < nf; ++f) n += std::fabs(row[f]);
   } else if (p == 2.0) {
-    for (int f = 0; f < nf; ++f) {
-      const double v = static_cast<double>(row[f]);
-      n += v * v;
-    }
+    for (int f = 0; f < nf; ++f) n += row[f] * row[f];
     n = std::sqrt(n);
   } else if (std::isinf(p)) {
     // A NaN makes the norm NaN, as in the other norms (std::max skipped it).
     for (int f = 0; f < nf; ++f) {
-      const double v = std::fabs(static_cast<double>(row[f]));
+      const T v = std::fabs(row[f]);
       n = std::isnan(v) || std::isnan(n) ? v + n : std::max(n, v);
     }
   } else {
-    for (int f = 0; f < nf; ++f)
-      n += std::pow(std::fabs(static_cast<double>(row[f])), p);
-    n = std::pow(n, 1.0 / p);
+    const T pt = static_cast<T>(p);
+    for (int f = 0; f < nf; ++f) n += std::pow(std::fabs(row[f]), pt);
+    n = std::pow(n, T(1) / pt);
   }
-  if (n == 0.0 || n < zero_threshold) return;
-  for (int f = 0; f < nf; ++f)
-    row[f] = static_cast<T>(static_cast<double>(row[f]) / n);
+  if (n == T(0) || n < static_cast<T>(zero_threshold)) return;
+  for (int f = 0; f < nf; ++f) row[f] /= n;
 }
 
 static omle::rt::Status op_normalizer(ValueStore& vs, int n_rows,
@@ -1619,14 +1666,15 @@ static omle::rt::Status op_power_transformer(
   const Tensor* mean_t = rt(2, "mean");
   const Tensor* scale_t = rt(3, "scale");
 
-  Tensor l64, m64, s64;
+  Tensor l64;
   const double* lam = view_w<double>(lambdas_t, l64);
-  const double* mp = view_w<double>(mean_t, m64);
-  const double* sp = view_w<double>(scale_t, s64);
   const bool post_scale = standardize && mean_t && scale_t;
 
   with_width(wants_f64(src), [&](auto tag) {
     using T = decltype(tag);
+    Tensor ms, ss;
+    const T* mp = view_w<T>(mean_t, ms);
+    const T* sp = view_w<T>(scale_t, ss);
     for (int r = 0; r < n_rows; ++r)
       power_transformer_impl<T>(row_w<T>(src, r), lam, nf, method);
     if (post_scale)
@@ -3369,11 +3417,119 @@ static omle::rt::Status op_sparse_pca(ValueStore& vs, int n_rows,
   return {};
 }
 
+// Solves A_PP z_P = b_P for the coordinates in P (z is 0 elsewhere) by
+// Cholesky. Returns false when A_PP is not positive definite.
+static bool solve_passive(const std::vector<double>& A,
+                          const std::vector<double>& b,
+                          const std::vector<char>& P, int k,
+                          std::vector<double>& z, std::vector<int>& idx,
+                          std::vector<double>& L) {
+  idx.clear();
+  for (int t = 0; t < k; ++t)
+    if (P[t]) idx.push_back(t);
+  const int p = static_cast<int>(idx.size());
+  L.assign(static_cast<std::size_t>(p) * p, 0.0);
+  for (int i = 0; i < p; ++i)
+    for (int j = 0; j <= i; ++j) {
+      double s = A[idx[i] * k + idx[j]];
+      for (int c = 0; c < j; ++c) s -= L[i * p + c] * L[j * p + c];
+      if (i == j) {
+        if (!(s > 0.0)) return false;
+        L[i * p + i] = std::sqrt(s);
+      } else {
+        L[i * p + j] = s / L[j * p + j];
+      }
+    }
+  std::vector<double> y(p);
+  for (int i = 0; i < p; ++i) {
+    double s = b[idx[i]];
+    for (int c = 0; c < i; ++c) s -= L[i * p + c] * y[c];
+    y[i] = s / L[i * p + i];
+  }
+  std::fill(z.begin(), z.end(), 0.0);
+  for (int i = p - 1; i >= 0; --i) {
+    double s = y[i];
+    for (int c = i + 1; c < p; ++c) s -= L[c * p + i] * z[idx[c]];
+    z[idx[i]] = s / L[i * p + i];
+  }
+  return true;
+}
+
+// The minimizer over w >= 0 of 0.5 w^T A w - b^T w, by the Lawson-Hanson
+// active-set method on the normal equations: exact, however badly A is
+// conditioned. Returns false when a subproblem is not positive definite.
+static bool nnls_normal(const std::vector<double>& A,
+                        const std::vector<double>& b, int k,
+                        std::vector<double>& w) {
+  std::vector<char> P(k, 0);
+  std::vector<double> z(k), g(k);
+  std::vector<int> idx;
+  std::vector<double> L;
+  std::fill(w.begin(), w.end(), 0.0);
+  const double tol = 16.0 * k * std::numeric_limits<double>::epsilon();
+  for (int outer = 0; outer < 3 * k + 3; ++outer) {
+    // The negative gradient b - A w; a coordinate at 0 whose gradient points
+    // into w > 0 by more than rounding enters the passive set.
+    int best = -1;
+    double best_g = 0.0;
+    for (int t = 0; t < k; ++t) {
+      double s = b[t], scale = std::abs(b[t]);
+      for (int u = 0; u < k; ++u) {
+        s -= A[t * k + u] * w[u];
+        scale += std::abs(A[t * k + u] * w[u]);
+      }
+      g[t] = s;
+      if (!P[t] && s > tol * scale && s > best_g) {
+        best = t;
+        best_g = s;
+      }
+    }
+    if (best < 0) return true;
+    P[best] = 1;
+    for (int inner = 0; inner <= k; ++inner) {
+      if (!solve_passive(A, b, P, k, z, idx, L)) return false;
+      bool feasible = true;
+      for (int t : idx) feasible = feasible && z[t] > 0.0;
+      if (feasible) {
+        w = z;
+        break;
+      }
+      if (inner == 0 && z[best] <= 0.0) {
+        // Entering coordinate cannot move off 0: rounding, so stop here.
+        P[best] = 0;
+        return true;
+      }
+      // Step from w toward z until the first passive coordinate reaches 0;
+      // it, and any other the step takes to 0, leave the passive set.
+      double alpha = 1.0;
+      int hit = -1;
+      for (int t : idx)
+        if (z[t] <= 0.0) {
+          const double a = w[t] / (w[t] - z[t]);
+          if (hit < 0 || a < alpha) {
+            alpha = a;
+            hit = t;
+          }
+        }
+      for (int t : idx) {
+        w[t] += alpha * (z[t] - w[t]);
+        if (t == hit || w[t] <= 0.0) {
+          w[t] = 0.0;
+          P[t] = 0;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 // omle.feature/NMF: for each row x, the exact minimizer over w >= 0 of
-// 0.5 ||x - w H||^2 + l1_reg sum(w) + 0.5 l2_reg ||w||^2, by coordinate
-// descent from w = 0 (scikit-learn's update, A = H H^T + l2 I, b = H x - l1)
-// run until no coordinate moves. (This used to return max(0, X H^T), a
-// different function; scikit-learn solves the least-squares problem.)
+// 0.5 ||x - w H||^2 + l1_reg sum(w) + 0.5 l2_reg ||w||^2, that is of
+// 0.5 w^T A w - b^T w with A = H H^T + l2 I, b = H x - l1, by an active-set
+// solve. (Coordinate descent from w = 0 was used before: its sweeps converge
+// at about 1 - 1/cond(A) each, and a 100000-sweep cap stopped it far from the
+// minimum on badly scaled columns. It remains the fallback when A is only
+// positive semidefinite. Before that, max(0, X H^T), a different function.)
 static omle::rt::Status op_nmf(ValueStore& vs, int n_rows,
                                const std::vector<std::string>& in,
                                const std::vector<std::string>& out,
@@ -3409,6 +3565,10 @@ static omle::rt::Status op_nmf(ValueStore& vs, int n_rows,
       double s = 0.0;
       for (int f = 0; f < nf; ++f) s += H->get(t, f) * src.get(r, f);
       b[t] = s - l1;
+    }
+    if (nnls_normal(A, b, k, w)) {
+      for (int t = 0; t < k; ++t) result.set(r, t, w[t]);
+      continue;
     }
     std::fill(w.begin(), w.end(), 0.0);
     for (int sweep = 0; sweep < kMaxSweeps; ++sweep) {
@@ -3785,6 +3945,8 @@ static omle::rt::Status op_knn_imputer(ValueStore& vs, int n_rows,
   const int D = train_x.n_cols;
 
   Tensor result = raw_query;  // copy; we'll fill in missing values
+  // The node's precision: its inputs arrive at its constants' width.
+  const bool f32 = !wants_f64(raw_query);
   // scikit-learn's KNNImputer, column by column. For a missing column f the
   // donors are the training rows where f is present. Of those, the
   // n = min(k, #donors) nearest by nan_euclidean distance are averaged
@@ -3820,8 +3982,66 @@ static omle::rt::Status op_knn_imputer(ValueStore& vs, int n_rows,
     // differences over the coordinates both rows have. 'expanded':
     // scikit-learn's formula on zero-filled rows, in its order, so its
     // cancellation, which 1/d weights amplify, is reproduced.
+    // In float32 both formulas round where scikit-learn's float32
+    // nan_euclidean_distances does (the spec's float32 rule): 'expanded'
+    // computes its first max in double and rounds it, the rest in float.
     for (int i = 0; i < M; ++i) {
       int cnt = 0;
+      if (f32 && !expanded) {
+        // volatile: each square rounded before it is added (no FMA), as in
+        // every consumer.
+        volatile float sq = 0.0f;
+        for (int f = 0; f < D; ++f) {
+          const float qv = static_cast<float>(raw_query.get(s, f)),
+                      tv = static_cast<float>(train_x.get(i, f));
+          if (std::isnan(qv) || std::isnan(tv)) continue;
+          const float d = qv - tv;
+          volatile float d2 = d * d;
+          sq = sq + d2;
+          ++cnt;
+        }
+        volatile float scaled = sq * static_cast<float>(D);
+        dist[i] = cnt > 0 ? std::sqrt(scaled / static_cast<float>(cnt)) : nan;
+        continue;
+      }
+      if (f32) {
+        // Every rounding here is scikit-learn's and decides which donors
+        // tie: volatile keeps -ffast-math from fusing a square into an FMA
+        // (scikit-learn rounds X * X to float32 first) or regrouping a sum.
+        double dot = 0.0, xx = 0.0, yy = 0.0;
+        volatile float x_my = 0.0f, y_mx = 0.0f;
+        for (int f = 0; f < D; ++f) {
+          const float q = static_cast<float>(raw_query.get(s, f)),
+                      t = static_cast<float>(train_x.get(i, f));
+          const bool qm = std::isnan(q), tm = std::isnan(t);
+          const float q0 = qm ? 0.0f : q, t0 = tm ? 0.0f : t;
+          dot += static_cast<double>(q0) * t0;
+          xx += static_cast<double>(q0) * q0;
+          yy += static_cast<double>(t0) * t0;
+          if (tm) {
+            volatile float sq_q = q0 * q0;
+            x_my = x_my + sq_q;
+          }
+          if (qm) {
+            volatile float sq_t = t0 * t0;
+            y_mx = y_mx + sq_t;
+          }
+          cnt += (!qm && !tm);
+        }
+        volatile double first = -2.0 * dot;
+        first = first + xx;
+        first = first + yy;
+        volatile float sq = std::max(0.0f, static_cast<float>(first));
+        sq = sq - x_my;
+        sq = sq - y_mx;
+        sq = std::max(0.0f, static_cast<float>(sq));
+        dist[i] =
+            cnt > 0
+                ? std::sqrt(static_cast<float>(static_cast<double>(sq) / cnt) *
+                            static_cast<float>(D))
+                : nan;
+        continue;
+      }
       if (!expanded) {
         double sq = 0.0;
         for (int f = 0; f < D; ++f) {
@@ -3878,6 +4098,24 @@ static omle::rt::Status op_knn_imputer(ValueStore& vs, int n_rows,
       }
       if (!any_finite) {
         set_at(result, s, f, col_mean[f]);
+        continue;
+      }
+      // Nearest first (ties by training-row index), in the node's precision.
+      if (f32) {
+        // Each product rounded before it is added, as numpy's w * v does.
+        volatile float num = 0.0f, den = 0.0f;
+        for (int j = 0; j < n; ++j) {
+          const float d = static_cast<float>(donors[j].first);
+          if (std::isnan(d)) continue;
+          const float w = !use_distance ? 1.0f
+                          : any_zero    ? (d == 0.0f ? 1.0f : 0.0f)
+                                        : 1.0f / d;
+          volatile float wv =
+              w * static_cast<float>(train_x.get(donors[j].second, f));
+          num = num + wv;
+          den = den + w;
+        }
+        set_at(result, s, f, num / den);
         continue;
       }
       double num = 0.0, den = 0.0;
@@ -4914,6 +5152,7 @@ void register_builtin_operators() {
   r.reg("omle.core", "Reshape", op_reshape);
   r.reg("omle.core", "Split", op_split);
   r.reg("omle.core", "TakeSlots", op_take_slots);
+  r.reg("omle.runtime", "Field", op_field);  // field references (loader)
   r.reg("omle.core", "Derive", op_derive);
   r.reg("omle.core", "Select", op_select);
   r.reg("omle.core", "SparseToDense", op_sparse_to_dense);
@@ -5020,7 +5259,7 @@ void register_builtin_operators() {
 // Explicit template instantiations
 // ---------------------------------------------------------------------------
 
-template void standard_scaler_impl<float>(float*, const double*, const double*,
+template void standard_scaler_impl<float>(float*, const float*, const float*,
                                           int);
 template void standard_scaler_impl<double>(double*, const double*,
                                            const double*, int);

@@ -1014,6 +1014,29 @@ TEST_F(OpTest, NMF) {
               1e-7);
 }
 
+TEST_F(OpTest, NMFSolvesBadlyConditionedComponentsExactly) {
+  // Nearly parallel components: cond(H H^T) is about 3e8, where coordinate
+  // descent from w = 0 needs on the order of 1e9 sweeps (it stopped at a 1e5
+  // cap far from the minimum). x = 2 h0 + 3 h1 has the interior solution
+  // [2, 3]; x = 3 h1 - 0.5 h0 the boundary one [0, h1.x / h1.h1].
+  const double d = 1.0 / 4096;  // exact in float32, as is every x below
+  put_const("nmf_ill", 2, 3,
+            {1.0f, 1.0f, 1.0f, 1.0f, static_cast<float>(1 + d), 1.0f});
+  auto vs = make_vs();
+  vs.put("x", Tf(2, 3,
+                 {5.0f, static_cast<float>(5 + 3 * d), 5.0f, 2.5f,
+                  static_cast<float>(2.5 + 3 * d), 2.5f}));
+  exec_n(vs, 2, "omle.feature", "NMF", {"x"}, {"y"},
+         {{"components", atensor("nmf_ill")}});
+  const auto& y = vs.get("y");
+  EXPECT_NEAR(y.get(0, 0), 2.0, 1e-6);
+  EXPECT_NEAR(y.get(0, 1), 3.0, 1e-6);
+  const double h1x = 2.5 + (1 + d) * (2.5 + 3 * d) + 2.5;
+  const double h1h1 = 2 + (1 + d) * (1 + d);
+  EXPECT_EQ(y.get(1, 0), 0.0);
+  EXPECT_NEAR(y.get(1, 1), h1x / h1h1, 1e-6);
+}
+
 TEST_F(OpTest, LDA) {
   // sklearn's variational E-step. Reference: LatentDirichletAllocation with
   // components_ [[2, 1], [1, 3]] and doc_topic_prior 0.5 transforms [3, 1]

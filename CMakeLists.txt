@@ -20,7 +20,13 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     # -fno-finite-math-only: null is NaN, so NaN and infinity must keep their
     # IEEE 754 behaviour under -ffast-math.
-    add_compile_options(-O3 -DNDEBUG -ffast-math -fno-finite-math-only -funroll-loops)
+    # -fno-reciprocal-math: x / n must stay a division. Allowed to become
+    # x * (1 / n), a loop-invariant divisor rounds twice: a float32 Normalizer
+    # turned a row's largest value, x / x, into 0.99999994, and no kernel can
+    # match a framework's float32 division to the bit (format 0.6.2). Measured
+    # cost: within noise, up to 6% on a float32 Normalizer at batch 10 000.
+    add_compile_options(-O3 -DNDEBUG -ffast-math -fno-finite-math-only
+                        -fno-reciprocal-math -funroll-loops)
     add_compile_options(-fomit-frame-pointer)
 
     # -march=native used to live above. It bakes the *build* machine's ISA into

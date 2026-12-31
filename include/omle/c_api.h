@@ -81,6 +81,7 @@ typedef enum omle_task_type {
   OMLE_TASK_MULTICLASS = 3,
   OMLE_TASK_CLUSTERING = 4,
   OMLE_TASK_ANOMALY_DETECTION = 5,
+  OMLE_TASK_TRANSFORM = 6,
 } omle_task_type_t;
 
 // ---------------------------------------------------------------------------
@@ -196,6 +197,17 @@ omle_status_t omle_model_input_spec(const omle_model_t* model, int idx,
 
 omle_status_t omle_model_output_spec(const omle_model_t* model, int idx,
                                      omle_tensor_spec_t* out_spec);
+
+// A matrix input's column names, from its features (format 0.7): the
+// number of names, one per column, or 0 for an [N] input, one whose features
+// name none of its columns, or an idx out of range.
+int omle_model_input_num_feature_names(const omle_model_t* model, int idx);
+
+// Column `column` of input idx's name, "" for a column its features do not
+// name; NULL when either index is out of range. Owned by the model and valid
+// for its lifetime; never free it.
+const char* omle_model_input_feature_name(const omle_model_t* model, int idx,
+                                          int column);
 
 omle_task_type_t omle_model_task_type(const omle_model_t* model);
 

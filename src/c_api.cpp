@@ -216,6 +216,24 @@ extern "C" omle_status_t omle_model_input_spec(const omle_model_t* model,
   return OMLE_OK;
 }
 
+extern "C" int omle_model_input_num_feature_names(const omle_model_t* model,
+                                                  int idx) {
+  if (!model) return 0;
+  const auto& inputs = model->model->inputs();
+  if (idx < 0 || static_cast<size_t>(idx) >= inputs.size()) return 0;
+  return static_cast<int>(inputs[idx].feature_names.size());
+}
+
+extern "C" const char* omle_model_input_feature_name(const omle_model_t* model,
+                                                     int idx, int column) {
+  if (!model) return nullptr;
+  const auto& inputs = model->model->inputs();
+  if (idx < 0 || static_cast<size_t>(idx) >= inputs.size()) return nullptr;
+  const auto& names = inputs[idx].feature_names;
+  if (column < 0 || static_cast<size_t>(column) >= names.size()) return nullptr;
+  return names[column].c_str();
+}
+
 extern "C" omle_status_t omle_model_output_spec(const omle_model_t* model,
                                                 int idx,
                                                 omle_tensor_spec_t* out_spec) {

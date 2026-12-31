@@ -554,6 +554,59 @@ TEST_F(CApiModelTest, Predict_OutputFilter) {
   omle_free_tensor(in_tensor);
 }
 
+// A matrix input's column names come from its features, a name range
+// expanded; a column its features do not name is "".
+TEST(CApiModel, InputFeatureNames) {
+  P::OMLEModel proto;
+  auto* x = proto.add_inputs();
+  x->set_name("X");
+  x->mutable_type()->set_dtype(P::FLOAT64);
+  x->mutable_type()->add_shape(-1);
+  x->mutable_type()->add_shape(4);
+  auto* a = x->add_features();
+  a->set_name("a");
+  a->set_index(0);
+  auto* r = x->add_features();
+  r->mutable_range()->set_prefix("p");
+  r->mutable_range()->set_start(0);
+  r->mutable_range()->set_end(2);
+  r->set_index(1);
+  auto* c = proto.add_inputs();
+  c->set_name("c");
+  c->mutable_type()->set_dtype(P::FLOAT64);
+  c->mutable_type()->add_shape(-1);
+  c->add_features();
+  auto* node = proto.add_nodes();
+  node->set_domain("omle.core");
+  node->set_op("Identity");
+  node->add_inputs()->mutable_name()->set_value("X");
+  node->add_outputs()->set_name("y");
+  proto.add_outputs()->set_name("y");
+  std::string bytes;
+  ASSERT_TRUE(proto.SerializeToString(&bytes));
+
+  omle_model_t* model = nullptr;
+  ASSERT_EQ(omle_model_load_memory(bytes.data(), bytes.size(), nullptr, &model),
+            OMLE_OK)
+      << omle_last_error();
+  ASSERT_EQ(omle_model_input_num_feature_names(model, 0), 4);
+  EXPECT_STREQ(omle_model_input_feature_name(model, 0, 0), "a");
+  EXPECT_STREQ(omle_model_input_feature_name(model, 0, 1), "p0");
+  EXPECT_STREQ(omle_model_input_feature_name(model, 0, 2), "p1");
+  EXPECT_STREQ(omle_model_input_feature_name(model, 0, 3), "");
+  EXPECT_EQ(omle_model_input_feature_name(model, 0, 4), nullptr);
+  EXPECT_EQ(omle_model_input_num_feature_names(model, 1), 0);  // an [N] input
+  EXPECT_EQ(omle_model_input_num_feature_names(model, 2), 0);  // out of range
+  EXPECT_EQ(omle_model_input_feature_name(model, 2, 0), nullptr);
+  omle_free_model(model);
+}
+
+// An input without features names no columns.
+TEST_F(CApiModelTest, InputFeatureNames_None) {
+  EXPECT_EQ(omle_model_input_num_feature_names(model_, 0), 0);
+  EXPECT_EQ(omle_model_input_feature_name(model_, 0, 0), nullptr);
+}
+
 TEST(CApiModel, LoadFile_Error_SetsLastError) {
   omle_model_t* model = nullptr;
   auto st = omle_model_load_file("/nonexistent/model.omle", nullptr, &model);

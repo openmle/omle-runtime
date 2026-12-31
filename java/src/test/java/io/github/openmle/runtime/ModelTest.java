@@ -87,6 +87,26 @@ class ModelTest extends TestBase {
     }
 
     @Test
+    void inputSpecFeatureNames() throws Exception {
+        // X [N, 3] whose features name its columns a, b, c.
+        byte[] bytes;
+        try (java.io.InputStream in =
+                 ModelTest.class.getResourceAsStream("/test_model_named_matrix.omle")) {
+            bytes = in.readAllBytes();
+        }
+        try (Model m = Model.loadBytes(bytes)) {
+            assertArrayEquals(new String[]{"a", "b", "c"}, m.inputSpec(0).featureNames());
+        }
+    }
+
+    @Test
+    void inputSpecWithoutFeaturesNamesNoColumns() {
+        try (Model m = Model.loadBytes(MODEL_BYTES)) {
+            assertEquals(0, m.inputSpec(0).featureNames().length);
+        }
+    }
+
+    @Test
     void outputSpecName() {
         try (Model m = Model.loadBytes(MODEL_BYTES)) {
             assertEquals("score", m.outputSpec(0).name());

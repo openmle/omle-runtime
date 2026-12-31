@@ -27,7 +27,7 @@ builds from source, which needs the native toolchain below.
 <dependency>
   <groupId>io.github.openmle</groupId>
   <artifactId>omle-runtime</artifactId>
-  <version>0.6.0</version>
+  <version>0.7.0</version>
 </dependency>
 ```
 
@@ -299,6 +299,11 @@ if (!st.ok()) { /* st.code(), st.message() */ }
 for (const auto& inp : model->inputs())
     printf("input: %s\n", inp.name.c_str());
 
+// A matrix input's column names, from its features (a name range expanded):
+// one per column, "" for a column they do not name; empty for an [N] input.
+for (const auto& col : model->inputs()[0].feature_names)
+    printf("column: %s\n", col.c_str());
+
 for (const auto& out : model->outputs())
     printf("output: %s  role: %d\n", out.name.c_str(), (int)out.role);
 ```
@@ -355,16 +360,24 @@ per column, `omle_session_register_columns` fixes the column names and types
 once, and `omle_session_run_registered` runs on that schema and leaves every
 output in the session at its own dtype, read with `omle_session_get_output`.
 
+`omle_model_input_num_feature_names(model, i)` and
+`omle_model_input_feature_name(model, i, column)` give a matrix input's column
+names, from its features (`InputSpec.featureNames()` in Java,
+`InputSpec.feature_names` in Python): one per column, `""` for a column they do
+not name, and none for an `[N]` input. omle-spark binds such an input to the
+DataFrame columns they name.
+
 `omle_format_version()` returns the OMLE format version this build reads
 (`omle_runtime.FORMAT_VERSION` in Python, `Model.formatVersion()` in Java,
 where `model.warnings()` returns the loader's advisories). It isn't written in the runtime's
 sources: CMake reads it from the `// Format version:` line in the header of
-`omle.proto` when the runtime is built, so bumping the proto is the whole bump. Before 1.0 a
-model must declare that MAJOR.MINOR exactly (any patch): a runtime reading 0.6
-refuses a 0.5 or a 0.7 model, whatever verification cases it carries, since
-another minor may number its fields differently. From 1.0, an older minor loads
-without a warning, and a newer minor or another major loads with a warning
-unless its verification cases pass.
+`omle.proto` when the runtime is built, so bumping the proto is the whole bump. A runtime
+reads models of its own minor version and older ones back to 0.6, the oldest
+whose field numbers the format keeps, without a warning: a runtime reading 0.7
+loads a 0.6.3 model. A newer minor (0.8) loads with a warning unless its
+verification cases pass. A minor older than 0.6, or another major, is refused
+whatever verification cases it carries, since it may number its fields
+differently.
 
 Error codes: `OMLE_OK`, `OMLE_ERR_FILE_NOT_FOUND`, `OMLE_ERR_PARSE`, `OMLE_ERR_INVALID_GRAPH`, `OMLE_ERR_VERIFICATION_FAILED`, `OMLE_ERR_MISSING_INPUT`, `OMLE_ERR_OUTPUT_NOT_PRODUCED`, `OMLE_ERR_OUTPUT_NOT_FOUND`, `OMLE_ERR_UNKNOWN_OPERATOR`, `OMLE_ERR_INVALID_ARGUMENT`.
 
@@ -397,6 +410,12 @@ is a large share of a one-row prediction). Each call
 returns a new array. String inputs take `str` arrays; a per-row list of tokens or basket
 items (an input declared `[-1, -1]`) a 2-D `dtype=object` array padded with
 `""`. The GIL is released during inference.
+
+`InputSpec.feature_names` is a matrix input's column names, from its features
+(one per column, `""` for a column they do not name; empty for an `[N]` input).
+A pandas DataFrame holding every column a single matrix input's features name
+is read in their order, not by position, as a DataFrame holding every input of
+a model with several is.
 
 ## Java API
 

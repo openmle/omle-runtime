@@ -396,6 +396,28 @@ TEST_F(KnnTest, ImputerHandlesMultipleRows) {
   EXPECT_NEAR(y.at(1, 1), 1.0f, 1e-4f);  // nearest row2
 }
 
+TEST_F(KnnTest, ImputerBreaksTiesByTrainingRowAndStaysFloat32) {
+  // Every training row is at distance 1 from the query in column 1: the
+  // donors are taken in row order (scikit-learn's argpartition leaves ties to
+  // numpy). n = 1 takes row 0; n = 2 rows 0 and 1, nearest first. In both
+  // formulas, and float32 in, float32 out.
+  put_const("tie_x", 4, 2,
+            {10.0f, 2.0f, 20.0f, 0.0f, 30.0f, 2.0f, 40.0f, 0.0f});
+  for (const char* formula : {"direct", "expanded"})
+    for (int k : {1, 2}) {
+      auto vs = make_vs();
+      vs.put("q", Tf(1, 2, {kNaN, 1.0f}));
+      exec_n(vs, 1, "omle.feature", "KNNImputer", {"q"}, {"y"},
+             {{"train_features", tensor_attr("tie_x")},
+              {"n_neighbors", aint({k})},
+              {"weights", astr("distance")},
+              {"distance_formula", astr(formula)}});
+      const auto& y = vs.get("y");
+      EXPECT_EQ(y.dtype, omle::rt::DataType::Float32) << formula;
+      EXPECT_FLOAT_EQ(y.at(0, 0), k == 1 ? 10.0f : 15.0f) << formula << k;
+    }
+}
+
 // ---- OMLE 0.2: the spec's attribute names, more metrics, several targets ----
 
 TEST_F(KnnTest, SpecTaskTypeAndMinkowskiParameter) {

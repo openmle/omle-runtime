@@ -57,6 +57,8 @@ public interface Lib extends Library {
     int omle_model_num_outputs(Pointer model);
     int omle_model_input_spec(Pointer model, int idx, TensorSpec spec);
     int omle_model_output_spec(Pointer model, int idx, TensorSpec spec);
+    int omle_model_input_num_feature_names(Pointer model, int idx);
+    String omle_model_input_feature_name(Pointer model, int idx, int column);
 
     // ---------------------------------------------------------------------------
     // Stateless prediction

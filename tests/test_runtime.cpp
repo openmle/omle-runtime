@@ -4,6 +4,7 @@
 #include <limits>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "omle.pb.h"
@@ -1245,12 +1246,14 @@ TEST(Runtime, ModifiedHuberLabelIsTheLargestDecisionValue) {
 }
 
 // Versions relative to the one this build reads (from omle.proto's header), so
-// a format bump needs no edit here. This MAJOR at the same or an older MINOR
-// is read; a newer MINOR or another MAJOR warns.
+// a format bump needs no edit here. This MAJOR at the same or an older MINOR,
+// back to the oldest readable one (0.6, which renumbered fields), is read; a
+// newer MINOR warns; an older MINOR than that, or another MAJOR, is refused.
 static std::string fmt_version(int major, int minor, int patch) {
   return std::to_string(major) + "." + std::to_string(minor) + "." +
          std::to_string(patch);
 }
+static constexpr int kOldestMinor = 6;  // graph_loader.cpp's kOldestFormatMinor
 static const std::string kCurrent = OMLE_FORMAT_VERSION;
 static const std::string kCurrentLaterPatch =
     fmt_version(OMLE_FORMAT_VERSION_MAJOR, OMLE_FORMAT_VERSION_MINOR, 7);
@@ -1267,20 +1270,22 @@ TEST(FormatVersion, CppAndCApisReportTheProtoVersion) {
   EXPECT_EQ(std::string(omle_format_version()), kCurrent);
 }
 
-// Every older MINOR of this MAJOR: read with its original meaning from 1.0,
-// refused before it (any MINOR may renumber fields then).
-static std::vector<std::string> older_minors() {
+// The older MINORs of this MAJOR that are read (back to the oldest readable
+// one), and those that are not.
+static std::vector<std::string> older_minors(bool readable) {
   std::vector<std::string> v;
   for (int m = 0; m < OMLE_FORMAT_VERSION_MINOR; ++m)
-    v.push_back(fmt_version(OMLE_FORMAT_VERSION_MAJOR, m, 0));
+    if ((m >= kOldestMinor) == readable) {
+      v.push_back(fmt_version(OMLE_FORMAT_VERSION_MAJOR, m, 0));
+      v.push_back(fmt_version(OMLE_FORMAT_VERSION_MAJOR, m, 3));
+    }
   return v;
 }
 
 TEST(FormatVersion, SupportedVersionLoadsWithoutWarnings) {
   std::vector<std::string> supported = {kCurrent, kCurrentLaterPatch,
                                         kCurrentShort, std::string()};
-  if (OMLE_FORMAT_VERSION_MAJOR != 0)
-    for (const auto& v : older_minors()) supported.push_back(v);
+  for (const auto& v : older_minors(true)) supported.push_back(v);
   for (const std::string& v : supported) {
     P::OMLEModel proto;
     if (!v.empty()) proto.mutable_metadata()->set_format_version(v);
@@ -1293,14 +1298,12 @@ TEST(FormatVersion, SupportedVersionLoadsWithoutWarnings) {
   }
 }
 
-TEST(FormatVersion, AnotherMinorIsRefusedBeforeOne) {
-  // Before 1.0 another MINOR may number its fields differently: the model is
-  // refused, verification cases or not, and the error names its version.
-  if (OMLE_FORMAT_VERSION_MAJOR != 0)
-    GTEST_SKIP() << "from 1.0 older minors load";
-  std::vector<std::string> others = older_minors();
-  others.push_back(kNewerMinor);
+TEST(FormatVersion, OlderThanTheOldestOrAnotherMajorIsRefused) {
+  // Its fields may be numbered differently: the model is refused,
+  // verification cases or not, and the error names its version.
+  std::vector<std::string> others = older_minors(false);
   others.push_back(kNewerMajor);
+  ASSERT_FALSE(others.empty());
   for (const std::string& v : others) {
     for (const bool verified : {false, true}) {
       P::OMLEModel proto;
@@ -1311,33 +1314,28 @@ TEST(FormatVersion, AnotherMinorIsRefusedBeforeOne) {
       ASSERT_FALSE(m.ok()) << v << " must be refused";
       const std::string msg = m.status().message();
       EXPECT_NE(msg.find(v), std::string::npos) << msg;
-      EXPECT_NE(msg.find(kCurrentShort + ".x only"), std::string::npos) << msg;
+      EXPECT_NE(msg.find(kCurrentShort + ".x"), std::string::npos) << msg;
     }
   }
 }
 
-TEST(FormatVersion, PassingVerificationSilencesAVersionMismatch) {
-  if (OMLE_FORMAT_VERSION_MAJOR == 0)
-    GTEST_SKIP() << "before 1.0 a mismatch is refused";
+TEST(FormatVersion, PassingVerificationSilencesANewerMinor) {
   // The model proves itself, so the declared version stops mattering.
-  for (const std::string& v :
-       {kNewerMinor, kNewerMajor, std::string("99.9.9")}) {
-    P::OMLEModel proto;
-    proto.mutable_metadata()->set_format_version(v);
-    add_version_stump(proto);
-    add_version_verification(proto, -1.0f);  // f0=1.0 ≥ 0.5 → right leaf
-    auto m = load_proto(proto);
-    ASSERT_TRUE(m.ok()) << v << ": " << m.status().message();
-    EXPECT_TRUE(m.value()->warnings().empty())
-        << "a verified model should load silently, but " << v << " warned";
-  }
+  P::OMLEModel proto;
+  proto.mutable_metadata()->set_format_version(kNewerMinor);
+  add_version_stump(proto);
+  add_version_verification(proto, -1.0f);  // f0=1.0 ≥ 0.5 → right leaf
+  auto m = load_proto(proto);
+  ASSERT_TRUE(m.ok()) << kNewerMinor << ": " << m.status().message();
+  EXPECT_TRUE(m.value()->warnings().empty())
+      << "a verified model should load silently, but " << kNewerMinor
+      << " warned";
 }
 
-TEST(FormatVersion, UnsupportedVersionWarnsWhenNothingProvesTheModel) {
-  if (OMLE_FORMAT_VERSION_MAJOR == 0)
-    GTEST_SKIP() << "before 1.0 a mismatch is refused";
+TEST(FormatVersion, NewerMinorWarnsWhenNothingProvesTheModel) {
   for (const std::string& v :
-       {kNewerMinor, kNewerMajor, std::string("99.1.0")}) {
+       {kNewerMinor, fmt_version(OMLE_FORMAT_VERSION_MAJOR,
+                                 OMLE_FORMAT_VERSION_MINOR + 5, 2)}) {
     P::OMLEModel proto;
     proto.mutable_metadata()->set_format_version(v);
     add_version_stump(proto);  // no verification cases
@@ -1366,8 +1364,6 @@ TEST(FormatVersion, MalformedVersionWarnsRatherThanRefusing) {
 }
 
 TEST(FormatVersion, FailingVerificationNamesTheVersionAsLikelyCause) {
-  if (OMLE_FORMAT_VERSION_MAJOR == 0)
-    GTEST_SKIP() << "before 1.0 a mismatch is refused";
   P::OMLEModel proto;
   proto.mutable_metadata()->set_format_version(kNewerMinor);
   add_version_stump(proto);
@@ -1835,4 +1831,189 @@ TEST(ZeroRows, PredictAndSessionReturnEmptyOutputs) {
   auto got = s->get_output("score");
   ASSERT_TRUE(got.ok()) << got.status().message();
   EXPECT_EQ(got.value().n_rows, 0);
+}
+
+// -----------------------------------------------------------------------
+// Field references (format 0.7): NameRef.field reads one named column of
+// an [N, D] value, with no TakeSlots node.
+// -----------------------------------------------------------------------
+
+namespace {
+
+void add_f64_input(P::OMLEModel& proto, const std::string& name, int width) {
+  auto* in = proto.add_inputs();
+  in->set_name(name);
+  in->mutable_type()->set_dtype(P::FLOAT64);
+  in->mutable_type()->add_shape(-1);
+  if (width > 0) in->mutable_type()->add_shape(width);
+}
+
+// Concat of a, b, c into "m" [N, 3], its columns named a_i, b_i, c_i.
+P::OMLEModel three_column_model() {
+  P::OMLEModel proto;
+  for (const char* n : {"a", "b", "c"}) add_f64_input(proto, n, 0);
+  auto* cat = add_op_node(proto, "omle.core", "Concat", {"a", "b", "c"}, {});
+  auto* m = cat->add_outputs();
+  m->set_name("m");
+  m->mutable_type()->set_dtype(P::FLOAT64);
+  m->mutable_type()->add_shape(-1);
+  m->mutable_type()->add_shape(3);
+  for (const char* f : {"a_i", "b_i", "c_i"}) m->add_field_names(f);
+  return proto;
+}
+
+void field_input(P::Node* node, const std::string& value,
+                 const std::string& field) {
+  auto* ref = node->add_inputs()->mutable_name();
+  ref->set_value(value);
+  ref->set_field(field);
+}
+
+P::Expression field_ref(const std::string& value, const std::string& field) {
+  P::Expression e;
+  e.mutable_ref()->set_value(value);
+  e.mutable_ref()->set_field(field);
+  return e;
+}
+
+std::unordered_map<std::string, Tensor> abc_inputs() {
+  return {{"a", Tensor::from_doubles(2, 1, {1.0, 2.0})},
+          {"b", Tensor::from_doubles(2, 1, {10.0, 20.0})},
+          {"c", Tensor::from_doubles(2, 1, {100.5, 200.25})}};
+}
+
+}  // namespace
+
+TEST(FieldReference, DeriveReadsNamedColumnsOfAMatrix) {
+  P::OMLEModel proto = three_column_model();
+  proto.add_outputs()->set_name("d");
+  auto* derive = proto.add_nodes();
+  derive->set_domain("omle.core");
+  derive->set_op("Derive");
+  field_input(derive, "m", "c_i");
+  field_input(derive, "m", "b_i");
+  derive->add_outputs()->set_name("d");
+  auto* expr = derive->add_attributes();
+  expr->set_name("expr");
+  auto* apply = expr->mutable_expr()->mutable_apply();
+  apply->set_function("sub");
+  *apply->add_arguments() = field_ref("m", "c_i");
+  *apply->add_arguments() = field_ref("m", "b_i");
+
+  auto m = load_proto(proto);
+  ASSERT_TRUE(m.ok()) << m.status().message();
+  auto s = m.value()->create_session();
+  ASSERT_TRUE(s->run_with_inputs(abc_inputs()).ok());
+  auto d = s->get_output("d");
+  ASSERT_TRUE(d.ok()) << d.status().message();
+  EXPECT_EQ(d.value().dtype, DataType::Float64);
+  EXPECT_EQ(d.value().n_cols, 1);
+  EXPECT_DOUBLE_EQ(d.value().get(0, 0), 90.5);
+  EXPECT_DOUBLE_EQ(d.value().get(1, 0), 180.25);
+}
+
+TEST(FieldReference, ReadsAMatrixInputsFeatureAndKeepsItsDtype) {
+  P::OMLEModel proto;
+  add_f64_input(proto, "X", 2);
+  for (int k = 0; k < 2; ++k) {
+    auto* f = proto.mutable_inputs(0)->add_features();
+    f->set_name(k == 0 ? "age" : "income");
+    f->set_index(k);
+  }
+  proto.add_outputs()->set_name("y");
+  auto* id = proto.add_nodes();
+  id->set_domain("omle.core");
+  id->set_op("Identity");
+  field_input(id, "X", "income");
+  id->add_outputs()->set_name("y");
+
+  auto m = load_proto(proto);
+  ASSERT_TRUE(m.ok()) << m.status().message();
+  auto s = m.value()->create_session();
+  ASSERT_TRUE(
+      s->run_with_inputs({{"X", Tensor::from_doubles(2, 2, {1, 0.1, 2, 0.2})}})
+          .ok());
+  auto y = s->get_output("y");
+  ASSERT_TRUE(y.ok()) << y.status().message();
+  EXPECT_EQ(y.value().dtype, DataType::Float64);
+  EXPECT_EQ(y.value().n_cols, 1);
+  EXPECT_DOUBLE_EQ(y.value().get(0, 0), 0.1);
+  EXPECT_DOUBLE_EQ(y.value().get(1, 0), 0.2);
+}
+
+TEST(FieldReference, CompositeInheritsTheWholeValueAndReadsAField) {
+  P::OMLEModel proto = three_column_model();
+  proto.add_outputs()->set_name("y");
+  auto* comp = proto.add_nodes();
+  comp->set_name("stage");
+  comp->add_inputs()->mutable_name()->set_value("m");
+  comp->add_outputs()->set_name("y");
+  auto* inner = comp->mutable_composite()->add_nodes();
+  inner->set_domain("omle.core");
+  inner->set_op("Identity");
+  field_input(inner, "m", "b_i");
+  inner->add_outputs()->set_name("y");
+
+  auto m = load_proto(proto);
+  ASSERT_TRUE(m.ok()) << m.status().message();
+  auto s = m.value()->create_session();
+  ASSERT_TRUE(s->run_with_inputs(abc_inputs()).ok());
+  auto y = s->get_output("y");
+  ASSERT_TRUE(y.ok()) << y.status().message();
+  EXPECT_DOUBLE_EQ(y.value().get(0, 0), 10.0);
+  EXPECT_DOUBLE_EQ(y.value().get(1, 0), 20.0);
+}
+
+TEST(FieldReference, TakeSlotsNamesAreItsInputsColumnNames) {
+  P::OMLEModel proto = three_column_model();
+  proto.add_outputs()->set_name("y");
+  auto* take = add_op_node(proto, "omle.core", "TakeSlots", {"m"}, {"y"});
+  auto* names = take->add_attributes();
+  names->set_name("names");
+  names->mutable_strings()->add_values("c_i");
+  names->mutable_strings()->add_values("a_i");
+
+  auto m = load_proto(proto);
+  ASSERT_TRUE(m.ok()) << m.status().message();
+  auto s = m.value()->create_session();
+  ASSERT_TRUE(s->run_with_inputs(abc_inputs()).ok());
+  auto y = s->get_output("y");
+  ASSERT_TRUE(y.ok()) << y.status().message();
+  ASSERT_EQ(y.value().n_cols, 2);
+  EXPECT_DOUBLE_EQ(y.value().get(0, 0), 100.5);
+  EXPECT_DOUBLE_EQ(y.value().get(0, 1), 1.0);
+}
+
+TEST(FieldReference, RefusesFieldsThatDoNotNameOneColumn) {
+  auto with_identity = [](P::OMLEModel proto, const std::string& value,
+                          const std::string& field) {
+    proto.add_outputs()->set_name("y");
+    auto* id = proto.add_nodes();
+    id->set_domain("omle.core");
+    id->set_op("Identity");
+    field_input(id, value, field);
+    id->add_outputs()->set_name("y");
+    return proto;
+  };
+  // No column of that name.
+  EXPECT_FALSE(load_proto(with_identity(three_column_model(), "m", "z")).ok());
+  // An [N] value has no fields, even one named in field_names.
+  EXPECT_FALSE(load_proto(with_identity(three_column_model(), "a", "a")).ok());
+  // A name given to two columns.
+  P::OMLEModel dup = three_column_model();
+  dup.mutable_nodes(0)->mutable_outputs(0)->set_field_names(2, "b_i");
+  EXPECT_FALSE(load_proto(with_identity(dup, "m", "b_i")).ok());
+  // A composite's inputs are whole values.
+  P::OMLEModel comp = three_column_model();
+  comp.add_outputs()->set_name("y");
+  auto* node = comp.add_nodes();
+  node->set_name("stage");
+  field_input(node, "m", "b_i");
+  node->add_outputs()->set_name("y");
+  auto* inner = node->mutable_composite()->add_nodes();
+  inner->set_domain("omle.core");
+  inner->set_op("Identity");
+  inner->add_inputs()->mutable_name()->set_value("m");
+  inner->add_outputs()->set_name("y");
+  EXPECT_FALSE(load_proto(comp).ok());
 }
