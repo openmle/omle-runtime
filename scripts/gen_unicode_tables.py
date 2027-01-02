@@ -12,6 +12,11 @@ character:
   Case_Ignorable properties, read off str.lower() itself: Python exposes the
   rule, not the properties. cased(c): "cΣ" lowers to a final sigma.
   case_ignorable(c): "AcΣ" does and "cΣ" does not (c is skipped over).
+* for the regular-expression dialect's (?u) classes, Python's \\d and \\s for
+  str patterns; for its (?i), each code point's one-code-point case folding
+  (str.casefold() where it gives one code point); and for initcap, the
+  one-code-point title case (str.title() where it gives one, as Java's
+  Character.toTitleCase).
 
 Usage:  python scripts/gen_unicode_tables.py > src/unicode_tables.h
 """
@@ -50,7 +55,7 @@ def ranges(pred):
     return out
 
 
-def emit_mapping(name, entries):
+def emit_mapping(name, entries, off_type="uint16_t"):
     blob = b"".join(m for _, m in entries)
     lines = [f"// {len(entries)} code points.",
              f"inline constexpr uint32_t k{name}Cp[] = {{"]
@@ -62,7 +67,7 @@ def emit_mapping(name, entries):
         offs.append(o)
         o += len(m)
     offs.append(o)
-    lines.append(f"inline constexpr uint16_t k{name}Off[] = {{")
+    lines.append(f"inline constexpr {off_type} k{name}Off[] = {{")
     lines += ["  " + ", ".join(str(x) for x in offs[i:i + 16]) + ","
               for i in range(0, len(offs), 16)]
     lines.append("};")
@@ -109,6 +114,41 @@ cased = lambda c: (c + SIGMA).lower().endswith(FINAL)
 emit_ranges("Cased", "Cased and not Case_Ignorable", ranges(cased))
 emit_ranges("CaseIgnorable", "Case_Ignorable",
             ranges(lambda c: not cased(c) and ("A" + c + SIGMA).lower().endswith(FINAL)))
+digit, space = re.compile(r"\d"), re.compile(r"\s")
+emit_ranges("Digit", "Python re \\d for str", ranges(lambda c: digit.fullmatch(c) is not None))
+emit_ranges("Space", "Python re \\s for str", ranges(lambda c: space.fullmatch(c) is not None))
+
+
+def emit_pairs(name, what, fn):
+    pairs = []
+    for cp in range(MAX):
+        if not is_char(cp):
+            continue
+        m = fn(chr(cp))
+        if len(m) == 1 and m != chr(cp):
+            pairs.append((cp, ord(m)))
+    print(f"\n// {what}: {len(pairs)} code points, sorted.")
+    print(f"inline constexpr uint32_t k{name}Pairs[][2] = {{")
+    for i in range(0, len(pairs), 6):
+        print("  " + " ".join(f"{{0x{a:X}, 0x{b:X}}}," for a, b in pairs[i:i + 6]))
+    print("};")
+
+
+emit_pairs("Fold", "One-code-point case folding (str.casefold)", str.casefold)
+emit_pairs("Title", "One-code-point title case (str.title)", str.title)
+
+# NFKD (StripAccents): each code point's full compatibility decomposition, the
+# Hangul syllables aside (they decompose by formula). Decomposing a text code
+# point by code point and leaving out the combining marks, or all but ASCII,
+# is what strip_accents does: NFKD's canonical reordering only moves the
+# combining marks left out.
+import unicodedata  # noqa: E402
+decomp = [(cp, m) for cp, m in mapping(lambda c: unicodedata.normalize("NFKD", c))
+          if not 0xAC00 <= cp <= 0xD7A3]
+print("\n// NFKD, the Hangul syllables aside.")
+print(emit_mapping("Nfkd", decomp, "uint32_t"))
+emit_ranges("Combining", "Canonical combining class not 0 (unicodedata.combining)",
+            ranges(lambda c: unicodedata.combining(c) != 0))
 print("""
 }  // namespace omle::rt::impl::unicode
 // clang-format on

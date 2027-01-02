@@ -25,7 +25,7 @@ from conftest import make_model_bytes
 # the format keeps) are read; a newer MINOR warns; older ones and another
 # MAJOR are refused.
 _MAJ, _MIN, _ = (int(x) for x in omr.FORMAT_VERSION.split("."))
-_OLDEST_MIN = 6
+_OLDEST_MIN = 8
 CURRENT = omr.FORMAT_VERSION
 OLDER = [f"{_MAJ}.{m}.{p}" for m in range(_OLDEST_MIN, _MIN) for p in (0, 3)]
 UNREADABLE = [f"{_MAJ}.{m}.0" for m in range(_OLDEST_MIN)]

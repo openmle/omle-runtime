@@ -73,3 +73,9 @@ omle_test_uses_proto(test_runtime)
 # (omle_tensor_*, omle_model_*, omle_session_*).
 add_omle_test(test_api             test_api.cpp)
 omle_test_uses_proto(test_api)
+
+# The expression syntax's parser, on omle's shared test vectors.
+add_omle_test(test_expression_text test_expression_text.cpp)
+omle_test_uses_proto(test_expression_text)
+target_compile_definitions(test_expression_text PRIVATE
+  OMLE_SPEC_DIR="${OMLE_PROTO_DIR}/..")

@@ -29,6 +29,9 @@ class GraphExecutor final : public ModelBase {
   // to the declared type, so a float32 array cannot drop a float64 model to
   // float32 arithmetic.
   std::vector<int> input_width;
+  // 'D' for a DATE input, 'T' for a TIMESTAMP one, 0 otherwise: their values
+  // arrive as numbers (days, milliseconds), which the date functions read.
+  std::vector<char> input_kind;
   std::vector<OutputSpec> output_specs;
   int total_output_cols = 0;
   std::vector<std::unique_ptr<GraphNode>> nodes;
@@ -47,6 +50,11 @@ class GraphExecutor final : public ModelBase {
       const std::unordered_map<std::string, omle::rt::Tensor>& inputs,
       const std::vector<std::string>& output_filter = {}) const override;
 
+  std::unordered_map<std::string, omle::rt::Tensor> predict_named_rows(
+      const std::unordered_map<std::string, omle::rt::Tensor>& inputs,
+      const std::vector<std::string>& output_filter,
+      std::vector<RowErrorReport>& row_errors) const override;
+
   std::unordered_map<std::string, omle::rt::Tensor> predict_named_serial(
       const std::unordered_map<std::string, omle::rt::Tensor>& inputs,
       const std::vector<std::string>& output_filter = {}) const override;
@@ -62,6 +70,13 @@ class GraphExecutor final : public ModelBase {
   bool wants_f64(int f, const omle::rt::Tensor& src) const;
   static omle::rt::Tensor as_width(const omle::rt::Tensor& src, bool f64);
 
+  // predict_named with row errors collected (and their outputs nulled) into
+  // row_errors, or thrown (the first row in error) when it is null.
+  std::unordered_map<std::string, omle::rt::Tensor> predict_impl(
+      const std::unordered_map<std::string, omle::rt::Tensor>& inputs,
+      const std::vector<std::string>& output_filter,
+      std::vector<RowErrorReport>* row_errors) const;
+
   void predict_chunk(const float* features, float* output, int row_start,
                      int row_end) const;
 
@@ -69,7 +84,8 @@ class GraphExecutor final : public ModelBase {
       const std::unordered_map<std::string, omle::rt::Tensor>& inputs,
       int row_start, int row_end,
       std::unordered_map<std::string, omle::rt::Tensor>& outputs,
-      const std::vector<std::string>& output_filter = {}) const;
+      const std::vector<std::string>& output_filter = {},
+      std::vector<RowErrorReport>* row_errors = nullptr) const;
 };
 
 }  // namespace omle::rt::impl

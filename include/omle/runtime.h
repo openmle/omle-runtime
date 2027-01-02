@@ -134,6 +134,21 @@ class Model {
   Status predict(const std::unordered_map<std::string, Tensor>& inputs,
                  std::unordered_map<std::string, Tensor>& outputs) const;
 
+  // A row error (the spec's README, Row Errors): a row whose input the model
+  // refuses. predict() fails with ErrorCode::RowError, naming the first row
+  // in error; predict_rows() gives every other row's results, an output in
+  // error null for its row (NaN, or a null string), and lists the errors.
+  struct RowError {
+    int64_t row = 0;     // in the batch
+    std::string output;  // the model output in error
+    std::string node;    // the node that raised it
+    std::string reason;
+  };
+  StatusOr<std::unordered_map<std::string, Tensor>> predict_rows(
+      const std::unordered_map<std::string, Tensor>& inputs,
+      std::vector<RowError>& row_errors,
+      const std::vector<std::string>& output_filter = {}) const;
+
  private:
   Model();
   struct Impl;

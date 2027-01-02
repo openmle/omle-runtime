@@ -66,6 +66,8 @@ static int compute_num_outputs(const std::shared_ptr<impl::ModelBase>& executor,
 static Status status_from_current_exception() noexcept {
   try {
     throw;
+  } catch (const impl::RowErrorException& e) {
+    return {ErrorCode::RowError, e.what()};
   } catch (const std::exception& e) {
     return {ErrorCode::InvalidGraph, e.what()};
   } catch (...) {
@@ -173,6 +175,25 @@ StatusOr<std::unordered_map<std::string, Tensor>> Model::predict(
     if (batch_is_empty(inputs))
       return empty_outputs(impl_->outputs, output_filter);
     return impl_->executor->predict_named(inputs, output_filter);
+  } catch (...) {
+    return status_from_current_exception();
+  }
+}
+
+StatusOr<std::unordered_map<std::string, Tensor>> Model::predict_rows(
+    const std::unordered_map<std::string, Tensor>& inputs,
+    std::vector<RowError>& row_errors,
+    const std::vector<std::string>& output_filter) const {
+  try {
+    if (batch_is_empty(inputs))
+      return empty_outputs(impl_->outputs, output_filter);
+    std::vector<impl::RowErrorReport> reports;
+    auto result =
+        impl_->executor->predict_named_rows(inputs, output_filter, reports);
+    for (auto& r : reports)
+      row_errors.push_back(
+          {r.row, std::move(r.output), std::move(r.node), std::move(r.reason)});
+    return result;
   } catch (...) {
     return status_from_current_exception();
   }

@@ -1,0 +1,63 @@
+
+
+0.8.0dates
+	omle.core0.2
+omle.functions0.3"
+d
+ÿÿÿÿÿÿÿÿÿ"
+t
+ÿÿÿÿÿÿÿÿÿ"
+s
+ÿÿÿÿÿÿÿÿÿ*
+year*
+dow*
+
+hour_ist*
+
+day_of_t*
+parsed*
+
+next_month*
+month_after:<
+n_year	omle.coreDerive"
+
+d*
+year2
+expr‚year(d):A
+n_dow	omle.coreDerive"
+
+d*
+dow2
+expr‚day_of_week(d):N
+
+n_hour_ist	omle.coreDerive"
+
+t*
+
+hour_ist2
+expr‚hour(t, '+05:30'):G
+
+n_day_of_t	omle.coreDerive"
+
+t*
+
+day_of_t2
+expr‚
+to_date(t):T
+n_parsed	omle.coreDerive"
+
+s*
+parsed2$
+expr‚parse_date(s, 'dd/MM/yyyy'):Q
+n_next_month	omle.coreDerive"
+
+d*
+
+next_month2
+expr‚add_months(d, 1):S
+n_m	omle.coreDerive"
+
+
+next_month*
+month_after2
+expr‚month(next_month)

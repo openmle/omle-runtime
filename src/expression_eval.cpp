@@ -2,14 +2,17 @@
 
 #include <algorithm>
 #include <cctype>
+#include <clocale>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
-#include <locale>
-#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
+#include "datetime_fns.h"
 #include "math_utils.h"
+#include "number_format.h"
+#include "regex_dialect.h"
 #include "shortest_double.h"
 #include "status_macros.h"
 #include "unicode_text.h"
@@ -108,6 +111,9 @@ static const std::unordered_map<std::string, EvalFn> fn_table = {
     UNARY("ln1p", std::log1p(x)),  // the spec's name for log1p
     UNARY("sqrt", x >= 0.0 ? std::sqrt(x) : kNull),
     UNARY("cbrt", std::cbrt(x)),
+    UNARY("asinh", std::asinh(x)),
+    UNARY("acosh", x < 1.0 ? kNull : std::acosh(x)),
+    UNARY("atanh", std::fabs(x) > 1.0 ? kNull : std::atanh(x)),
     BINARY("pow", null2(x, y) ? kNull : std::pow(x, y)),
     UNARY("square", x* x),
     UNARY("sign",
@@ -209,8 +215,13 @@ std::string fn_base_of(const std::string& fn) {
 
 const std::unordered_set<std::string>& string_producing_fns() {
   static const std::unordered_set<std::string> fns = {
-      "concat", "lower",     "upper",  "trim",    "ltrim",
-      "rtrim",  "substring", "substr", "replace",
+      "concat",        "lower",         "upper",
+      "trim",          "ltrim",         "rtrim",
+      "substring",     "substr",        "replace",
+      "regex_replace", "regex_extract", "regex_split_part",
+      "lpad",          "rpad",          "translate",
+      "initcap",       "format_date",   "number_to_string",
+      "reverse",       "chr",           "substring_index",
   };
   return fns;
 }
@@ -229,6 +240,49 @@ const std::string* literal_string(const Expr& e) {
   if (const auto* lit = std::get_if<ExprLiteral>(&e.node))
     if (lit->value.kind == ScalarVal::Kind::String) return &lit->value.s;
   return nullptr;
+}
+
+// cast's parse of a string: a decimal number, [+-](d+[.d*] | .d+)[e[+-]d+],
+// correctly rounded (to +-inf past the largest double, to a subnormal or +-0
+// below the smallest), or inf / infinity in any case, with a sign; anything
+// else (nan included) is null. omle.js's parseNumber reads the same.
+double parse_decimal(const std::string& t) {
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  size_t i = 0;
+  const bool neg = !t.empty() && t[0] == '-';
+  if (!t.empty() && (t[0] == '+' || t[0] == '-')) i = 1;
+  std::string rest = t.substr(i);
+  for (auto& ch : rest)
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (rest == "inf" || rest == "infinity")
+    return neg ? -std::numeric_limits<double>::infinity()
+               : std::numeric_limits<double>::infinity();
+  const auto digits = [&](size_t& k) {
+    const size_t b = k;
+    while (k < t.size() && t[k] >= '0' && t[k] <= '9') ++k;
+    return k - b;
+  };
+  size_t k = i;
+  const size_t whole = digits(k);
+  size_t frac = 0;
+  if (k < t.size() && t[k] == '.') {
+    ++k;
+    frac = digits(k);
+  }
+  if (whole + frac == 0) return kNaN;
+  if (k < t.size() && (t[k] == 'e' || t[k] == 'E')) {
+    ++k;
+    if (k < t.size() && (t[k] == '+' || t[k] == '-')) ++k;
+    if (digits(k) == 0) return kNaN;
+  }
+  if (k != t.size()) return kNaN;
+  // strtod reads the locale's decimal point: put it in for the '.'.
+  std::string c = t;
+  const char* point = std::localeconv()->decimal_point;
+  const auto dot = c.find('.');
+  if (dot != std::string::npos && point && std::string(point) != ".")
+    c.replace(dot, 1, point);
+  return std::strtod(c.c_str(), nullptr);  // ERANGE gives +-HUGE_VAL or 0
 }
 
 // cast's target type, upper-cased, or empty when the second argument is not a
@@ -296,6 +350,158 @@ std::string trim_spaces(const std::string& s, bool left, bool right) {
   return s.substr(b, e - b);
 }
 
+// A regular expression from a literal pattern argument (rule 12.8), compiled
+// once per evaluation.
+omle::rt::StatusOr<regex::Regex> literal_regex(const ExprApply& a, size_t k,
+                                               const std::string& fn) {
+  const std::string* pat =
+      k < a.args.size() ? literal_string(*a.args[k]) : nullptr;
+  if (!pat)
+    return omle::rt::Status(
+        omle::rt::ErrorCode::InvalidArgument,
+        "omle: " + fn + ": the pattern must be a string literal");
+  return regex::Regex::compile(*pat);
+}
+
+// regex_replace's replacement: $n a group's text (empty if it took no part),
+// $$ a $, anything else itself.
+std::string expand_replacement(const std::vector<uint32_t>& rep,
+                               const std::vector<uint32_t>& text,
+                               const regex::Match& m) {
+  std::string out;
+  for (size_t k = 0; k < rep.size(); ++k) {
+    if (rep[k] == '$' && k + 1 < rep.size()) {
+      const uint32_t c = rep[k + 1];
+      if (c == '$') {
+        out.push_back('$');
+        ++k;
+        continue;
+      }
+      if (c >= '0' && c <= '9') {
+        const size_t g = c - '0';
+        if (g < m.groups.size() && m.groups[g].first >= 0)
+          out += unicode::to_utf8(text, m.groups[g].first, m.groups[g].second);
+        ++k;
+        continue;
+      }
+    }
+    unicode::encode(rep[k], out);
+  }
+  return out;
+}
+
+// Each match of re in text, scanned left to right: after an empty match the
+// search goes on one code point later, after a non-empty one where it ended
+// (so an empty match right after a non-empty one counts), as Java's
+// Matcher.find does.
+template <typename F>
+void each_match(const regex::Regex& re, const std::vector<uint32_t>& text,
+                F&& f) {
+  size_t pos = 0;
+  regex::Match m;
+  while (pos <= text.size() && re.search(text, pos, m)) {
+    f(m);
+    pos = m.end() == m.start() ? static_cast<size_t>(m.end()) + 1
+                               : static_cast<size_t>(m.end());
+  }
+}
+
+// substring_index (omle.functions 0.3), as SQL's: the next occurrence is
+// searched for one code point after (from the left) or before (from the
+// right) the previous one's start, so occurrences may overlap.
+std::string substring_index(const std::string& x, const std::string& delim,
+                            long long count) {
+  const auto s = unicode::code_points(x);
+  const auto d = unicode::code_points(delim);
+  if (count == 0 || d.empty()) return "";
+  auto at = [&](size_t i) {
+    return i + d.size() <= s.size() &&
+           std::equal(d.begin(), d.end(), s.begin() + i);
+  };
+  long long found = 0;
+  if (count > 0) {
+    for (size_t i = 0; i + d.size() <= s.size(); ++i)
+      if (at(i) && ++found == count) return unicode::to_utf8(s, 0, i);
+    return x;
+  }
+  for (size_t i = s.size() >= d.size() ? s.size() - d.size() + 1 : 0; i-- > 0;)
+    if (at(i) && ++found == -count) return unicode::to_utf8(s, i + d.size());
+  return x;
+}
+
+// The edit distance over code points (omle.functions 0.3's levenshtein).
+size_t levenshtein(const std::vector<uint32_t>& a,
+                   const std::vector<uint32_t>& b) {
+  std::vector<size_t> row(b.size() + 1);
+  for (size_t j = 0; j <= b.size(); ++j) row[j] = j;
+  for (size_t i = 1; i <= a.size(); ++i) {
+    size_t diag = row[0];
+    row[0] = i;
+    for (size_t j = 1; j <= b.size(); ++j) {
+      const size_t up = row[j];
+      row[j] = std::min(
+          {row[j] + 1, row[j - 1] + 1, diag + (a[i - 1] == b[j - 1] ? 0 : 1)});
+      diag = up;
+    }
+  }
+  return row[b.size()];
+}
+
+// SQL LIKE over code points: % any run, _ any one, \ the next literally; a
+// lone trailing \ matches nothing.
+bool like_match(const std::vector<uint32_t>& s,
+                const std::vector<uint32_t>& p) {
+  enum { kLit, kOne, kAny };
+  std::vector<std::pair<int, uint32_t>> tok;
+  for (size_t k = 0; k < p.size(); ++k) {
+    if (p[k] == '\\') {
+      if (k + 1 >= p.size()) return false;
+      tok.emplace_back(kLit, p[++k]);
+    } else if (p[k] == '%') {
+      tok.emplace_back(kAny, 0);
+    } else if (p[k] == '_') {
+      tok.emplace_back(kOne, 0);
+    } else {
+      tok.emplace_back(kLit, p[k]);
+    }
+  }
+  // Greedy wildcard matching with one backtrack point, the last %.
+  size_t i = 0, j = 0, star = static_cast<size_t>(-1), mark = 0;
+  while (i < s.size()) {
+    if (j < tok.size() && (tok[j].first == kOne ||
+                           (tok[j].first == kLit && tok[j].second == s[i]))) {
+      ++i;
+      ++j;
+    } else if (j < tok.size() && tok[j].first == kAny) {
+      star = j++;
+      mark = i;
+    } else if (star != static_cast<size_t>(-1)) {
+      j = star + 1;
+      i = ++mark;
+    } else {
+      return false;
+    }
+  }
+  while (j < tok.size() && tok[j].first == kAny) ++j;
+  return j == tok.size();
+}
+
+// lpad / rpad: x to len code points, cut, or padded with pad repeated (the
+// last repetition cut) on the left or the right.
+std::string pad_to(const std::string& x, double len, const std::string& pad,
+                   bool left) {
+  if (!(len > 0)) return "";
+  const auto cps = unicode::code_points(x);
+  const size_t n = static_cast<size_t>(std::floor(len));
+  if (cps.size() >= n) return unicode::to_utf8(cps, 0, n);
+  const auto pc = unicode::code_points(pad);
+  if (pc.empty()) return x;
+  std::vector<uint32_t> fill;
+  for (size_t k = 0; fill.size() < n - cps.size(); ++k)
+    fill.push_back(pc[k % pc.size()]);
+  return left ? unicode::to_utf8(fill) + x : x + unicode::to_utf8(fill);
+}
+
 }  // namespace
 
 bool is_string_expr_impl(const Expr& expr, const ValueStore& vs) {
@@ -310,6 +516,8 @@ bool is_string_expr_impl(const Expr& expr, const ValueStore& vs) {
           const std::string fn = fn_base_of(node.function);
           if (string_producing_fns().count(fn)) return true;
           if (fn == "cast") return cast_target(node) == "STRING";
+          if (fn == "error_if" && node.args.size() == 3)
+            return is_string_expr_impl(*node.args[2], vs);
           if (fn == "map_values") {
             // Values are the arguments 2, 4, ... and a trailing default.
             const size_t na = node.args.size();
@@ -368,6 +576,8 @@ omle::rt::StatusOr<StrCol> eval_string_expr_impl(const Expr& expr,
             return eval_string_expr_impl(*a[i], vs, n_rows);
           };
           auto num_arg = [&](size_t i) { return eval_expr(*a[i], vs, n_rows); };
+          // error_if's value is x; its row errors are expr_row_errors'.
+          if (fn == "error_if" && a.size() == 3) return str_arg(2);
           if (fn == "if" && a.size() == 3) {
             ASSIGN_OR_RETURN(auto cond, num_arg(0));
             ASSIGN_OR_RETURN(auto t, str_arg(1));
@@ -394,6 +604,45 @@ omle::rt::StatusOr<StrCol> eval_string_expr_impl(const Expr& expr,
                 }
             }
             return out;
+          }
+          // omle.functions 0.3's string functions.
+          if (fn == "reverse" && a.size() == 1) {
+            ASSIGN_OR_RETURN(auto s, str_arg(0));
+            for (int i = 0; i < n_rows; ++i)
+              if (!s.is_null(i)) {
+                auto cps = unicode::code_points(s[i]);
+                std::reverse(cps.begin(), cps.end());
+                s[i] = unicode::to_utf8(cps);
+              }
+            return s;
+          }
+          if (fn == "chr" && a.size() == 1) {
+            ASSIGN_OR_RETURN(auto n, num_arg(0));
+            StrCol out(n_rows);
+            for (int i = 0; i < n_rows; ++i) {
+              const double v = n[i];
+              if (is_nan_safe(v) || v < 0 || v > 0x10FFFF ||
+                  v != std::floor(v) || (v >= 0xD800 && v <= 0xDFFF)) {
+                out.set_null(i);
+                continue;
+              }
+              out[i] = unicode::to_utf8(
+                  std::vector<uint32_t>{static_cast<uint32_t>(v)});
+            }
+            return out;
+          }
+          if (fn == "substring_index" && a.size() == 3) {
+            ASSIGN_OR_RETURN(auto s, str_arg(0));
+            ASSIGN_OR_RETURN(auto d, str_arg(1));
+            ASSIGN_OR_RETURN(auto c, num_arg(2));
+            for (int i = 0; i < n_rows; ++i) {
+              if (s.is_null(i) || d.is_null(i) || is_nan_safe(c[i])) {
+                s.set_null(i);
+                continue;
+              }
+              s[i] = substring_index(s[i], d[i], static_cast<long long>(c[i]));
+            }
+            return s;
           }
           if (fn == "concat") {
             StrCol out(n_rows);
@@ -516,6 +765,176 @@ omle::rt::StatusOr<StrCol> eval_string_expr_impl(const Expr& expr,
             }
             return s;
           }
+          if (fn == "regex_replace" && a.size() == 3) {
+            ASSIGN_OR_RETURN(auto re, literal_regex(node, 1, fn));
+            ASSIGN_OR_RETURN(auto s, str_arg(0));
+            ASSIGN_OR_RETURN(auto to, str_arg(2));
+            for (int i = 0; i < n_rows; ++i) {
+              if (s.is_null(i) || to.is_null(i)) {
+                s.set_null(i);
+                continue;
+              }
+              const auto text = unicode::code_points(s[i]);
+              const auto rep = unicode::code_points(to[i]);
+              std::string out;
+              size_t last = 0;
+              each_match(re, text, [&](const regex::Match& m) {
+                out += unicode::to_utf8(text, last, m.start());
+                out += expand_replacement(rep, text, m);
+                last = m.end();
+              });
+              out += unicode::to_utf8(text, last);
+              s[i] = std::move(out);
+            }
+            return s;
+          }
+          if (fn == "regex_extract" && a.size() == 3) {
+            ASSIGN_OR_RETURN(auto re, literal_regex(node, 1, fn));
+            ASSIGN_OR_RETURN(auto s, str_arg(0));
+            ASSIGN_OR_RETURN(auto grp, num_arg(2));
+            for (int i = 0; i < n_rows; ++i) {
+              if (s.is_null(i) || is_nan_safe(grp[i])) {
+                s.set_null(i);
+                continue;
+              }
+              const auto text = unicode::code_points(s[i]);
+              const auto g = static_cast<long>(grp[i]);
+              regex::Match m;
+              s[i] = re.search(text, 0, m) && g >= 0 &&
+                             static_cast<size_t>(g) < m.groups.size() &&
+                             m.groups[g].first >= 0
+                         ? unicode::to_utf8(text, m.groups[g].first,
+                                            m.groups[g].second)
+                         : std::string();
+            }
+            return s;
+          }
+          if (fn == "regex_split_part" && a.size() == 3) {
+            ASSIGN_OR_RETURN(auto re, literal_regex(node, 1, fn));
+            ASSIGN_OR_RETURN(auto s, str_arg(0));
+            ASSIGN_OR_RETURN(auto idx, num_arg(2));
+            for (int i = 0; i < n_rows; ++i) {
+              if (s.is_null(i) || is_nan_safe(idx[i])) {
+                s.set_null(i);
+                continue;
+              }
+              // Java 8's Pattern.split with limit -1: every part, empty ones
+              // too, except one an empty match at the very start would make.
+              const auto text = unicode::code_points(s[i]);
+              std::vector<std::string> parts;
+              size_t last = 0;
+              each_match(re, text, [&](const regex::Match& m) {
+                if (m.start() == 0 && m.end() == 0) return;
+                parts.push_back(unicode::to_utf8(text, last, m.start()));
+                last = m.end();
+              });
+              parts.push_back(unicode::to_utf8(text, last));
+              long k = static_cast<long>(idx[i]);
+              if (k < 0) k += static_cast<long>(parts.size());
+              s[i] = k >= 0 && static_cast<size_t>(k) < parts.size()
+                         ? parts[k]
+                         : std::string();
+            }
+            return s;
+          }
+          if ((fn == "lpad" || fn == "rpad") && a.size() == 3) {
+            ASSIGN_OR_RETURN(auto s, str_arg(0));
+            ASSIGN_OR_RETURN(auto len, num_arg(1));
+            ASSIGN_OR_RETURN(auto pad, str_arg(2));
+            for (int i = 0; i < n_rows; ++i) {
+              if (s.is_null(i) || pad.is_null(i) || is_nan_safe(len[i])) {
+                s.set_null(i);
+                continue;
+              }
+              s[i] = pad_to(s[i], len[i], pad[i], fn == "lpad");
+            }
+            return s;
+          }
+          if (fn == "translate" && a.size() == 3) {
+            ASSIGN_OR_RETURN(auto s, str_arg(0));
+            ASSIGN_OR_RETURN(auto from, str_arg(1));
+            ASSIGN_OR_RETURN(auto to, str_arg(2));
+            for (int i = 0; i < n_rows; ++i) {
+              if (s.is_null(i) || from.is_null(i) || to.is_null(i)) {
+                s.set_null(i);
+                continue;
+              }
+              const auto f = unicode::code_points(from[i]);
+              const auto t = unicode::code_points(to[i]);
+              std::string out;
+              for (uint32_t c : unicode::code_points(s[i])) {
+                const auto at =
+                    std::find(f.begin(), f.end(), c);  // its first occurrence
+                if (at == f.end()) {
+                  unicode::encode(c, out);
+                } else if (static_cast<size_t>(at - f.begin()) < t.size()) {
+                  unicode::encode(t[at - f.begin()], out);
+                }
+              }
+              s[i] = std::move(out);
+            }
+            return s;
+          }
+          if (fn == "format_date" && a.size() >= 2) {
+            // x written by a pattern in a zone (omle.functions 0.3).
+            const char kind = temporal_kind(*a[0], vs);
+            const std::string* pat = literal_string(*a[1]);
+            const std::string* zone =
+                a.size() > 2 ? literal_string(*a[2]) : nullptr;
+            const auto bad = [&](const std::string& why) {
+              return R(omle::rt::Status(omle::rt::ErrorCode::InvalidArgument,
+                                        "omle: format_date: " + why));
+            };
+            if (!kind) return bad("x must be a DATE or TIMESTAMP value");
+            if (!pat || pat->empty())
+              return bad("the pattern must be a non-empty literal");
+            ASSIGN_OR_RETURN(auto p, dt::DatePattern::compile(*pat));
+            int off = 0;
+            if (a.size() > 2) {
+              const auto o =
+                  zone ? dt::zone_offset_minutes(*zone) : std::nullopt;
+              if (!o)
+                return bad("zone is not UTC or +HH:MM / -HH:MM (rule 12.10)");
+              off = *o;
+            }
+            ASSIGN_OR_RETURN(auto x, num_arg(0));
+            StrCol out(n_rows);
+            for (int i = 0; i < n_rows; ++i) {
+              if (is_nan_safe(x[i]))
+                out.set_null(i);
+              else
+                out[i] = p.format(kind, x[i], off);
+            }
+            return out;
+          }
+          if (fn == "number_to_string" && a.size() == 2) {
+            const std::string* style = literal_string(*a[1]);
+            if (!style || (*style != "java_double" && *style != "java_float"))
+              return R(omle::rt::Status(
+                  omle::rt::ErrorCode::InvalidArgument,
+                  "omle: number_to_string: style must be \"java_double\" or "
+                  "\"java_float\" (rule 12.10)"));
+            ASSIGN_OR_RETURN(auto x, num_arg(0));
+            StrCol out(n_rows);
+            for (int i = 0; i < n_rows; ++i) {
+              if (is_nan_safe(x[i]))
+                out.set_null(i);
+              else
+                out[i] = java_number_string(x[i], *style == "java_float");
+            }
+            return out;
+          }
+          if (fn == "initcap" && a.size() == 1) {
+            ASSIGN_OR_RETURN(auto s, str_arg(0));
+            for (auto& v : s) {
+              auto cps = unicode::code_points(unicode::to_lower(v));
+              for (size_t k = 0; k < cps.size(); ++k)
+                if (cps[k] != ' ' && (k == 0 || cps[k - 1] == ' '))
+                  cps[k] = unicode::title(cps[k]);
+              v = unicode::to_utf8(cps);
+            }
+            return s;
+          }
           return R(
               omle::rt::Status(omle::rt::ErrorCode::InvalidArgument,
                                "omle: '" + fn + "' does not produce a string"));
@@ -524,11 +943,213 @@ omle::rt::StatusOr<StrCol> eval_string_expr_impl(const Expr& expr,
       expr.node);
 }
 
+// Whether an expression gives dates ('D', days) or timestamps ('T',
+// milliseconds): a reference by its tensor's dtype, a call by the type its
+// function returns; 0 when it gives neither, or it cannot be told.
+char temporal_kind_impl(const Expr& expr, const ValueStore& vs) {
+  return std::visit(
+      [&](const auto& node) -> char {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ExprColumn>) {
+          if (!vs.has(node.name)) return 0;
+          if (const char k = vs.temporal_kind(node.name)) return k;
+          const auto dt = vs.get(node.name).dtype;
+          return dt == omle::rt::DataType::Date        ? 'D'
+                 : dt == omle::rt::DataType::Timestamp ? 'T'
+                                                       : 0;
+        } else if constexpr (std::is_same_v<T, ExprApply>) {
+          static const std::unordered_set<std::string> kDates = {
+              "date_add",  "add_months", "last_day",
+              "make_date", "parse_date", "to_date"};
+          static const std::unordered_set<std::string> kTimestamps = {
+              "parse_timestamp", "to_timestamp", "from_unix_seconds"};
+          const std::string fn = fn_base_of(node.function);
+          if (kDates.count(fn)) return 'D';
+          if (kTimestamps.count(fn)) return 'T';
+          if (fn == "error_if" && node.args.size() == 3)
+            return temporal_kind_impl(*node.args[2], vs);
+          if ((fn == "date_trunc" || fn == "coalesce") && !node.args.empty())
+            return temporal_kind_impl(*node.args[0], vs);
+          if (fn == "if" && node.args.size() == 3) {
+            const char a = temporal_kind_impl(*node.args[1], vs);
+            return a ? a : temporal_kind_impl(*node.args[2], vs);
+          }
+          return 0;
+        } else {
+          return 0;
+        }
+      },
+      expr.node);
+}
+
+// The date functions, all of which give numbers (omle.functions 0.3).
+const std::unordered_set<std::string>& date_fns() {
+  static const std::unordered_set<std::string> k = {"year",
+                                                    "quarter",
+                                                    "month",
+                                                    "day",
+                                                    "day_of_week",
+                                                    "day_of_year",
+                                                    "week_of_year",
+                                                    "hour",
+                                                    "minute",
+                                                    "second",
+                                                    "date_add",
+                                                    "add_months",
+                                                    "date_diff",
+                                                    "months_between",
+                                                    "last_day",
+                                                    "date_trunc",
+                                                    "make_date",
+                                                    "parse_date",
+                                                    "parse_timestamp",
+                                                    "to_date",
+                                                    "to_timestamp",
+                                                    "unix_seconds",
+                                                    "from_unix_seconds"};
+  return k;
+}
+
+omle::rt::StatusOr<std::vector<double>> eval_date_fn(const std::string& fn,
+                                                     const ExprApply& apply,
+                                                     const ValueStore& vs,
+                                                     int n_rows) {
+  const auto bad = [&](const std::string& why) {
+    return omle::rt::Status(omle::rt::ErrorCode::InvalidArgument,
+                            "omle: " + fn + ": " + why);
+  };
+  const size_t na = apply.args.size();
+  // A literal string argument k ("" when it is left out).
+  const auto literal = [&](size_t k, std::string& out) -> omle::rt::Status {
+    out.clear();
+    if (k >= na) return omle::rt::Status{};
+    const std::string* s = literal_string(*apply.args[k]);
+    if (!s)
+      return bad("argument " + std::to_string(k) + " must be a string literal");
+    out = *s;
+    return omle::rt::Status{};
+  };
+  const auto zone_at = [&](size_t k) -> omle::rt::StatusOr<int> {
+    std::string z;
+    RETURN_IF_ERROR(literal(k, z));
+    if (z.empty() && k >= na) return 0;
+    const auto off = dt::zone_offset_minutes(z);
+    if (!off)
+      return bad("zone '" + z + "' is not UTC or +HH:MM / -HH:MM (rule 12.10)");
+    return *off;
+  };
+  const auto kind_of = [&](size_t k) -> omle::rt::StatusOr<char> {
+    const char c = temporal_kind_impl(*apply.args[k], vs);
+    if (!c)
+      return bad("argument " + std::to_string(k) +
+                 " must be a DATE or TIMESTAMP value");
+    return c;
+  };
+  const auto num = [&](size_t k) {
+    return eval_expr(*apply.args[k], vs, n_rows);
+  };
+  if (na == 0) return bad("no arguments");
+  std::vector<double> r(n_rows, std::numeric_limits<double>::quiet_NaN());
+
+  static const std::unordered_set<std::string> kParts = {
+      "year",        "quarter",      "month", "day",    "day_of_week",
+      "day_of_year", "week_of_year", "hour",  "minute", "second"};
+  if (kParts.count(fn)) {
+    ASSIGN_OR_RETURN(const char kind, kind_of(0));
+    if (kind == 'D' && (fn == "hour" || fn == "minute" || fn == "second"))
+      return bad("x must be a TIMESTAMP");
+    ASSIGN_OR_RETURN(const int off, zone_at(1));
+    ASSIGN_OR_RETURN(auto x, num(0));
+    for (int i = 0; i < n_rows; ++i) r[i] = dt::part(fn, kind, x[i], off);
+    return r;
+  }
+  if (fn == "parse_date" || fn == "parse_timestamp") {
+    std::string pat;
+    RETURN_IF_ERROR(literal(1, pat));
+    ASSIGN_OR_RETURN(auto p, dt::DatePattern::compile(pat));
+    int off = 0;
+    if (fn == "parse_timestamp") {
+      ASSIGN_OR_RETURN(off, zone_at(2));
+    }
+    ASSIGN_OR_RETURN(auto x, eval_string_expr_impl(*apply.args[0], vs, n_rows));
+    for (int i = 0; i < n_rows; ++i) {
+      int64_t day, ms;
+      std::optional<int> text_off;
+      if (x.is_null(i) || !p.parse(x[i], fn == "parse_date", day, ms, text_off))
+        continue;
+      r[i] = fn == "parse_date" ? static_cast<double>(day)
+                                : static_cast<double>(day) * 86400000.0 +
+                                      static_cast<double>(ms) -
+                                      text_off.value_or(off) * 60000.0;
+    }
+    return r;
+  }
+  if (fn == "months_between") {
+    if (na < 2) return bad("takes end and start");
+    ASSIGN_OR_RETURN(const char ek, kind_of(0));
+    ASSIGN_OR_RETURN(const char sk, kind_of(1));
+    ASSIGN_OR_RETURN(const int off, zone_at(2));
+    ASSIGN_OR_RETURN(auto e, num(0));
+    ASSIGN_OR_RETURN(auto s, num(1));
+    for (int i = 0; i < n_rows; ++i)
+      r[i] = dt::months_between(ek, e[i], sk, s[i], off);
+    return r;
+  }
+  if (fn == "date_trunc") {
+    ASSIGN_OR_RETURN(const char kind, kind_of(0));
+    std::string unit;
+    RETURN_IF_ERROR(literal(1, unit));
+    static const std::unordered_set<std::string> kUnits = {
+        "year", "quarter", "month", "week", "day", "hour", "minute", "second"};
+    if (!kUnits.count(unit)) return bad("unit '" + unit + "' (rule 12.10)");
+    ASSIGN_OR_RETURN(const int off, zone_at(2));
+    ASSIGN_OR_RETURN(auto x, num(0));
+    for (int i = 0; i < n_rows; ++i)
+      r[i] = dt::date_trunc(kind, x[i], unit, off);
+    return r;
+  }
+  if (fn == "to_date" || fn == "to_timestamp") {
+    ASSIGN_OR_RETURN(const int off, zone_at(1));
+    ASSIGN_OR_RETURN(auto x, num(0));
+    for (int i = 0; i < n_rows; ++i)
+      r[i] = fn == "to_date" ? dt::to_date(x[i], off)
+                             : dt::to_timestamp(x[i], off);
+    return r;
+  }
+  ASSIGN_OR_RETURN(auto x, num(0));
+  if (fn == "last_day" || fn == "unix_seconds" || fn == "from_unix_seconds") {
+    for (int i = 0; i < n_rows; ++i)
+      r[i] = fn == "last_day"       ? dt::last_day(x[i])
+             : fn == "unix_seconds" ? x[i] / 1000.0
+                                    : dt::from_unix_seconds(x[i]);
+    return r;
+  }
+  if (na < 2) return bad("too few arguments");
+  ASSIGN_OR_RETURN(auto y, num(1));
+  if (fn == "make_date") {
+    if (na < 3) return bad("takes year, month and day");
+    ASSIGN_OR_RETURN(auto z, num(2));
+    for (int i = 0; i < n_rows; ++i) r[i] = dt::make_date(x[i], y[i], z[i]);
+    return r;
+  }
+  for (int i = 0; i < n_rows; ++i) {
+    if (is_nan_safe(x[i]) || is_nan_safe(y[i])) continue;
+    r[i] = fn == "date_add"    ? x[i] + std::trunc(y[i])
+           : fn == "date_diff" ? x[i] - y[i]
+                               : dt::add_months(x[i], y[i]);
+  }
+  return r;
+}
+
 omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
                                                    const ValueStore& vs,
                                                    int n_rows) {
   // Numbers computed from strings: their length, and string (in)equality.
   {
+    if (fn_base_of(apply.function) == "error_if" && apply.args.size() == 3)
+      return eval_expr(*apply.args[2], vs, n_rows);
+    if (date_fns().count(fn_base_of(apply.function)))
+      return eval_date_fn(fn_base_of(apply.function), apply, vs, n_rows);
     const std::string fn = fn_base_of(apply.function);
     if ((fn == "length" || fn == "char_length") && apply.args.size() == 1 &&
         is_string_expr_impl(*apply.args[0], vs)) {
@@ -539,6 +1160,115 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
         r[i] = s.is_null(i)
                    ? std::numeric_limits<double>::quiet_NaN()
                    : static_cast<double>(code_point_offsets(s[i]).size() - 1);
+      return r;
+    }
+    // regex_matches, like, find, starts_with, ends_with, contains: strings in,
+    // a boolean (1 / 0) or a position out; null (NaN) where an input is null.
+    // omle.functions 0.3: numbers of strings.
+    if ((fn == "ascii" || fn == "octet_length") && apply.args.size() == 1) {
+      ASSIGN_OR_RETURN(auto x,
+                       eval_string_expr_impl(*apply.args[0], vs, n_rows));
+      std::vector<double> r(n_rows, std::numeric_limits<double>::quiet_NaN());
+      for (int i = 0; i < n_rows; ++i) {
+        if (x.is_null(i)) continue;
+        if (fn == "octet_length") {
+          r[i] = static_cast<double>(x[i].size());
+        } else {
+          const auto cps = unicode::code_points(x[i]);
+          r[i] = cps.empty() ? 0.0 : static_cast<double>(cps[0]);
+        }
+      }
+      return r;
+    }
+    if (fn == "levenshtein" && apply.args.size() == 2) {
+      ASSIGN_OR_RETURN(auto x,
+                       eval_string_expr_impl(*apply.args[0], vs, n_rows));
+      ASSIGN_OR_RETURN(auto y,
+                       eval_string_expr_impl(*apply.args[1], vs, n_rows));
+      std::vector<double> r(n_rows, std::numeric_limits<double>::quiet_NaN());
+      for (int i = 0; i < n_rows; ++i)
+        if (!x.is_null(i) && !y.is_null(i))
+          r[i] = static_cast<double>(levenshtein(unicode::code_points(x[i]),
+                                                 unicode::code_points(y[i])));
+      return r;
+    }
+    if ((fn == "regex_count" || fn == "regex_find") && apply.args.size() == 2) {
+      ASSIGN_OR_RETURN(auto x,
+                       eval_string_expr_impl(*apply.args[0], vs, n_rows));
+      ASSIGN_OR_RETURN(auto re, literal_regex(apply, 1, fn));
+      std::vector<double> r(n_rows, std::numeric_limits<double>::quiet_NaN());
+      for (int i = 0; i < n_rows; ++i) {
+        if (x.is_null(i)) continue;
+        const auto text = unicode::code_points(x[i]);
+        if (fn == "regex_find") {
+          regex::Match m;
+          r[i] = re.search(text, 0, m) ? static_cast<double>(m.start()) : -1.0;
+        } else {
+          double count = 0;
+          each_match(re, text, [&](const regex::Match&) { count += 1; });
+          r[i] = count;
+        }
+      }
+      return r;
+    }
+    static const std::unordered_set<std::string> kStringTests = {
+        "regex_matches", "like",      "find",
+        "starts_with",   "ends_with", "contains"};
+    if (kStringTests.count(fn) && apply.args.size() >= 2) {
+      const double kNaN = std::numeric_limits<double>::quiet_NaN();
+      ASSIGN_OR_RETURN(auto x,
+                       eval_string_expr_impl(*apply.args[0], vs, n_rows));
+      std::vector<double> r(n_rows, kNaN);
+      if (fn == "regex_matches") {
+        ASSIGN_OR_RETURN(auto re, literal_regex(apply, 1, fn));
+        regex::Match m;
+        for (int i = 0; i < n_rows; ++i)
+          if (!x.is_null(i))
+            r[i] = re.search(unicode::code_points(x[i]), 0, m) ? 1.0 : 0.0;
+        return r;
+      }
+      ASSIGN_OR_RETURN(auto y,
+                       eval_string_expr_impl(*apply.args[1], vs, n_rows));
+      std::vector<double> start(n_rows, 0.0);
+      if (fn == "find") {
+        if (apply.args.size() != 3)
+          return omle::rt::Status(omle::rt::ErrorCode::InvalidArgument,
+                                  "omle: find takes x, search and start");
+        ASSIGN_OR_RETURN(start, eval_expr(*apply.args[2], vs, n_rows));
+      }
+      for (int i = 0; i < n_rows; ++i) {
+        if (x.is_null(i) || y.is_null(i) || is_nan_safe(start[i])) continue;
+        const std::string& a = x[i];
+        const std::string& b = y[i];
+        if (fn == "like") {
+          r[i] = like_match(unicode::code_points(a), unicode::code_points(b))
+                     ? 1.0
+                     : 0.0;
+        } else if (fn == "starts_with") {
+          r[i] = a.compare(0, b.size(), b) == 0 ? 1.0 : 0.0;
+        } else if (fn == "ends_with") {
+          r[i] = a.size() >= b.size() &&
+                         a.compare(a.size() - b.size(), b.size(), b) == 0
+                     ? 1.0
+                     : 0.0;
+        } else if (fn == "contains") {
+          r[i] = a.find(b) != std::string::npos ? 1.0 : 0.0;
+        } else {  // find: code-point positions
+          const auto xs = unicode::code_points(a);
+          const auto ys = unicode::code_points(b);
+          const size_t from = start[i] < 0 ? 0 : static_cast<size_t>(start[i]);
+          if (ys.empty()) {
+            r[i] = static_cast<double>(std::min(from, xs.size()));
+            continue;
+          }
+          r[i] = -1.0;
+          if (from < xs.size()) {
+            const auto it = std::search(xs.begin() + static_cast<long>(from),
+                                        xs.end(), ys.begin(), ys.end());
+            if (it != xs.end()) r[i] = static_cast<double>(it - xs.begin());
+          }
+        }
+      }
       return r;
     }
     if ((fn == "equal" || fn == "not_equal") && apply.args.size() == 2 &&
@@ -628,15 +1358,7 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
             x[i] = std::numeric_limits<double>::quiet_NaN();
             continue;
           }
-          const std::string t = trim_spaces(sv[i], true, true);
-          // A decimal number, the whole string, in the C locale.
-          std::istringstream in(t);
-          in.imbue(std::locale::classic());
-          double v = 0.0;
-          in >> v;
-          x[i] = (t.empty() || in.fail() || !in.eof())
-                     ? std::numeric_limits<double>::quiet_NaN()
-                     : v;
+          x[i] = parse_decimal(trim_spaces(sv[i], true, true));
         }
       } else {
         ASSIGN_OR_RETURN(x, eval_expr(*apply.args[0], vs, n_rows));
@@ -746,6 +1468,19 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
       for (auto& v : r) v /= static_cast<double>(args.size());
     return r;
   }
+  // greatest / least (omle.functions 0.3): the largest / smallest argument
+  // that is not null; null only when every one is.
+  if ((fn_base == "greatest" || fn_base == "least") && !args.empty()) {
+    const bool most = fn_base == "greatest";
+    std::vector<double> r(n_rows, std::numeric_limits<double>::quiet_NaN());
+    for (const auto& col : args)
+      for (int i = 0; i < n_rows; ++i) {
+        const double v = col[i];
+        if (is_nan_safe(v)) continue;
+        if (is_nan_safe(r[i]) || (most ? v > r[i] : v < r[i])) r[i] = v;
+      }
+    return r;
+  }
   if (fn_base == "coalesce") {
     std::vector<double> r(n_rows, std::numeric_limits<double>::quiet_NaN());
     for (int k = 0; k < (int)args.size(); ++k)
@@ -770,12 +1505,16 @@ omle::rt::StatusOr<std::vector<double>> eval_apply(const ExprApply& apply,
   // String functions: return NaN (string ops not supported in numeric expr
   // pipeline).
   static const std::unordered_set<std::string> string_fns = {
-      "concat",    "lower",         "upper",          "trim",     "ltrim",
-      "rtrim",     "substring",     "substr",         "left",     "right",
-      "length",    "char_length",   "regexp_replace", "replace",  "split",
-      "lpad",      "rpad",          "repeat",         "reverse",  "initcap",
-      "translate", "ascii",         "base64",         "unbase64", "decode",
-      "encode",    "format_string", "printf",         "nvl",      "nvl2",
+      "concat",         "lower",       "upper",
+      "trim",           "ltrim",       "rtrim",
+      "substring",      "substr",      "left",
+      "right",          "length",      "char_length",
+      "regexp_replace", "replace",     "split",
+      "lpad",           "rpad",        "repeat",
+      "initcap",        "format_date", "number_to_string",
+      "translate",      "base64",      "unbase64",
+      "decode",         "encode",      "format_string",
+      "printf",         "nvl",         "nvl2",
   };
   if (string_fns.count(fn_base))
     return std::vector<double>(n_rows,
@@ -975,19 +1714,26 @@ namespace {
 // map_values' keys and values, if's branches) sets no precision.
 bool numeric_call(const std::string& fn) {
   static const std::unordered_set<std::string> fns = {
-      "add",       "sub",           "mul",          "div",
-      "floordiv",  "mod",           "neg",          "abs",
-      "sum",       "avg",           "product",      "pow",
-      "sqrt",      "exp",           "log",          "log2",
-      "log10",     "ln1p",          "sin",          "cos",
-      "tan",       "asin",          "acos",         "atan",
-      "sinh",      "cosh",          "tanh",         "expm1",
-      "hypot",     "round",         "rint",         "floor",
-      "ceil",      "sign",          "threshold",    "min",
-      "max",       "clip",          "equal",        "not_equal",
-      "less_than", "less_or_equal", "greater_than", "greater_or_equal",
-      "erf",       "stdNormalPDF",  "stdNormalCDF", "stdNormalIDF",
-      "normalPDF", "normalCDF",     "normalIDF"};
+      "add",           "sub",          "mul",
+      "div",           "floordiv",     "mod",
+      "neg",           "abs",          "sum",
+      "avg",           "product",      "pow",
+      "sqrt",          "exp",          "log",
+      "log2",          "log10",        "ln1p",
+      "sin",           "cos",          "tan",
+      "asin",          "acos",         "atan",
+      "atan2",         "asinh",        "acosh",
+      "atanh",         "cbrt",         "sinh",
+      "cosh",          "tanh",         "expm1",
+      "hypot",         "round",        "rint",
+      "floor",         "ceil",         "sign",
+      "threshold",     "min",          "max",
+      "greatest",      "least",        "clip",
+      "equal",         "not_equal",    "less_than",
+      "less_or_equal", "greater_than", "greater_or_equal",
+      "erf",           "stdNormalPDF", "stdNormalCDF",
+      "stdNormalIDF",  "normalPDF",    "normalCDF",
+      "normalIDF"};
   return fns.count(fn) > 0;
 }
 
@@ -1055,6 +1801,121 @@ int expr_width(const Expr& expr, const ValueStore& vs) {
         }
       },
       expr.node);
+}
+
+char temporal_kind(const Expr& expr, const ValueStore& vs) {
+  return temporal_kind_impl(expr, vs);
+}
+
+// ── Row errors (the spec's README, Row Errors) ──────────────────────────────
+
+bool expr_may_raise(const Expr& expr, const ValueStore& vs) {
+  return std::visit(
+      [&](const auto& node) -> bool {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ExprColumn>) {
+          return vs.row_errors(node.name) != nullptr;
+        } else if constexpr (std::is_same_v<T, ExprApply>) {
+          if (fn_base_of(node.function) == "error_if") return true;
+          for (const auto& a : node.args)
+            if (expr_may_raise(*a, vs)) return true;
+          return false;
+        } else {
+          return false;
+        }
+      },
+      expr.node);
+}
+
+namespace {
+
+// Whether each row of an argument is null: NaN, or a null string.
+omle::rt::StatusOr<std::vector<bool>> null_rows(const Expr& e,
+                                                const ValueStore& vs,
+                                                int n_rows) {
+  std::vector<bool> out(n_rows);
+  if (is_string_expr_impl(e, vs)) {
+    ASSIGN_OR_RETURN(auto s, eval_string_expr_impl(e, vs, n_rows));
+    for (int i = 0; i < n_rows; ++i) out[i] = s.is_null(i);
+  } else {
+    ASSIGN_OR_RETURN(auto v, eval_expr(e, vs, n_rows));
+    for (int i = 0; i < n_rows; ++i) out[i] = is_nan_safe(v[i]);
+  }
+  return out;
+}
+
+}  // namespace
+
+omle::rt::StatusOr<ValueStore::RowErrors> expr_row_errors(const Expr& expr,
+                                                          const ValueStore& vs,
+                                                          int n_rows) {
+  using RowErrors = ValueStore::RowErrors;
+  if (!expr_may_raise(expr, vs)) return RowErrors{};
+  if (const auto* col = std::get_if<ExprColumn>(&expr.node)) {
+    const auto* e = vs.row_errors(col->name);
+    return e ? *e : RowErrors{};
+  }
+  const auto* app = std::get_if<ExprApply>(&expr.node);
+  if (!app) return RowErrors{};
+  const std::string fn = fn_base_of(app->function);
+  const auto& a = app->args;
+  const auto truth = [&](size_t k) { return eval_expr(*a[k], vs, n_rows); };
+
+  if (fn == "error_if" && a.size() == 3) {
+    // The condition's own errors first; then its true rows, with the message;
+    // then x's.
+    ASSIGN_OR_RETURN(RowErrors out, expr_row_errors(*a[0], vs, n_rows));
+    const std::string* msg = literal_string(*a[1]);
+    ASSIGN_OR_RETURN(auto c, truth(0));
+    for (int i = 0; i < n_rows; ++i)
+      if (!out.count(i) && !is_nan_safe(c[i]) && c[i] != 0.0)
+        out.emplace(i, ValueStore::RowErrorInfo{
+                           "", msg ? *msg : std::string("error_if")});
+    ASSIGN_OR_RETURN(auto ex, expr_row_errors(*a[2], vs, n_rows));
+    for (auto& [r, info] : ex) out.emplace(r, std::move(info));
+    return out;
+  }
+  if (fn == "if" && a.size() == 3) {
+    // The condition, then only the branch the row takes (a null condition
+    // takes neither).
+    ASSIGN_OR_RETURN(RowErrors out, expr_row_errors(*a[0], vs, n_rows));
+    ASSIGN_OR_RETURN(auto et, expr_row_errors(*a[1], vs, n_rows));
+    ASSIGN_OR_RETURN(auto ef, expr_row_errors(*a[2], vs, n_rows));
+    if (et.empty() && ef.empty()) return out;
+    ASSIGN_OR_RETURN(auto c, truth(0));
+    for (auto& [r, info] : et)
+      if (!is_nan_safe(c[r]) && c[r] != 0.0) out.emplace(r, info);
+    for (auto& [r, info] : ef)
+      if (!is_nan_safe(c[r]) && c[r] == 0.0) out.emplace(r, info);
+    return out;
+  }
+  if (fn == "coalesce") {
+    // The arguments in order, up to the first that is not null.
+    std::vector<RowErrors> errs(a.size());
+    std::vector<std::vector<bool>> nulls(a.size());
+    for (size_t k = 0; k < a.size(); ++k) {
+      ASSIGN_OR_RETURN(errs[k], expr_row_errors(*a[k], vs, n_rows));
+      ASSIGN_OR_RETURN(nulls[k], null_rows(*a[k], vs, n_rows));
+    }
+    RowErrors out;
+    for (int i = 0; i < n_rows; ++i)
+      for (size_t k = 0; k < a.size(); ++k) {
+        auto it = errs[k].find(i);
+        if (it != errs[k].end()) {
+          out.emplace(i, it->second);
+          break;
+        }
+        if (!nulls[k][i]) break;
+      }
+    return out;
+  }
+  // Every other function looks at all its arguments: the first in error.
+  RowErrors out;
+  for (const auto& arg : a) {
+    ASSIGN_OR_RETURN(auto e, expr_row_errors(*arg, vs, n_rows));
+    for (auto& [r, info] : e) out.emplace(r, std::move(info));
+  }
+  return out;
 }
 
 }  // namespace omle::rt::impl

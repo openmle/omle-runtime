@@ -15,6 +15,23 @@
 
 namespace omle::rt::impl {
 
+// A row error reported at a model output (the spec's README, Row Errors).
+struct RowErrorReport {
+  int64_t row = 0;
+  std::string output, node, reason;
+};
+
+// What predict_named throws for a row error: the first row in error.
+class RowErrorException : public std::runtime_error {
+ public:
+  explicit RowErrorException(RowErrorReport r)
+      : std::runtime_error("omle: row " + std::to_string(r.row) + ": node '" +
+                           r.node + "': " + r.reason + " (output '" + r.output +
+                           "')"),
+        report(std::move(r)) {}
+  RowErrorReport report;
+};
+
 // ----------------------------------------------------------------
 // Shared enumerations used by tree ensembles, linear models, etc.
 // ----------------------------------------------------------------
@@ -117,6 +134,16 @@ class ModelBase {
       const std::unordered_map<std::string, omle::rt::Tensor>& inputs,
       const std::vector<std::string>& output_filter = {}) const {
     return default_predict_named(inputs, false, output_filter);
+  }
+
+  // As predict_named, but a row error is not thrown: its output is null for
+  // the row, and the error is appended to row_errors. Only a graph raises
+  // them.
+  virtual std::unordered_map<std::string, omle::rt::Tensor> predict_named_rows(
+      const std::unordered_map<std::string, omle::rt::Tensor>& inputs,
+      const std::vector<std::string>& output_filter,
+      std::vector<RowErrorReport>& /*row_errors*/) const {
+    return predict_named(inputs, output_filter);
   }
 
   virtual std::unordered_map<std::string, omle::rt::Tensor>

@@ -79,6 +79,22 @@ public interface Lib extends Library {
         PointerByReference outTensors
     );
 
+    // As omle_model_predict, with row errors reported (see
+    // omle_model_predict_columns_rows), not returned as a failure.
+    int omle_model_predict_rows(
+        Pointer model,
+        int nInputs,
+        String[] inputNames,
+        Pointer[] inputTensors,
+        int nReqOutputs,
+        String[] reqOutputNames,
+        IntByReference nOut,
+        PointerByReference outNames,
+        PointerByReference outTensors,
+        IntByReference nRowErrors,
+        PointerByReference rowErrors
+    );
+
     // ---------------------------------------------------------------------------
     // Session
     // ---------------------------------------------------------------------------
@@ -157,4 +173,24 @@ public interface Lib extends Library {
         PointerByReference outNames,
         PointerByReference outTensors
     );
+
+    // As omle_model_predict_columns, with row errors reported in *rowErrors
+    // (omle_row_error_t[]: int64 row, then output, node, reason as char*).
+    int omle_model_predict_columns_rows(
+        Pointer model,
+        int nRows,
+        int nCols,
+        String[] colNames,
+        int[] colTypes,
+        Pointer[] colData,
+        int nFilter,
+        String[] filterNames,
+        IntByReference nOut,
+        PointerByReference outNames,
+        PointerByReference outTensors,
+        IntByReference nRowErrors,
+        PointerByReference rowErrors
+    );
+
+    void omle_free_row_errors(Pointer rowErrors, int n);
 }

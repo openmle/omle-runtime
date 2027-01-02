@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -57,8 +58,53 @@ class ValueStore {
     return values_;
   }
 
+  // A value that holds dates ('D', days since 1970-01-01) or timestamps ('T',
+  // milliseconds since the epoch), stored as numbers: from the model's
+  // declared input types, and from the functions a Derive computes it with.
+  void set_temporal_kind(const std::string& name, char kind) {
+    kinds_[name] = kind;
+  }
+  // Row errors (the spec's README, Row Errors): for a value, the rows in
+  // error, each with the node that raised it and why. Sparse, and empty for a
+  // model that raises none, which then pays nothing for them.
+  struct RowErrorInfo {
+    std::string node;  // "" until the executor stamps the node that raised it
+    std::string reason;
+  };
+  using RowErrors = std::map<int, RowErrorInfo>;
+
+  // Record row r of `name` in error; a row already in error keeps its first.
+  void add_row_error(const std::string& name, int r, std::string reason) {
+    errors_[name].emplace(r, RowErrorInfo{"", std::move(reason)});
+  }
+  RowErrors* mutable_row_errors(const std::string& name) {
+    auto it = errors_.find(name);
+    return it == errors_.end() ? nullptr : &it->second;
+  }
+  RowErrors& row_errors_of(const std::string& name) { return errors_[name]; }
+  const RowErrors* row_errors(const std::string& name) const {
+    auto it = errors_.find(name);
+    if (it != errors_.end()) return it->second.empty() ? nullptr : &it->second;
+    if (values_.count(name)) return nullptr;  // shadowed here
+    return parent_ ? parent_->row_errors(name) : nullptr;
+  }
+  bool any_row_errors() const {
+    for (const auto& [_, e] : errors_)
+      if (!e.empty()) return true;
+    return parent_ && parent_->any_row_errors();
+  }
+
+  char temporal_kind(const std::string& name) const {
+    auto it = kinds_.find(name);
+    if (it != kinds_.end()) return it->second;
+    if (values_.count(name)) return 0;  // shadowed here: not a parent's kind
+    return parent_ ? parent_->temporal_kind(name) : 0;
+  }
+
  private:
   std::unordered_map<std::string, Tensor> values_;
+  std::unordered_map<std::string, char> kinds_;
+  std::unordered_map<std::string, RowErrors> errors_;
   const ConstantStore* constants_ = nullptr;
   const ValueStore* parent_ = nullptr;
 };

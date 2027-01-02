@@ -59,6 +59,18 @@ joblib.dump(model, "model.joblib")
 model = joblib.load("model.joblib")
 ```
 
+**Row errors.** A model can refuse a row's input, as scikit-learn's encoders
+(`handle_unknown="error"`) and Spark's `StringIndexer` (`handleInvalid="error"`)
+raise on a category they never saw. `predict` then raises `omr.RowError` (a
+`RuntimeError`), naming the first row in error; `predict_rows` scores the other
+rows, gives null (NaN, or `None`) for the outputs in error, and lists each:
+
+```python
+out, errors = model.predict_rows(df)        # df: one column per input
+for e in errors:
+    print(e.row, e.output, e.node, e.reason)
+```
+
 For repeated scoring on a thread, create a session once and reuse it:
 
 ```python

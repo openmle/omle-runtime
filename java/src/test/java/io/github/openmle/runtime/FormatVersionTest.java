@@ -57,14 +57,14 @@ class FormatVersionTest extends TestBase {
         }
     }
 
-    /** This MINOR and older ones back to 0.6 load without a warning. */
+    /** This MINOR and older ones back to 0.8 load without a warning. */
     @Test
     void olderMinorsBackToTheOldestLoad() {
         Matcher cur = SEMVER.matcher(Model.formatVersion());
         assertTrue(cur.matches());
         int major = Integer.parseInt(cur.group(1)), minor = Integer.parseInt(cur.group(2));
         Assumptions.assumeTrue(major == 0, "pins the pre-1.0 floor");
-        for (int m = 6; m < minor; m++) {
+        for (int m = 8; m < minor; m++) {
             try (Model model = Model.loadBytes(stumpDeclaring(major + "." + m + ".3"), 1)) {
                 assertEquals(java.util.List.of(), model.warnings());
             }
@@ -83,7 +83,7 @@ class FormatVersionTest extends TestBase {
         }
     }
 
-    /** Older than 0.6, or another MAJOR: its fields may be numbered differently. */
+    /** Older than 0.8 (expressions were trees), or another MAJOR. */
     @Test
     void olderThanTheOldestOrAnotherMajorIsRefused() {
         Matcher cur = SEMVER.matcher(Model.formatVersion());
@@ -91,7 +91,7 @@ class FormatVersionTest extends TestBase {
         int major = Integer.parseInt(cur.group(1)), minor = Integer.parseInt(cur.group(2));
         Assumptions.assumeTrue(major == 0, "pins the pre-1.0 floor");
         java.util.List<String> others = new java.util.ArrayList<>();
-        for (int m = 0; m < 6; m++) others.add(major + "." + m + ".0");
+        for (int m = 0; m < 8; m++) others.add(major + "." + m + ".0");
         others.add((major + 1) + ".0.0");
         for (String v : others) {
             OMLEException e = org.junit.jupiter.api.Assertions.assertThrows(

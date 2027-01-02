@@ -41,6 +41,9 @@ typedef enum omle_status {
   OMLE_ERR_OUTPUT_NOT_FOUND = 12,
   OMLE_ERR_UNKNOWN_OPERATOR = 13,
   OMLE_ERR_INVALID_ARGUMENT = 14,
+  // A row's input is one the model refuses (a row error): the message names
+  // the first row in error, the node and the reason.
+  OMLE_ERR_ROW_ERROR = 15,
   // Generic / unexpected
   OMLE_ERR_UNKNOWN = 99,
 } omle_status_t;
@@ -234,6 +237,17 @@ omle_status_t omle_model_predict(const omle_model_t* model, int n_inputs,
                                  int* n_out, char*** out_names,
                                  omle_tensor_t*** out_tensors);
 
+// As omle_model_predict, but a row error (omle_row_error_t, below) does not
+// fail the call: the outputs in error are null for their rows, and the errors
+// are returned in *row_errors (free with omle_free_row_errors).
+struct omle_row_error;
+omle_status_t omle_model_predict_rows(
+    const omle_model_t* model, int n_inputs, const char* const* input_names,
+    omle_tensor_t* const* input_tensors, int n_req_outputs,
+    const char* const* req_output_names, int* n_out, char*** out_names,
+    omle_tensor_t*** out_tensors, int* n_row_errors,
+    struct omle_row_error** row_errors);
+
 // ---------------------------------------------------------------------------
 // Session (per-thread execution context, not thread-safe)
 // ---------------------------------------------------------------------------
@@ -416,6 +430,28 @@ omle_status_t omle_model_predict_columns(
     const char* const* col_names, const int* col_types,
     const void* const* col_data, int n_filter, const char* const* filter_names,
     int* n_out, char*** out_names, omle_tensor_t*** out_tensors);
+
+// A row error (the omle spec's README, Row Errors), as
+// omle_model_predict_columns_rows reports it.
+typedef struct omle_row_error {
+  int64_t row;   // in the batch
+  char* output;  // the model output in error
+  char* node;    // the node that raised it
+  char* reason;
+} omle_row_error_t;
+
+// As omle_model_predict_columns, but a row error does not fail the call: the
+// outputs in error are null for their rows (NaN, or a null string), and the
+// errors, in row order, are returned in *row_errors (free them with
+// omle_free_row_errors; NULL and 0 when there are none).
+omle_status_t omle_model_predict_columns_rows(
+    const omle_model_t* model, int n_rows, int n_cols,
+    const char* const* col_names, const int* col_types,
+    const void* const* col_data, int n_filter, const char* const* filter_names,
+    int* n_out, char*** out_names, omle_tensor_t*** out_tensors,
+    int* n_row_errors, omle_row_error_t** row_errors);
+
+void omle_free_row_errors(omle_row_error_t* row_errors, int n);
 
 // Session version: bind column arrays as inputs, then call
 // omle_session_run(). Does NOT run inference — call omle_session_run()

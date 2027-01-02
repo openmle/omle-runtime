@@ -201,6 +201,39 @@ def _dict_to_array(d: dict, output_specs: List[OutputSpec]) -> np.ndarray:
     return np.concatenate(cols, axis=1) if len(cols) > 1 else cols[0]
 
 
+def _temporal_frame(X, inputs):
+    """X with its DATE and TIMESTAMP input columns as the numbers the format
+    stores: days since 1970-01-01 and milliseconds since the epoch, rounded
+    down; NaN for a missing value. A column of datetime64 values, of
+    datetime.date / datetime.datetime objects or pandas Timestamps converts; a
+    numeric one is taken to hold those numbers already. A naive datetime is
+    UTC; an aware one is converted to it."""
+    try:
+        import pandas as pd
+    except ImportError:
+        return X
+    kinds = {s.name: s.dtype for s in inputs
+             if s.dtype in (DataType.Date, DataType.Timestamp)}
+    if not kinds or not isinstance(X, pd.DataFrame):
+        return X
+    out = None
+    for name, dtype in kinds.items():
+        if name not in X.columns:
+            continue
+        col = X[name]
+        if col.dtype.kind in "iufb":
+            continue
+        t = pd.to_datetime(col, utc=True).dt.tz_convert(None)
+        ns = t.to_numpy(dtype="datetime64[ns]").view("i8")
+        unit = 86_400_000_000_000 if dtype == DataType.Date else 1_000_000
+        vals = np.floor_divide(ns, unit).astype(np.float64)
+        vals[t.isna().to_numpy()] = np.nan
+        if out is None:
+            out = X.copy()
+        out[name] = vals
+    return X if out is None else out
+
+
 def _align_frame(X, inputs):
     """Reorder a DataFrame's columns to match the model's named inputs.
 
@@ -218,6 +251,7 @@ def _align_frame(X, inputs):
         return X
     if not isinstance(X, pd.DataFrame):
         return X
+    X = _temporal_frame(X, inputs)
     if len(inputs) == 1:
         names = inputs[0].feature_names
         if names and all(names) and list(X.columns) != names and \
@@ -476,6 +510,23 @@ def _restore_model(data: bytes, n_threads: int, min_parallel_rows: int) -> "Mode
                             min_parallel_rows=min_parallel_rows)
 
 
+from typing import NamedTuple  # noqa: E402
+
+#: Raised when a row's input is one the model refuses (the omle spec's row
+#: errors: an encoder's on_unknown / on_missing "error", or error_if). Its
+#: message names the first row in error, the node and the reason. A subclass
+#: of RuntimeError, as every error of a call is.
+RowError = _ext.RowError
+
+
+class RowErrorReport(NamedTuple):
+    """A row error, as :meth:`Model.predict_rows` reports it."""
+    row: int       # in the batch
+    output: str    # the model output in error
+    node: str      # the node that raised it
+    reason: str
+
+
 class Model:
     """Immutable model handle — thread-safe.
 
@@ -670,6 +721,35 @@ class Model:
         result = _ext.model_predict(self._ptr, inputs, filter_names)
         return _dict_to_array(result, output_specs)
 
+    def predict_rows(self, X, outputs=None):
+        """Score X, with row errors reported instead of raised.
+
+        ``predict`` raises :class:`RowError` for a row whose input the model
+        refuses; this gives every other row's results, an output in error
+        null for its row (NaN, or None for a string), and the errors.
+
+        Parameters
+        ----------
+        X : pandas.DataFrame
+            One column per model input.
+        outputs : list of str, optional
+            The outputs to compute; all of them by default.
+
+        Returns
+        -------
+        (dict, list)
+            ``{output name: ndarray}``, and a :class:`RowErrorReport` per row
+            and output in error, in row order.
+        """
+        import pandas as pd
+        if not isinstance(X, pd.DataFrame):
+            raise TypeError("predict_rows takes a pandas DataFrame, one column per input")
+        col_names, col_data = _prepare_col_data(_temporal_frame(X, self._inputs))
+        names = list(outputs) if outputs else [s.name for s in self._outputs]
+        result, errors = _ext.model_predict_columns_rows(self._ptr, col_names, col_data, names)
+        return ({k: np.asarray(v) for k, v in result.items()},
+                [RowErrorReport(*e) for e in errors])
+
     def predict(
         self,
         X: Union[np.ndarray, "pd.DataFrame", "scipy.sparse.spmatrix", Tensor, list],
@@ -697,7 +777,7 @@ class Model:
             import pandas as pd
             if isinstance(X, pd.DataFrame) and _df_has_strings(X):
                 pred_specs = self._pred_specs()
-                col_names, col_data = _prepare_col_data(X)
+                col_names, col_data = _prepare_col_data(_temporal_frame(X, self._inputs))
                 result = _ext.model_predict_columns(
                     self._ptr, col_names, col_data, [s.name for s in pred_specs])
                 return _maybe_squeeze(_dict_to_array(result, pred_specs), True, 1)
@@ -745,7 +825,7 @@ class Model:
             import pandas as pd
             if isinstance(X, pd.DataFrame) and _df_has_strings(X):
                 prob_specs = self._prob_specs()
-                col_names, col_data = _prepare_col_data(X)
+                col_names, col_data = _prepare_col_data(_temporal_frame(X, self._inputs))
                 result = _ext.model_predict_columns(
                     self._ptr, col_names, col_data, [s.name for s in prob_specs])
                 r = _dict_to_array(result, prob_specs)
@@ -1143,6 +1223,8 @@ def load_bytes(data: bytes, *, n_threads: int = 1, min_parallel_rows: int = 64) 
 
 __all__ = [
     "FORMAT_VERSION",
+    "RowError",
+    "RowErrorReport",
     "Tensor",
     "Model",
     "Session",

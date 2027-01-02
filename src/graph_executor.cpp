@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
+#include <functional>
+#include <limits>
 #include <vector>
 
 #include "omle/status.h"
@@ -30,6 +33,110 @@ omle::rt::Tensor GraphExecutor::as_width(const omle::rt::Tensor& src,
   return f64 ? src.to_float64() : src.to_float32();
 }
 
+namespace {
+
+// Each task of a parallel_for, its exception caught: rethrown afterwards on
+// the calling thread (an exception escaping a pool thread ends the process).
+// A row error with the lowest row wins, so a parallel call reports the same
+// row a serial one would; otherwise the first task's exception.
+void parallel_safe(ThreadPool& pool, int n_tasks,
+                   const std::function<void(int)>& fn) {
+  std::vector<std::exception_ptr> errors(n_tasks);
+  pool.parallel_for(n_tasks, [&](int t) {
+    try {
+      fn(t);
+    } catch (...) {
+      errors[t] = std::current_exception();
+    }
+  });
+  std::exception_ptr first, lowest_row;
+  int64_t lowest = 0;
+  for (auto& e : errors) {
+    if (!e) continue;
+    if (!first) first = e;
+    try {
+      std::rethrow_exception(e);
+    } catch (const RowErrorException& re) {
+      if (!lowest_row || re.report.row < lowest) {
+        lowest_row = e;
+        lowest = re.report.row;
+      }
+    } catch (...) {
+    }
+  }
+  if (lowest_row) std::rethrow_exception(lowest_row);
+  if (first) std::rethrow_exception(first);
+}
+
+// Run the nodes, carrying row errors: a node's outputs are in error for every
+// row its inputs are (the spec: nothing consumes a row error), and a row
+// error a node raises is stamped with its name. A model that raises none
+// pays one check per node.
+void run_nodes(const std::vector<std::unique_ptr<GraphNode>>& nodes,
+               ValueStore& vs, int n_rows) {
+  for (const auto& node : nodes) {
+    ValueStore::RowErrors inherited;
+    if (vs.any_row_errors())
+      for (const auto& in : node->in_names)
+        if (const auto* e = vs.row_errors(in))
+          for (const auto& [r, info] : *e) inherited.emplace(r, info);
+    if (auto st = node->execute(vs, n_rows); !st.ok())
+      throw std::runtime_error(st.message());
+    if (inherited.empty() && !vs.any_row_errors()) continue;
+    for (const auto& out : node->out_names) {
+      ValueStore::RowErrors* own = vs.mutable_row_errors(out);
+      if (own)
+        for (auto& [r, info] : *own)
+          if (info.node.empty()) info.node = node->node_name;
+      if (!inherited.empty()) {
+        ValueStore::RowErrors& mine = vs.row_errors_of(out);
+        // An upstream error came first: it is the row's.
+        for (const auto& [r, info] : inherited) mine.insert_or_assign(r, info);
+      }
+    }
+  }
+}
+
+// The requested outputs' row errors, rows counted from row_start.
+std::vector<RowErrorReport> output_row_errors(
+    const ValueStore& vs, const std::vector<OutputSpec>& specs,
+    const std::vector<std::string>& filter, int row_start) {
+  std::vector<RowErrorReport> out;
+  if (!vs.any_row_errors()) return out;
+  for (const auto& spec : specs) {
+    if (!filter.empty() &&
+        std::find(filter.begin(), filter.end(), spec.name) == filter.end())
+      continue;
+    if (const auto* e = vs.row_errors(spec.name))
+      for (const auto& [r, info] : *e)
+        out.push_back({row_start + r, spec.name, info.node, info.reason});
+  }
+  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+    return a.row != b.row ? a.row < b.row : a.output < b.output;
+  });
+  return out;
+}
+
+// Row r of t null: NaN, or a null string.
+void null_row(omle::rt::Tensor& t, int r) {
+  if (t.is_string()) {
+    for (int c = 0; c < t.n_cols; ++c) t.set_str_null(r, c);
+    return;
+  }
+  if (t.dtype != omle::rt::DataType::Float64 &&
+      t.dtype != omle::rt::DataType::Float32)
+    t = t.to_float64();
+  if (t.is_sparse() || t.is_scalar()) t = t.to_float64();
+  for (int c = 0; c < t.n_cols; ++c) {
+    if (t.dtype == omle::rt::DataType::Float64)
+      t.f64_ptr()[r * t.n_cols + c] = std::numeric_limits<double>::quiet_NaN();
+    else
+      t.f32_ptr()[r * t.n_cols + c] = std::numeric_limits<float>::quiet_NaN();
+  }
+}
+
+}  // namespace
+
 // ----------------------------------------------------------------
 // Low-level float32 chunk path (unchanged from original).
 // ----------------------------------------------------------------
@@ -56,9 +163,10 @@ void GraphExecutor::predict_chunk(const float* features, float* output,
     vs.put(input_names[f], std::move(col));
   }
 
-  for (const auto& node : nodes)
-    if (auto st = node->execute(vs, n_rows); !st.ok())
-      throw std::runtime_error(st.message());
+  run_nodes(nodes, vs, n_rows);
+  if (auto errors = output_row_errors(vs, output_specs, {}, row_start);
+      !errors.empty())
+    throw RowErrorException(std::move(errors.front()));
 
   const int no = static_cast<int>(output_specs.size());
   int col_off = 0;
@@ -106,7 +214,7 @@ void GraphExecutor::predict(const float* features, int n_samples,
   const int threshold = n_threads * min_parallel_rows;
   if (n_threads > 1 && n_samples >= threshold) {
     const int chunk = (n_samples + n_threads - 1) / n_threads;
-    thread_pool->parallel_for(n_threads, [&](int t) {
+    parallel_safe(*thread_pool, n_threads, [&](int t) {
       const int start = t * chunk;
       if (start >= n_samples) return;
       predict_chunk(features, output, start,
@@ -124,7 +232,8 @@ void GraphExecutor::run_graph(
     const std::unordered_map<std::string, omle::rt::Tensor>& inputs,
     int row_start, int row_end,
     std::unordered_map<std::string, omle::rt::Tensor>& result,
-    const std::vector<std::string>& output_filter) const {
+    const std::vector<std::string>& output_filter,
+    std::vector<RowErrorReport>* row_errors) const {
   const int n_rows = row_end - row_start;
   UserFunctionContext ufc(user_functions);
   ValueStore vs(constants);
@@ -212,9 +321,16 @@ void GraphExecutor::run_graph(
     }
   }
 
-  for (const auto& node : nodes)
-    if (auto st = node->execute(vs, n_rows); !st.ok())
-      throw std::runtime_error(st.message());
+  for (size_t idx = 0; idx < input_kind.size() && idx < input_names.size();
+       ++idx)
+    if (input_kind[idx])
+      vs.set_temporal_kind(input_names[idx], input_kind[idx]);
+
+  run_nodes(nodes, vs, n_rows);
+
+  auto errors = output_row_errors(vs, output_specs, output_filter, row_start);
+  if (!errors.empty() && !row_errors)
+    throw RowErrorException(std::move(errors.front()));
 
   for (const auto& spec : output_specs) {
     if (!output_filter.empty() &&
@@ -225,6 +341,11 @@ void GraphExecutor::run_graph(
       throw std::runtime_error("predict: output '" + spec.name +
                                "' not produced");
     result[spec.name] = vs.get(spec.name);
+  }
+  if (row_errors) {
+    for (const auto& e : errors)
+      null_row(result[e.output], static_cast<int>(e.row - row_start));
+    row_errors->insert(row_errors->end(), errors.begin(), errors.end());
   }
 }
 
@@ -268,6 +389,21 @@ static omle::rt::Tensor vcat_tensors(std::vector<omle::rt::Tensor> parts) {
 std::unordered_map<std::string, omle::rt::Tensor> GraphExecutor::predict_named(
     const std::unordered_map<std::string, omle::rt::Tensor>& inputs,
     const std::vector<std::string>& output_filter) const {
+  return predict_impl(inputs, output_filter, nullptr);
+}
+
+std::unordered_map<std::string, omle::rt::Tensor>
+GraphExecutor::predict_named_rows(
+    const std::unordered_map<std::string, omle::rt::Tensor>& inputs,
+    const std::vector<std::string>& output_filter,
+    std::vector<RowErrorReport>& row_errors) const {
+  return predict_impl(inputs, output_filter, &row_errors);
+}
+
+std::unordered_map<std::string, omle::rt::Tensor> GraphExecutor::predict_impl(
+    const std::unordered_map<std::string, omle::rt::Tensor>& inputs,
+    const std::vector<std::string>& output_filter,
+    std::vector<RowErrorReport>* row_errors) const {
   if (inputs.empty()) return {};
   const int n_rows = inputs.begin()->second.n_rows;
   if (n_rows <= 0) return {};
@@ -277,21 +413,26 @@ std::unordered_map<std::string, omle::rt::Tensor> GraphExecutor::predict_named(
 
   if (n_threads <= 1 || n_rows < threshold) {
     std::unordered_map<std::string, omle::rt::Tensor> result;
-    run_graph(inputs, 0, n_rows, result, output_filter);
+    run_graph(inputs, 0, n_rows, result, output_filter, row_errors);
     return result;
   }
 
-  // Parallel: split rows evenly across threads, each with its own ValueStore.
+  // Parallel: split rows evenly across threads, each with its own ValueStore
+  // (and its own row errors, merged in row order).
   const int chunk = (n_rows + n_threads - 1) / n_threads;
   std::vector<std::unordered_map<std::string, omle::rt::Tensor>> parts(
       n_threads);
+  std::vector<std::vector<RowErrorReport>> part_errors(n_threads);
 
-  thread_pool->parallel_for(n_threads, [&](int t) {
+  parallel_safe(*thread_pool, n_threads, [&](int t) {
     const int start = t * chunk;
     if (start >= n_rows) return;
     run_graph(inputs, start, std::min(start + chunk, n_rows), parts[t],
-              output_filter);
+              output_filter, row_errors ? &part_errors[t] : nullptr);
   });
+  if (row_errors)
+    for (auto& pe : part_errors)
+      row_errors->insert(row_errors->end(), pe.begin(), pe.end());
 
   // Filter non-empty parts (trailing threads beyond n_rows get nothing).
   std::vector<int> valid;

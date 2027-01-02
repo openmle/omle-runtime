@@ -213,52 +213,122 @@ public final class Model implements AutoCloseable {
      */
     public Output[] predictColumnsOutputs(String[] colNames, int[] colTypes, Object[] cols,
                                           int nRows) {
-        int n = colNames.length;
-        Pointer[]     colData = new Pointer[n];
-        Memory[]      mems    = new Memory[n];
-        StringArray[] sas     = new StringArray[n];
-        for (int i = 0; i < n; i++) {
-            if (colTypes[i] == Lib.COL_FLOAT32) {
-                float[] fa = (float[]) cols[i];
-                Memory m = new Memory((long) nRows * Float.BYTES);
-                m.write(0, fa, 0, nRows);
-                mems[i]    = m;
-                colData[i] = m;
-            } else if (colTypes[i] == Lib.COL_FLOAT64) {
-                double[] da = (double[]) cols[i];
-                Memory m = new Memory((long) nRows * Double.BYTES);
-                m.write(0, da, 0, nRows);
-                mems[i]    = m;
-                colData[i] = m;
-            } else if (colTypes[i] == Lib.COL_STRING) {
-                StringArray sa = new StringArray((String[]) cols[i]);
-                sas[i]     = sa;
-                colData[i] = sa;
-            } else {
-                // Not an else-fallthrough any more. While COL_STRING was the
-                // only non-float type, "anything else is a string" was safe;
-                // adding COL_FLOAT64 made that assumption silently wrong for
-                // a caller still using the old numbering, so an unknown code
-                // now says so instead of casting a double[] to String[].
-                throw new IllegalArgumentException(
-                    "unknown column type " + colTypes[i] + " for column '"
-                    + colNames[i] + "'; expected COL_FLOAT32 ("
-                    + Lib.COL_FLOAT32 + "), COL_FLOAT64 (" + Lib.COL_FLOAT64
-                    + ") or COL_STRING (" + Lib.COL_STRING + ")");
-            }
-        }
-
+        Columns c = new Columns(colNames, colTypes, cols, nRows);
         IntByReference     nOut     = new IntByReference();
         PointerByReference outNames = new PointerByReference();
         PointerByReference outTens  = new PointerByReference();
         Check.ok(lib.omle_model_predict_columns(
-            ptr, nRows, n, colNames, colTypes, colData, 0, null, nOut, outNames, outTens));
-
-        // Prevent GC of native buffers before the call returns.
-        java.lang.ref.Reference.reachabilityFence(mems);
-        java.lang.ref.Reference.reachabilityFence(sas);
-
+            ptr, nRows, colNames.length, colNames, colTypes, c.data, 0, null, nOut, outNames,
+            outTens));
+        c.keepAlive();
         return collectOutputs(nOut.getValue(), outNames, outTens);
+    }
+
+    /**
+     * {@link #predictColumnsOutputs}, but a row whose input the model refuses
+     * (a row error) does not throw: every other row's results come back, an
+     * output in error null for its row (NaN, or a null string), with the
+     * errors in row order.
+     */
+    public RowError.Result predictColumnsRows(String[] colNames, int[] colTypes, Object[] cols,
+                                              int nRows) {
+        Columns c = new Columns(colNames, colTypes, cols, nRows);
+        IntByReference     nOut     = new IntByReference();
+        PointerByReference outNames = new PointerByReference();
+        PointerByReference outTens  = new PointerByReference();
+        IntByReference     nErr     = new IntByReference();
+        PointerByReference errs     = new PointerByReference();
+        Check.ok(lib.omle_model_predict_columns_rows(
+            ptr, nRows, colNames.length, colNames, colTypes, c.data, 0, null, nOut, outNames,
+            outTens, nErr, errs));
+        c.keepAlive();
+        return new RowError.Result(collectOutputs(nOut.getValue(), outNames, outTens),
+                                   readRowErrors(nErr.getValue(), errs.getValue()));
+    }
+
+    /**
+     * {@link #predictNamed}, but a row error does not throw: the outputs in
+     * error are null for their rows, and the errors come back with them.
+     */
+    public RowError.Result predictNamedRows(String[] names, Tensor[] tensors) {
+        if (names.length != tensors.length)
+            throw new IllegalArgumentException(names.length + " names for " + tensors.length + " tensors");
+        Pointer[] ptrs = new Pointer[tensors.length];
+        for (int i = 0; i < tensors.length; i++) ptrs[i] = tensors[i].ptr();
+        IntByReference     nOut     = new IntByReference();
+        PointerByReference outNames = new PointerByReference();
+        PointerByReference outTens  = new PointerByReference();
+        IntByReference     nErr     = new IntByReference();
+        PointerByReference errs     = new PointerByReference();
+        Check.ok(lib.omle_model_predict_rows(
+            ptr, names.length, names, ptrs, 0, null, nOut, outNames, outTens, nErr, errs));
+        return new RowError.Result(collectOutputs(nOut.getValue(), outNames, outTens),
+                                   readRowErrors(nErr.getValue(), errs.getValue()));
+    }
+
+    /** The C API's omle_row_error_t array, copied out and freed. */
+    private RowError[] readRowErrors(int n, Pointer base) {
+        RowError[] errors = new RowError[n];
+        if (n == 0 || base == null) return new RowError[0];
+        // omle_row_error_t: int64 row, then three char* (output, node, reason).
+        int p = com.sun.jna.Native.POINTER_SIZE;
+        long size = 8L + 3L * p;
+        for (int k = 0; k < n; k++) {
+            long off = k * size;
+            errors[k] = new RowError(base.getLong(off),
+                                     base.getPointer(off + 8).getString(0),
+                                     base.getPointer(off + 8 + p).getString(0),
+                                     base.getPointer(off + 8 + 2L * p).getString(0));
+        }
+        lib.omle_free_row_errors(base, n);
+        return errors;
+    }
+
+    /** Column arrays as the native buffers the C API reads, kept alive for the call. */
+    private static final class Columns {
+        final Pointer[] data;
+        private final Memory[] mems;
+        private final StringArray[] sas;
+
+        Columns(String[] colNames, int[] colTypes, Object[] cols, int nRows) {
+            int n = colNames.length;
+            data = new Pointer[n];
+            mems = new Memory[n];
+            sas  = new StringArray[n];
+            for (int i = 0; i < n; i++) {
+                if (colTypes[i] == Lib.COL_FLOAT32) {
+                    float[] fa = (float[]) cols[i];
+                    Memory m = new Memory((long) nRows * Float.BYTES);
+                    m.write(0, fa, 0, nRows);
+                    mems[i] = m;
+                    data[i] = m;
+                } else if (colTypes[i] == Lib.COL_FLOAT64) {
+                    double[] da = (double[]) cols[i];
+                    Memory m = new Memory((long) nRows * Double.BYTES);
+                    m.write(0, da, 0, nRows);
+                    mems[i] = m;
+                    data[i] = m;
+                } else if (colTypes[i] == Lib.COL_STRING) {
+                    StringArray sa = new StringArray((String[]) cols[i]);
+                    sas[i]  = sa;
+                    data[i] = sa;
+                } else {
+                    // An unknown code says so instead of casting a double[] to
+                    // String[] (anything else used to be taken for a string).
+                    throw new IllegalArgumentException(
+                        "unknown column type " + colTypes[i] + " for column '"
+                        + colNames[i] + "'; expected COL_FLOAT32 ("
+                        + Lib.COL_FLOAT32 + "), COL_FLOAT64 (" + Lib.COL_FLOAT64
+                        + ") or COL_STRING (" + Lib.COL_STRING + ")");
+                }
+            }
+        }
+
+        /** Prevent GC of the native buffers before the call returns. */
+        void keepAlive() {
+            java.lang.ref.Reference.reachabilityFence(mems);
+            java.lang.ref.Reference.reachabilityFence(sas);
+        }
     }
 
     /**

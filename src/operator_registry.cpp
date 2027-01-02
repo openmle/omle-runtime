@@ -7,6 +7,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <regex>
@@ -775,6 +776,10 @@ static omle::rt::Status op_derive(ValueStore& vs, int n_rows,
   // The result's precision (format 0.6.2): what the expression's literals
   // and operands set, or the inputs' when nothing in it sets one.
   const int width = expr_width(*it->second.expr, vs);
+  // Row errors (error_if, or an input in error): the rows' values are null,
+  // and the errors are the output's.
+  const bool may_raise = expr_may_raise(*it->second.expr, vs);
+  ValueStore::RowErrors raised;
   if (!in.empty() && vs.get(in[0]).n_cols > 1) {
     const int n_cols = vs.get(in[0]).n_cols;
     OutBuf result(width ? width == 64 : any_f64(vs, in), n_rows, n_cols);
@@ -789,23 +794,43 @@ static omle::rt::Status op_derive(ValueStore& vs, int n_rows,
       child.put(in[0], Tensor::from_doubles(n_rows, 1, std::move(col)));
       ASSIGN_OR_RETURN(auto col_vals,
                        eval_expr(*it->second.expr, child, n_rows));
+      if (may_raise) {
+        ASSIGN_OR_RETURN(auto e,
+                         expr_row_errors(*it->second.expr, child, n_rows));
+        for (auto& [r, info] : e) {
+          col_vals[r] = std::numeric_limits<double>::quiet_NaN();
+          raised.emplace(r, std::move(info));
+        }
+      }
       for (int r = 0; r < n_rows; ++r) result.set(r, c, col_vals[r]);
     }
-    if (!out.empty()) vs.put(out[0], result.take());
+    if (!out.empty()) {
+      vs.put(out[0], result.take());
+      if (!raised.empty()) vs.row_errors_of(out[0]) = std::move(raised);
+    }
     return {};
   }
 
   if (is_string_expr(*it->second.expr, vs)) {
     ASSIGN_OR_RETURN(auto strs, eval_string_expr(*it->second.expr, vs, n_rows));
+    if (may_raise) {
+      ASSIGN_OR_RETURN(raised, expr_row_errors(*it->second.expr, vs, n_rows));
+    }
     if (!out.empty()) {
       Tensor t = Tensor::strings(n_rows, 1, std::move(strs.v));
       for (int r = 0; r < n_rows; ++r)
-        if (strs.is_null(r)) t.set_str_null(r, 0);
+        if (strs.is_null(r) || raised.count(r)) t.set_str_null(r, 0);
       vs.put(out[0], std::move(t));
+      if (!raised.empty()) vs.row_errors_of(out[0]) = std::move(raised);
     }
     return {};
   }
   ASSIGN_OR_RETURN(auto values, eval_expr(*it->second.expr, vs, n_rows));
+  if (may_raise) {
+    ASSIGN_OR_RETURN(raised, expr_row_errors(*it->second.expr, vs, n_rows));
+    for (const auto& [r, _] : raised)
+      values[r] = std::numeric_limits<double>::quiet_NaN();
+  }
   Tensor t(n_rows, 1);
   // The result is float32 only when the numbers it is computed from are: a
   // float32 input and no float64 one. Strings carry no width, so a number
@@ -814,13 +839,19 @@ static omle::rt::Status op_derive(ValueStore& vs, int n_rows,
   for (const auto& nm : in)
     if (vs.has(nm) && vs.get(nm).dtype == omle::rt::DataType::Float32)
       any_f32 = true;
-  if (width == 64 || (width == 0 && (any_f64(vs, in) || !any_f32))) {
+  // Dates and timestamps are whole days and milliseconds: always doubles.
+  const char kind = temporal_kind(*it->second.expr, vs);
+  if (kind || width == 64 || (width == 0 && (any_f64(vs, in) || !any_f32))) {
     t.set_doubles(std::move(values));
   } else {
     std::vector<float> narrowed(values.begin(), values.end());
     t.set_floats(std::move(narrowed));
   }
-  if (!out.empty()) vs.put(out[0], std::move(t));
+  if (!out.empty()) {
+    vs.put(out[0], std::move(t));
+    if (kind) vs.set_temporal_kind(out[0], kind);
+    if (!raised.empty()) vs.row_errors_of(out[0]) = std::move(raised);
+  }
   return {};
 }
 
@@ -2219,6 +2250,116 @@ static omle::rt::Status op_missing_indicator(
       result.at(r, j) = missing(r, indices[j]) ? 1.0f : 0.0f;
   vs.put(out[0], std::move(result));
   return {};
+}
+
+// ── on_unknown / on_missing "error" (omle.feature 0.5) ───────────────────────
+//
+// After an encoder runs, its row errors: a cell that matches no category of
+// its column (on_unknown), or is missing (on_missing) where the categories do
+// not include the missing value itself. The lookup is the encoders' own: a
+// string is compared exactly, a null category matches a null; a number is
+// compared exactly with the categories as numbers. Run only when a policy is
+// "error", so a model that asks for none pays nothing.
+static OperatorFn with_row_policies(OperatorFn op, const char* cats_attr,
+                                    const char* offsets_attr,
+                                    size_t cats_slot) {
+  return [op = std::move(op), cats_attr, offsets_attr, cats_slot](
+             ValueStore& vs, int n_rows, const std::vector<std::string>& in,
+             const std::vector<std::string>& out,
+             const AttributeMap& attrs) -> omle::rt::Status {
+    auto st = op(vs, n_rows, in, out, attrs);
+    const bool on_unknown = attr_s(attrs, "on_unknown") == "error";
+    const bool on_missing = attr_s(attrs, "on_missing") == "error";
+    if (!st.ok() || out.empty() || in.empty() || (!on_unknown && !on_missing))
+      return st;
+    // With several inputs every one is data, and the tables are attributes;
+    // with one, the table may be the input in cats_slot.
+    const bool multi = in.size() > 1;
+    const std::vector<std::string> data =
+        multi ? in : std::vector<std::string>{in[0]};
+    const Tensor* cats =
+        resolve_t64(vs, in, multi ? in.size() : cats_slot, attrs, cats_attr);
+    const Tensor* offsets =
+        offsets_attr ? resolve_t(vs, in, multi ? in.size() : cats_slot + 1,
+                                 attrs, offsets_attr)
+                     : nullptr;
+    if (!cats) return st;
+    const LogicalCols lc(vs, data);
+    const int nf = lc.size();
+    const int n_cats = static_cast<int>(cats->numel());
+    const auto bound = [&](int f) {
+      if (offsets && offsets->numel() > static_cast<std::size_t>(f))
+        return std::min(static_cast<int>(offsets->get(0, f)), n_cats);
+      return f == 0 ? 0 : n_cats;
+    };
+    const bool str_cats = cats->is_string();
+    const bool str_in = vs.get(data[0]).is_string();
+    std::vector<double> cat_num(n_cats,
+                                std::numeric_limits<double>::quiet_NaN());
+    if (!str_cats || !str_in)
+      for (int k = 0; k < n_cats; ++k) {
+        if (!str_cats) {
+          cat_num[k] = cats->get(0, k);
+        } else if (!cats->str_is_null(0, k)) {
+          try {
+            cat_num[k] = std::stod(cats->str_at(0, k));
+          } catch (...) {
+          }
+        }
+      }
+    for (int f = 0; f < nf; ++f) {
+      const int lo = bound(f), hi = offsets ? bound(f + 1) : n_cats;
+      bool has_missing = false;
+      std::unordered_set<std::string> str_set;
+      std::unordered_set<double> num_set;
+      for (int k = lo; k < hi; ++k) {
+        if (str_cats && str_in) {
+          if (cats->str_is_null(0, k))
+            has_missing = true;
+          else
+            str_set.insert(cats->str_at(0, k));
+        } else if (std::isnan(cat_num[k])) {
+          has_missing = true;
+        } else {
+          num_set.insert(cat_num[k] == 0.0 ? 0.0 : cat_num[k]);
+        }
+      }
+      for (int r = 0; r < n_rows; ++r) {
+        bool missing, known = false;
+        std::string shown;
+        if (str_in) {
+          missing = lc.null(r, f);
+          if (!missing) {
+            const std::string& x = lc.str(r, f);
+            shown = "'" + x + "'";
+            if (str_cats) {
+              known = str_set.count(x) > 0;
+            } else {
+              try {
+                const double v = std::stod(x);
+                known = num_set.count(v == 0.0 ? 0.0 : v) > 0;
+              } catch (...) {
+              }
+            }
+          }
+        } else {
+          const double v = lc.num(r, f);
+          missing = std::isnan(v);
+          shown = std::to_string(v);
+          known = !missing && num_set.count(v == 0.0 ? 0.0 : v) > 0;
+        }
+        const std::string col =
+            nf > 1 ? " of input column " + std::to_string(f) : "";
+        if (missing && on_missing && !has_missing)
+          vs.add_row_error(out[0], r, "a missing value" + col);
+        else if (!missing && !known && on_unknown)
+          vs.add_row_error(
+              out[0], r,
+              "the value " + shown + " is not a known category" + col);
+      }
+    }
+    return st;
+  };
 }
 
 static omle::rt::Status op_label_encoder(ValueStore& vs, int n_rows,
@@ -4166,7 +4307,7 @@ static omle::rt::Status op_knn(ValueStore& vs, int n_rows,
   const double radius = attr_float(attrs, "radius", 1.0);
 
   if (metric != "euclidean" && metric != "manhattan" && metric != "minkowski" &&
-      metric != "chebyshev" && metric != "cosine")
+      metric != "chebyshev" && metric != "cosine" && metric != "haversine")
     return {omle::rt::ErrorCode::InvalidArgument,
             "omle.ml/KNN: metric '" + metric + "' is not supported"};
   if (wt != "uniform" && wt != "distance")
@@ -4216,7 +4357,19 @@ static omle::rt::Status op_knn(ValueStore& vs, int n_rows,
   // A regressor's targets are [M] or [M, T]: one output column per target.
   const int T = regression ? std::max(1, train_y.n_cols) : 1;
 
+  if (metric == "haversine" && D != 2)
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.ml/KNN: metric 'haversine' needs 2 features, [latitude, "
+            "longitude] in radians"};
   auto compute_dist = [&](const double* q, const double* t) -> double {
+    if (metric == "haversine") {
+      // The great-circle distance on the unit sphere, as scikit-learn's
+      // DistanceMetric computes it (omle.ml 0.5).
+      const double s0 = std::sin(0.5 * (q[0] - t[0]));
+      const double s1 = std::sin(0.5 * (q[1] - t[1]));
+      return 2.0 * std::asin(std::sqrt(s0 * s0 + std::cos(q[0]) *
+                                                     std::cos(t[0]) * s1 * s1));
+    }
     if (metric == "manhattan") {
       double s = 0.0;
       for (int d = 0; d < D; ++d) s += std::fabs(q[d] - t[d]);
@@ -4644,12 +4797,19 @@ static int code_points(const std::string& s) {
   return n;
 }
 
-static int word_run_min_length(std::string pat) {
+static int word_run_min_length(std::string pat, int group = 0) {
   if (pat.rfind("(?u)", 0) != 0) return 0;
   pat.erase(0, 4);
   if (pat.rfind("\\b", 0) == 0) pat.erase(0, 2);
   if (pat.size() >= 2 && pat.compare(pat.size() - 2, 2, "\\b") == 0)
     pat.erase(pat.size() - 2);
+  // One capturing group around the whole run: its text is the match.
+  if (group == 1) {
+    if (pat.size() < 2 || pat.front() != '(' || pat.back() != ')') return 0;
+    pat = pat.substr(1, pat.size() - 2);
+  } else if (group != 0) {
+    return 0;
+  }
   if (pat.empty() || pat.back() != '+') return 0;
   pat.pop_back();
   if (pat.empty() || pat.size() % 2 != 0) return 0;
@@ -4667,13 +4827,20 @@ static omle::rt::Status op_regex_tokenizer(ValueStore& vs, int n_rows,
   bool gaps = attr_b(attrs, "gaps", true);
   int min_len = attr_i(attrs, "min_token_length", 1);
   const bool lowercase = attr_b(attrs, "lowercase", true);
+  // A token is the match, or with group = k its capturing group k (omle.text
+  // 0.3; scikit-learn's token_pattern with one capturing group).
+  const int group = static_cast<int>(attr_i(attrs, "group", 0));
+  if (group < 0 || (group > 0 && gaps))
+    return {
+        omle::rt::ErrorCode::InvalidArgument,
+        "omle.text/RegexTokenizer: group must be >= 0, and 0 when gaps = true"};
   const Tensor& src = vs.get(in[0]);
 
   // Word-run patterns, scikit-learn's default (?u)\b\w\w+\b among them, find
   // maximal runs of Unicode word characters (Python's \w) of at least k code
   // points. std::regex works on bytes with an ASCII \w, so it would cut
   // "\u00fcber" apart; these are matched natively instead.
-  const int word_run = gaps ? 0 : word_run_min_length(pat);
+  const int word_run = gaps ? 0 : word_run_min_length(pat, group);
   std::vector<std::vector<std::string>> rows(n_rows);
   if (word_run > 0) {
     for (int r = 0; r < n_rows; ++r) {
@@ -4702,6 +4869,10 @@ static omle::rt::Status op_regex_tokenizer(ValueStore& vs, int n_rows,
   // flag, which it does not accept, is dropped.
   if (pat.rfind("(?u)", 0) == 0) pat.erase(0, 4);
   std::regex re(pat);
+  if (group > static_cast<int>(re.mark_count()))
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.text/RegexTokenizer: group is beyond the pattern's capturing "
+            "groups"};
   for (int r = 0; r < n_rows; ++r) {
     const std::string text = tokenizer_text(src, r, lowercase);
     if (gaps) {
@@ -4717,7 +4888,7 @@ static omle::rt::Status op_regex_tokenizer(ValueStore& vs, int n_rows,
       auto it = std::sregex_iterator(text.begin(), text.end(), re);
       auto end = std::sregex_iterator{};
       for (; it != end; ++it) {
-        std::string tok = (*it)[0].str();
+        std::string tok = (*it)[group].str();
         if (code_points(tok) >= min_len) rows[r].push_back(tok);
       }
     }
@@ -4744,6 +4915,102 @@ static omle::rt::Status op_ngram(ValueStore& vs, int n_rows,
         for (int j = 1; j < n; ++j) gram += " " + toks[i + j];
         rows[r].push_back(gram);
       }
+    }
+  }
+  vs.put(out[0], tokens_to_tensor(rows));
+  return {};
+}
+
+// omle.text/StripAccents (omle.text 0.3): mode "unicode" or "ascii".
+static omle::rt::Status op_strip_accents(ValueStore& vs, int n_rows,
+                                         const std::vector<std::string>& in,
+                                         const std::vector<std::string>& out,
+                                         const AttributeMap& attrs) {
+  if (in.empty() || out.empty()) return {};
+  const std::string mode = attr_s(attrs, "mode", "unicode");
+  if (mode != "unicode" && mode != "ascii")
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.text/StripAccents: mode must be 'unicode' or 'ascii'"};
+  const Tensor& src = vs.get(in[0]);
+  if (!src.is_string())
+    return {omle::rt::ErrorCode::InvalidArgument,
+            "omle.text/StripAccents: x must be a string tensor"};
+  Tensor t = Tensor::strings(src.n_rows, src.n_cols);
+  for (int r = 0; r < src.n_rows; ++r)
+    for (int c = 0; c < src.n_cols; ++c) {
+      if (src.str_is_null(r, c)) {
+        t.set_str_null(r, c);
+        continue;
+      }
+      t.str_at(r, c) =
+          unicode::strip_accents(src.str_at(r, c), mode == "ascii");
+    }
+  vs.put(out[0], std::move(t));
+  (void)n_rows;
+  return {};
+}
+
+// omle.text/CharNGram (omle.text 0.3): a text's character n-grams, as
+// scikit-learn's analyzer="char" (within_words false) and "char_wb" (true)
+// make them. Whitespace is Python's str.isspace; each run of two or more is
+// first one space, and a single whitespace code point stays. Within words,
+// each word is padded with a space on either side, and a padded word no
+// longer than n is one token, counted once (the larger n give it no more).
+static omle::rt::Status op_char_ngram(ValueStore& vs, int n_rows,
+                                      const std::vector<std::string>& in,
+                                      const std::vector<std::string>& out,
+                                      const AttributeMap& attrs) {
+  if (in.empty() || out.empty()) return {};
+  const int n_min = std::max(1, static_cast<int>(attr_i(attrs, "n_min", 1)));
+  const int n_max = static_cast<int>(attr_i(attrs, "n_max", n_min));
+  const bool within_words = attr_b(attrs, "within_words", false);
+  const Tensor& src = vs.get(in[0]);
+  const auto space = [](uint32_t c) {
+    return unicode::in_ranges(unicode::kSpaceRanges, c);
+  };
+  std::vector<std::vector<std::string>> rows(n_rows);
+  for (int r = 0; r < n_rows; ++r) {
+    if (!src.is_string() || src.str_is_null(r, 0)) continue;
+    const auto raw = unicode::code_points(src.str_at(r, 0));
+    std::vector<uint32_t> t;  // runs of 2+ whitespace -> one space
+    t.reserve(raw.size());
+    for (size_t i = 0; i < raw.size();) {
+      size_t j = i;
+      while (j < raw.size() && space(raw[j])) ++j;
+      if (j - i >= 2) {
+        t.push_back(' ');
+        i = j;
+      } else {
+        t.push_back(raw[i++]);
+      }
+    }
+    auto& row = rows[r];
+    const auto gram = [&](const std::vector<uint32_t>& cps, size_t b,
+                          size_t n) {
+      row.push_back(unicode::to_utf8(cps, b, std::min(cps.size(), b + n)));
+    };
+    if (!within_words) {
+      for (int n = n_min; n <= n_max; ++n)
+        for (size_t i = 0; i + n <= t.size(); ++i) gram(t, i, n);
+      continue;
+    }
+    for (size_t i = 0; i < t.size();) {
+      while (i < t.size() && space(t[i])) ++i;
+      if (i >= t.size()) break;
+      size_t j = i;
+      while (j < t.size() && !space(t[j])) ++j;
+      std::vector<uint32_t> w;
+      w.reserve(j - i + 2);
+      w.push_back(' ');
+      w.insert(w.end(), t.begin() + i, t.begin() + j);
+      w.push_back(' ');
+      for (int n = n_min; n <= n_max; ++n) {
+        size_t off = 0;
+        gram(w, off, n);
+        while (off + n < w.size()) gram(w, ++off, n);
+        if (off == 0) break;  // a short word is counted once
+      }
+      i = j;
     }
   }
   vs.put(out[0], tokens_to_tensor(rows));
@@ -5136,7 +5403,21 @@ static omle::rt::Status op_word2vec(ValueStore& vs, int n_rows,
 // Registration
 // ---------------------------------------------------------------------------
 
+namespace {
+void register_builtin_operators_once();
+}  // namespace
+
+// The built-in operators, registered once however many models load, and from
+// however many threads. Every load used to re-register them all, rewriting the
+// global table while other loads wrote it and running models read it: two
+// Spark partitions loading one model at once crashed in reg().
 void register_builtin_operators() {
+  static std::once_flag once;
+  std::call_once(once, register_builtin_operators_once);
+}
+
+namespace {
+void register_builtin_operators_once() {
   auto& r = OperatorRegistry::instance();
 
   // ── omle.core ─────────────────────────────────────────────────────────
@@ -5186,15 +5467,23 @@ void register_builtin_operators() {
   r.reg("omle.feature", "Imputer", op_simple_imputer);
   r.reg("omle.feature", "KNNImputer", op_knn_imputer);
   r.reg("omle.feature", "MissingIndicator", op_missing_indicator);
-  r.reg("omle.feature", "OneHotEncoder", op_one_hot_encoder);
-  r.reg("omle.feature", "OrdinalEncoder", op_ordinal_encoder);
-  r.reg("omle.feature", "LabelEncoder", op_label_encoder);
+  r.reg("omle.feature", "OneHotEncoder",
+        with_row_policies(op_one_hot_encoder, "categories", "category_offsets",
+                          1));
+  r.reg("omle.feature", "OrdinalEncoder",
+        with_row_policies(op_ordinal_encoder, "categories", "category_offsets",
+                          1));
+  r.reg("omle.feature", "LabelEncoder",
+        with_row_policies(op_label_encoder, "labels", "label_offsets", 1));
   r.reg("omle.feature", "LabelBinarizer", op_label_binarizer);
   r.reg("omle.feature", "MultiLabelBinarizer", op_multi_label_binarizer);
-  r.reg("omle.feature", "TargetEncoder", op_target_encoder);
+  r.reg("omle.feature", "TargetEncoder",
+        with_row_policies(op_target_encoder, "categories", "category_offsets",
+                          1));
   r.reg("omle.feature", "NormContinuous", op_norm_continuous);
   r.reg("omle.feature", "NormDiscrete", op_norm_discrete);
-  r.reg("omle.feature", "MapValues", op_map_values);
+  r.reg("omle.feature", "MapValues",
+        with_row_policies(op_map_values, "keys", nullptr, 1));
   r.reg("omle.feature", "TruncatedSVD", op_truncated_svd);
   r.reg("omle.feature", "FastICA", op_fast_ica);
   r.reg("omle.feature", "FactorAnalysis", op_factor_analysis);
@@ -5225,6 +5514,8 @@ void register_builtin_operators() {
   r.reg("omle.text", "Tokenizer", op_tokenizer);
   r.reg("omle.text", "RegexTokenizer", op_regex_tokenizer);
   r.reg("omle.text", "NGram", op_ngram);
+  r.reg("omle.text", "CharNGram", op_char_ngram);
+  r.reg("omle.text", "StripAccents", op_strip_accents);
   r.reg("omle.text", "StopWordsRemover", op_stop_words_remover);
   r.reg("omle.text", "CountVectorizer", op_count_vectorizer);
   r.reg("omle.text", "HashingVectorizer", op_hashing_vectorizer);
@@ -5254,6 +5545,7 @@ void register_builtin_operators() {
           return {};
         });
 }
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // Explicit template instantiations

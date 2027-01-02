@@ -62,6 +62,29 @@ public final class Tensor implements AutoCloseable {
     }
 
     /**
+     * Create an owned [n, 1] Tensor for a DATE input: each date as the days
+     * from 1970-01-01, which the format stores; a null is missing.
+     */
+    public static Tensor ofDates(java.time.LocalDate[] dates) {
+        double[] days = new double[dates.length];
+        for (int i = 0; i < dates.length; i++)
+            days[i] = dates[i] == null ? Double.NaN : (double) dates[i].toEpochDay();
+        return ofFlat(days, dates.length, 1);
+    }
+
+    /**
+     * Create an owned [n, 1] Tensor for a TIMESTAMP input: each instant as
+     * the milliseconds from 1970-01-01T00:00:00Z, which the format stores, a
+     * finer one rounded down; a null is missing.
+     */
+    public static Tensor ofTimestamps(java.time.Instant[] instants) {
+        double[] ms = new double[instants.length];
+        for (int i = 0; i < instants.length; i++)
+            ms[i] = instants[i] == null ? Double.NaN : (double) instants[i].toEpochMilli();
+        return ofFlat(ms, instants.length, 1);
+    }
+
+    /**
      * Create an owned float64 Tensor from a flat row-major array. A float64
      * model computes in float64 either way; this keeps the caller's values
      * from being rounded to float32 on the way in.

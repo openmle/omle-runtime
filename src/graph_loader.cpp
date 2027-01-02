@@ -4,13 +4,16 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "ast_types.h"
 #include "expression_eval.h"
+#include "expression_text.h"
 #include "graph_executor.h"
 #include "model_schema.h"
 #include "nodes/anomaly_detection_node.h"
@@ -250,31 +253,171 @@ static ScalarVal scalar_val(const P::Scalar& s) {
 // Expression conversion
 // ---------------------------------------------------------------------------
 
-ExprPtr convert_expression(const P::Expression& e) {
-  switch (e.kind_case()) {
-    case P::Expression::kLiteral:
-      return make_literal(scalar_val(e.literal()));
-    case P::Expression::kRef:
-      return make_column(e.ref().value());
-    case P::Expression::kApply: {
+// A call, with a FLOAT32 literal's precision applied (format 0.6.2): its
+// numeric call's other operands are narrowed to float32 first.
+static ExprPtr numeric_aware_call(const std::string& fn,
+                                  std::vector<ExprPtr> args) {
+  if (literal_width(fn, args) == 32) {
+    for (auto& a : args)
+      if (!std::holds_alternative<ExprLiteral>(a->node))
+        a = make_apply("cast",
+                       {a, make_literal(ScalarVal::from_string("FLOAT32"))});
+  }
+  return make_apply(fn, std::move(args));
+}
+
+// omle.functions 0.3's SQL conditionals, in the functions they are defined by,
+// which the evaluator and its row errors already implement (the registry:
+// "a shorthand for functions already in the registry"):
+//   case_when(c1, v1, ..., d)  if(coalesce(c1, 0), v1, ... d): a null
+//                              condition is not true
+//   between(x, lo, hi)         and(x >= lo, x <= hi)
+//   nullif(x, y)               x, with a null condition where x = y (the
+//                              format has no null literal of every type)
+// nullptr when fn is none of them (or has the wrong arity; the validator
+// reports that).
+// An omle.functions function's bare name ("omle.functions.if" or "if").
+static std::string std_function_name(const std::string& fn) {
+  static const std::string prefix = "omle.functions.";
+  return fn.compare(0, prefix.size(), prefix) == 0 ? fn.substr(prefix.size())
+                                                   : fn;
+}
+
+static ExprPtr expand_sql_conditional(const std::string& base,
+                                      std::vector<ExprPtr>& args) {
+  const auto zero = [] { return make_literal(ScalarVal::from_double(0.0)); };
+  if (base == "case_when" && args.size() >= 3 && args.size() % 2 == 1) {
+    ExprPtr e = args.back();
+    for (size_t k = args.size() - 1; k >= 2; k -= 2)
+      e = make_apply("if", {make_apply("coalesce", {args[k - 2], zero()}),
+                            args[k - 1], e});
+    return e;
+  }
+  if (base == "between" && args.size() == 3)
+    return make_apply(
+        "and", {numeric_aware_call("greater_or_equal", {args[0], args[1]}),
+                numeric_aware_call("less_or_equal", {args[0], args[2]})});
+  if (base == "nullif" && args.size() == 2) {
+    const auto nan = make_literal(
+        ScalarVal::from_double(std::numeric_limits<double>::quiet_NaN()));
+    ExprPtr cond = make_apply(
+        "if",
+        {make_apply("coalesce",
+                    {numeric_aware_call("equal", {args[0], args[1]}), zero()}),
+         nan, make_literal(ScalarVal::from_double(1.0))});
+    return make_apply("if", {cond, args[0], args[0]});
+  }
+  return nullptr;
+}
+
+// ── Parsed expressions ────────────────────────────────────────────────────
+//
+// A model's expressions are text (format 0.8). Each is parsed once, at the
+// start of a load (parse_expression_texts), into an expression_text::Node
+// kept here for the load, by the Attribute or DefineFunction it belongs to:
+// the passes below read the trees, and resolve_fields rewrites their field
+// references in place.
+namespace et = omle::expression_text;
+using ParsedExpressions = std::unordered_map<const void*, et::Node>;
+thread_local ParsedExpressions* g_parsed = nullptr;
+
+const et::Node* parsed_of(const void* owner) {
+  if (!g_parsed) return nullptr;
+  auto it = g_parsed->find(owner);
+  return it == g_parsed->end() ? nullptr : &it->second;
+}
+et::Node* parsed_of_mut(const void* owner) {
+  return const_cast<et::Node*>(parsed_of(owner));
+}
+
+// A copy of nodes (to) gets the trees of the originals' (from) attributes,
+// node by node, composites included. resolve_fields later moves nodes, which
+// keeps their attributes where they are (a protobuf move swaps internals).
+void carry_parsed(const google::protobuf::RepeatedPtrField<P::Node>& from,
+                  const google::protobuf::RepeatedPtrField<P::Node>& to) {
+  if (!g_parsed) return;
+  for (int i = 0; i < from.size() && i < to.size(); ++i) {
+    const P::Node& f = from[i];
+    const P::Node& t = to[i];
+    for (int k = 0; k < f.attributes_size() && k < t.attributes_size(); ++k)
+      if (const et::Node* e = parsed_of(&f.attributes(k)))
+        (*g_parsed)[&t.attributes(k)] = *e;
+    if (f.has_composite() && t.has_composite())
+      carry_parsed(f.composite().nodes(), t.composite().nodes());
+  }
+}
+
+// The model's own functions (DefineFunction), by name, for the load: a call
+// of one is its body, each parameter replaced by the call's argument
+// (inline_call). Rule 13.7 forbids recursion; the depth guard keeps a model
+// that breaks it from recursing without end.
+struct InlineFunction {
+  std::vector<std::string> params;
+  const et::Node* body;
+};
+thread_local const std::unordered_map<std::string, InlineFunction>*
+    g_functions = nullptr;
+
+et::Node substitute(const et::Node& body,
+                    const std::vector<std::string>& params,
+                    const std::vector<et::Node>& args) {
+  if (body.kind == et::Node::Kind::Ref && body.ref.field().empty())
+    for (size_t k = 0; k < params.size(); ++k)
+      if (body.ref.value() == params[k]) return args[k];
+  et::Node out = body;
+  for (auto& a : out.args) a = substitute(a, params, args);
+  return out;
+}
+
+// e with every call of a model function replaced by its body.
+et::Node inline_calls(const et::Node& e, int depth = 0) {
+  if (e.kind != et::Node::Kind::Call) return e;
+  et::Node out = e;
+  for (auto& a : out.args) a = inline_calls(a, depth);
+  if (!g_functions) return out;
+  const auto it = g_functions->find(out.function);
+  if (it == g_functions->end()) return out;
+  const InlineFunction& fn = it->second;
+  if (out.args.size() != fn.params.size())
+    throw std::runtime_error("omle: function '" + out.function + "' takes " +
+                             std::to_string(fn.params.size()) +
+                             " argument(s), got " +
+                             std::to_string(out.args.size()));
+  if (depth > 64)
+    throw std::runtime_error("omle: function '" + out.function +
+                             "' calls itself (rule 13.7)");
+  return inline_calls(substitute(*fn.body, fn.params, out.args), depth + 1);
+}
+
+ExprPtr convert_expression(const et::Node& e) {
+  if (e.kind == et::Node::Kind::Call && g_functions &&
+      g_functions->count(e.function))
+    return convert_expression(inline_calls(e));
+  switch (e.kind) {
+    case et::Node::Kind::Literal:
+      return make_literal(scalar_val(e.literal));
+    case et::Node::Kind::Ref:
+      return make_column(e.ref.value());
+    case et::Node::Kind::Call: {
       std::vector<ExprPtr> args;
-      for (const auto& arg : e.apply().arguments())
-        args.push_back(convert_expression(arg));
+      for (const auto& arg : e.args) args.push_back(convert_expression(arg));
+      if (ExprPtr x =
+              expand_sql_conditional(std_function_name(e.function), args))
+        return x;
       // A FLOAT32 literal sets the precision of a numeric call (format
       // 0.6.2): its other operands are narrowed to float32 first. The
       // evaluator computes in double, which a FLOAT64 literal needs no
       // rewrite for.
-      if (literal_width(e.apply().function(), args) == 32) {
+      if (literal_width(e.function, args) == 32) {
         for (auto& a : args)
           if (!std::holds_alternative<ExprLiteral>(a->node))
             a = make_apply(
                 "cast", {a, make_literal(ScalarVal::from_string("FLOAT32"))});
       }
-      return make_apply(e.apply().function(), std::move(args));
+      return make_apply(e.function, std::move(args));
     }
-    default:
-      return make_literal(ScalarVal::from_double(0.0));
   }
+  return make_literal(ScalarVal::from_double(0.0));
 }
 
 // ---------------------------------------------------------------------------
@@ -468,10 +611,15 @@ static AttributeMap convert_attributes(
         val.tensor_name = std::move(key);
         break;
       }
-      case P::Attribute::kExpr:
+      case P::Attribute::kExpr: {
+        const et::Node* e = parsed_of(&a);
+        if (!e)
+          throw std::runtime_error("omle: attribute '" + a.name() +
+                                   "' was not parsed");
         val.kind = AttrVal::Kind::Expr;
-        val.expr = convert_expression(a.expr());
+        val.expr = convert_expression(*e);
         break;
+      }
       case P::Attribute::kPredicate:
         val.kind = AttrVal::Kind::Pred;
         val.pred = convert_predicate(a.predicate());
@@ -949,10 +1097,9 @@ static void validate_node_scope(const P::Node& node, const Names& visible,
   for (const auto& input : node.inputs()) require(input.name().value());
 
   // Derive and predicate attributes can reference values by name directly.
-  auto expr = [&](auto& self, const P::Expression& e) -> void {
-    if (e.has_ref()) require(e.ref().value());
-    if (e.has_apply())
-      for (const auto& arg : e.apply().arguments()) self(self, arg);
+  auto expr = [&](auto& self, const et::Node& e) -> void {
+    if (e.kind == et::Node::Kind::Ref) require(e.ref.value());
+    for (const auto& arg : e.args) self(self, arg);
   };
   auto pred = [&](auto& self, const P::Predicate& p) -> void {
     if (p.has_simple()) require(p.simple().column().value());
@@ -961,7 +1108,7 @@ static void validate_node_scope(const P::Node& node, const Names& visible,
       for (const auto& child : p.compound().predicates()) self(self, child);
   };
   for (const auto& attr : node.attributes()) {
-    if (attr.has_expr()) expr(expr, attr.expr());
+    if (const et::Node* e = parsed_of(&attr)) expr(expr, *e);
     if (attr.has_predicate()) pred(pred, attr.predicate());
   }
   if (!node.has_composite()) return;
@@ -1072,10 +1219,9 @@ static bool has_field_ref(const P::Node& node) {
   for (const auto& in : node.inputs())
     if (in.has_name() && !in.name().field().empty()) return true;
   bool found = false;
-  auto expr = [&](auto& self, const P::Expression& e) -> void {
-    if (e.has_ref() && !e.ref().field().empty()) found = true;
-    if (e.has_apply())
-      for (const auto& arg : e.apply().arguments()) self(self, arg);
+  auto expr = [&](auto& self, const et::Node& e) -> void {
+    if (e.kind == et::Node::Kind::Ref && !e.ref.field().empty()) found = true;
+    for (const auto& arg : e.args) self(self, arg);
   };
   auto pred = [&](auto& self, const P::Predicate& p) -> void {
     if (p.has_simple() && !p.simple().column().field().empty()) found = true;
@@ -1085,7 +1231,7 @@ static bool has_field_ref(const P::Node& node) {
       for (const auto& child : p.compound().predicates()) self(self, child);
   };
   for (const auto& a : node.attributes()) {
-    if (a.has_expr()) expr(expr, a.expr());
+    if (const et::Node* e = parsed_of(&a)) expr(expr, *e);
     if (a.has_predicate()) pred(pred, a.predicate());
   }
   auto trees = [&](const P::Tree& t) {
@@ -1189,11 +1335,9 @@ static void resolve_fields(google::protobuf::RepeatedPtrField<P::Node>* nodes,
       ref->set_value(name);
       ref->clear_field();
     };
-    auto expr = [&](auto& self, P::Expression* e) -> void {
-      if (e->has_ref()) use(e->mutable_ref());
-      if (e->has_apply())
-        for (auto& arg : *e->mutable_apply()->mutable_arguments())
-          self(self, &arg);
+    auto expr = [&](auto& self, et::Node* e) -> void {
+      if (e->kind == et::Node::Kind::Ref) use(&e->ref);
+      for (auto& arg : e->args) self(self, &arg);
     };
     auto pred = [&](auto& self, P::Predicate* p) -> void {
       if (p->has_simple()) use(p->mutable_simple()->mutable_column());
@@ -1229,7 +1373,7 @@ static void resolve_fields(google::protobuf::RepeatedPtrField<P::Node>* nodes,
       for (auto& in : *node.mutable_inputs())
         if (in.has_name()) use(in.mutable_name());
       for (auto& a : *node.mutable_attributes()) {
-        if (a.has_expr()) expr(expr, a.mutable_expr());
+        if (et::Node* e = parsed_of_mut(&a)) expr(expr, e);
         if (a.has_predicate()) pred(pred, a.mutable_predicate());
       }
       auto trees = [&](P::Tree* t) {
@@ -1488,6 +1632,18 @@ static bool tree_ensemble_thresholds_f32(const P::TreeEnsemble& te,
 
 // Wrap a standalone Tree as a single-tree sum ensemble (no post-transform,
 // base=0).
+// A tree's leaf output (omle.ml 0.5): an output after the first whose role is
+// TRANSFORMED_VALUE, or "" when the node gives none. Outputs are identified by
+// role (rule 17.7); the first is the prediction, whatever role a producer gave
+// it (MinHashLSH's hashes are a TreeEnsemble prediction marked
+// TRANSFORMED_VALUE).
+static std::string leaf_output_of(const P::Node& node) {
+  for (int k = 1; k < node.outputs_size(); ++k)
+    if (node.outputs(k).role() == P::OutputRole::TRANSFORMED_VALUE)
+      return node.outputs(k).name();
+  return {};
+}
+
 static std::unique_ptr<GraphNode> convert_tree(const P::Node& node,
                                                const ConstantMap& raw) {
   TreeEnsembleModel<double> inp;
@@ -1515,6 +1671,7 @@ static std::unique_ptr<GraphNode> convert_tree(const P::Node& node,
       f64 && thresholds_are_f32(node.tree().split_threshold(), raw));
   for (const auto& i : node.inputs()) gn->in_names.push_back(i.name().value());
   for (const auto& o : node.outputs()) gn->out_names.push_back(o.name());
+  gn->leaf_output = leaf_output_of(node);
   gn->node_name = node.name();
   return gn;
 }
@@ -1588,6 +1745,7 @@ static std::unique_ptr<GraphNode> convert_tree_ensemble(
   gn->set_round_features_to_f32(f64 && tree_ensemble_thresholds_f32(te, raw));
   for (const auto& i : node.inputs()) gn->in_names.push_back(i.name().value());
   for (const auto& o : node.outputs()) gn->out_names.push_back(o.name());
+  gn->leaf_output = leaf_output_of(node);
   gn->node_name = node.name();
   return gn;
 }
@@ -2204,8 +2362,14 @@ static std::unique_ptr<GraphNode> convert_node_impl(const P::Node& node,
     default: {
       // Check if this is a OneHotEncoder op we can accelerate with pre-built
       // hash maps.
+      // A node with a row policy (on_unknown / on_missing) takes the
+      // registered operator, which raises its row errors.
+      bool has_policy = false;
+      for (const auto& a : node.attributes())
+        has_policy =
+            has_policy || a.name() == "on_unknown" || a.name() == "on_missing";
       const bool is_ohe =
-          (node.domain() == "omle.feature") &&
+          (node.domain() == "omle.feature") && !has_policy &&
           (node.op() == "OneHotEncoder" || node.op() == "OneHotEncode");
       if (is_ohe) {
         AttributeMap attrs = convert_attributes(
@@ -2701,6 +2865,23 @@ static void run_warmup(const P::OMLEModel& proto, const TensorEntryMap& entries,
 }
 
 LoadedModel build_from_proto(const P::OMLEModel& proto) {
+  // The model's functions, for their calls to be inlined (g_functions).
+  std::unordered_map<std::string, InlineFunction> functions;
+  for (const auto& df : proto.functions())
+    if (const et::Node* body = parsed_of(&df)) {
+      InlineFunction fn{{}, body};
+      for (const auto& p : df.parameters()) fn.params.push_back(p.name());
+      functions[df.name()] = std::move(fn);
+    }
+  struct FunctionsScope {
+    const std::unordered_map<std::string, InlineFunction>* previous =
+        g_functions;
+    explicit FunctionsScope(
+        const std::unordered_map<std::string, InlineFunction>* f) {
+      g_functions = f;
+    }
+    ~FunctionsScope() { g_functions = previous; }
+  } functions_scope(functions.empty() ? nullptr : &functions);
   register_builtin_operators();
 
   // Build constant store from tensor_entries.
@@ -2814,6 +2995,11 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
       }
     }
     exec->input_width.push_back(width);
+    const auto dt =
+        inp.has_type() ? inp.type().dtype() : P::DATA_TYPE_UNSPECIFIED;
+    exec->input_kind.push_back(dt == P::DATE        ? 'D'
+                               : dt == P::TIMESTAMP ? 'T'
+                                                    : 0);
   }
 
   // Field references become references to values Field nodes extract. The
@@ -2824,6 +3010,7 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
                   [](const P::Node& n) { return has_field_ref(n); });
   if (any_field) {
     resolved_nodes = proto.nodes();
+    carry_parsed(proto.nodes(), resolved_nodes);
     FieldScope scope;
     for (const auto& in : proto.inputs())
       scope[in.name()] = input_field_value(in);
@@ -2850,7 +3037,9 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
   for (const auto& df : proto.functions()) {
     UserFunction uf;
     for (const auto& param : df.parameters()) uf.params.push_back(param.name());
-    uf.body = convert_expression(df.body());
+    const et::Node* body = parsed_of(&df);
+    uf.body = body ? convert_expression(*body)
+                   : make_literal(ScalarVal::from_double(0.0));
     exec->user_functions[df.name()] = std::move(uf);
   }
 
@@ -2915,9 +3104,10 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
 // FORMAT_VERSION is checked against the same line by that repository's tests.
 //
 // The rule omle.proto states. A model of this MAJOR is read when it declares
-// this build's MINOR or an older one back to the oldest whose field numbers
-// the format keeps (0.6, which renumbered fields; omle's
-// OLDEST_FORMAT_VERSION), an older MINOR with the meaning it gave. A newer
+// this build's MINOR or an older one back to the oldest the format reads
+// (0.8, which stores expressions as text: an older document's expressions are
+// trees, in the same fields; omle's OLDEST_FORMAT_VERSION), an older
+// MINOR with the meaning it gave. A newer
 // MINOR may use fields this build cannot see: a warning unless verification
 // cases settle the question. An older MINOR than that, or another MAJOR, is
 // refused before it is used, since decoding it against these field numbers
@@ -2925,7 +3115,7 @@ LoadedModel build_from_proto(const P::OMLEModel& proto) {
 constexpr int kFormatMajor = OMLE_FORMAT_VERSION_MAJOR;
 constexpr int kFormatMinor = OMLE_FORMAT_VERSION_MINOR;
 constexpr int kOldestFormatMajor = 0;
-constexpr int kOldestFormatMinor = 6;
+constexpr int kOldestFormatMinor = 8;
 static_assert(kOldestFormatMajor == kFormatMajor &&
                   kOldestFormatMinor <= kFormatMinor,
               "the oldest readable format is of this MAJOR and not newer");
@@ -2977,6 +3167,50 @@ static FormatStatus format_status(const P::OMLEModel& proto,
   return n[1] <= kFormatMinor ? FormatStatus::Supported : FormatStatus::Newer;
 }
 
+// Format 0.8 stores expressions as text (Attribute.expr, DefineFunction.body):
+// each is parsed into a tree, kept in parsed by the object it belongs to. A
+// text that does not parse refuses the model (validation rule 12.12).
+void parse_expression_texts(P::OMLEModel& proto, ParsedExpressions& parsed) {
+  et::FunctionScope scope;
+  scope.namespaces.clear();
+  for (const auto& imp : proto.function_imports())
+    scope.namespaces.push_back(imp.namespace_());
+  if (scope.namespaces.empty()) scope.namespaces.push_back("omle.functions");
+  for (const auto& fn : proto.functions()) scope.local.insert(fn.name());
+  auto parse = [&](const std::string& text, const std::string& where) {
+    try {
+      return et::parse(text, scope);
+    } catch (const et::SyntaxError& e) {
+      throw std::runtime_error("omle: " + where + ": " + e.what() +
+                               " (rule 12.12)");
+    }
+  };
+  std::function<void(const google::protobuf::RepeatedPtrField<P::Node>&)>
+      nodes = [&](const google::protobuf::RepeatedPtrField<P::Node>& ns) {
+        for (const auto& node : ns) {
+          for (const auto& a : node.attributes())
+            if (a.value_case() == P::Attribute::kExpr)
+              parsed[&a] =
+                  parse(a.expr(), "node '" + node.name() + "' attribute '" +
+                                      a.name() + "'");
+          if (node.has_composite()) nodes(node.composite().nodes());
+        }
+      };
+  nodes(proto.nodes());
+  for (const auto& fn : proto.functions())
+    if (!fn.body().empty())
+      parsed[&fn] = parse(fn.body(), "function '" + fn.name() + "' body");
+}
+
+// Makes parsed the load's trees (g_parsed) while in scope.
+struct ParsedScope {
+  ParsedExpressions* previous;
+  explicit ParsedScope(ParsedExpressions* p) : previous(g_parsed) {
+    g_parsed = p;
+  }
+  ~ParsedScope() { g_parsed = previous; }
+};
+
 }  // anonymous namespace
 
 LoadedModel build_graph_executor(const void* data, std::size_t size,
@@ -2984,6 +3218,9 @@ LoadedModel build_graph_executor(const void* data, std::size_t size,
   P::OMLEModel proto;
   if (!proto.ParseFromArray(data, static_cast<int>(size)))
     throw std::runtime_error("omle: failed to parse protobuf model");
+  ParsedExpressions parsed;
+  parse_expression_texts(proto, parsed);
+  const ParsedScope parsed_scope(&parsed);
 
   std::string declared_version;
   const FormatStatus fstatus = format_status(proto, &declared_version);
@@ -2994,8 +3231,9 @@ LoadedModel build_graph_executor(const void* data, std::size_t size,
     throw std::runtime_error(
         "omle: model declares schema version " + declared_version +
         " and this runtime reads " + supported_format_string() +
-        "; that version may number its fields differently. Re-export the "
-        "model with a current omle-convert");
+        "; that version may number or store its fields differently (before "
+        "0.8, expressions were trees). Re-export the model with a current "
+        "omle-convert");
   // A newer MINOR is consulted only if verification cannot settle the
   // question; see the decision below.
 

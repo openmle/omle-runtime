@@ -88,6 +88,22 @@ int literal_width(const std::string& function,
 // operands, the widest deciding; an integer column counts as FLOAT64.
 int expr_width(const Expr& expr, const ValueStore& vs);
 
+// Whether an expression gives dates ('D', days since 1970-01-01) or timestamps
+// ('T', milliseconds since the epoch), which are numbers: a reference by the
+// value's kind, a call by the type its function returns; 0 otherwise.
+char temporal_kind(const Expr& expr, const ValueStore& vs);
+
+// Row errors (the spec's README, Row Errors). Whether an expression can be in
+// error for some row: it calls error_if, or reads a value with row errors.
+bool expr_may_raise(const Expr& expr, const ValueStore& vs);
+// The rows it is in error for, and why: error_if where its condition holds,
+// and the errors of what it reads, where a function looks at them -- if at
+// the branch a row takes, coalesce at its arguments up to the first that is
+// not null, every other function at all of them. Empty when it cannot be.
+omle::rt::StatusOr<ValueStore::RowErrors> expr_row_errors(const Expr& expr,
+                                                          const ValueStore& vs,
+                                                          int n_rows);
+
 omle::rt::StatusOr<StrCol> eval_string_expr(const Expr& expr,
                                             const ValueStore& vs, int n_rows);
 

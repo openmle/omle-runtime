@@ -133,10 +133,20 @@ class TreeEnsembleNode final : public GraphNode {
                          const ValueStore* vs = nullptr) const = 0;
     // Wire up an optional thread pool for intra-call tree parallelism.
     virtual void set_pool(ThreadPool* /*pool*/) {}
+    // The leaf output (omle.ml 0.5): for each row and tree, the number of
+    // the leaf the row reaches, the leaves numbered from 0 in preorder.
+    // out is [n_rows, n_trees]. False for a tree with complex predicates.
+    virtual bool leaves(const void* features, int n_features_stride, int n_rows,
+                        double* out) const = 0;
+    virtual int n_trees() const noexcept = 0;
     virtual ~Impl() = default;
   };
 
   explicit TreeEnsembleNode(std::unique_ptr<Impl> impl);
+
+  // The leaf output's name, when the node gives it (omle.ml 0.5); it is one
+  // of out_names, which the prediction outputs are read from without it.
+  std::string leaf_output;
   ~TreeEnsembleNode();
   omle::rt::Status execute(ValueStore& vs, int n_rows) const override;
   void set_thread_pool(ThreadPool* pool) override { impl_->set_pool(pool); }

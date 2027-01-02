@@ -218,6 +218,9 @@ set(OMLE_RUNTIME_SOURCES
   src/thread_pool.cpp
   src/model_schema.cpp
   src/expression_eval.cpp
+  src/expression_text.cpp
+  src/regex_dialect.cpp
+  src/datetime_fns.cpp
   src/operator_registry.cpp
   src/runtime.cpp
   src/c_api.cpp

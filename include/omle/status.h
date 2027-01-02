@@ -32,6 +32,9 @@ enum class ErrorCode : uint8_t {
   OutputNotFound = 12,
   UnknownOperator = 13,
   InvalidArgument = 14,
+  // A row's input is one the model refuses (the spec's row errors): an
+  // encoder's on_unknown / on_missing "error", or error_if.
+  RowError = 15,
 };
 
 // -----------------------------------------------------------------------

@@ -1253,7 +1253,7 @@ static std::string fmt_version(int major, int minor, int patch) {
   return std::to_string(major) + "." + std::to_string(minor) + "." +
          std::to_string(patch);
 }
-static constexpr int kOldestMinor = 6;  // graph_loader.cpp's kOldestFormatMinor
+static constexpr int kOldestMinor = 8;  // graph_loader.cpp's kOldestFormatMinor
 static const std::string kCurrent = OMLE_FORMAT_VERSION;
 static const std::string kCurrentLaterPatch =
     fmt_version(OMLE_FORMAT_VERSION_MAJOR, OMLE_FORMAT_VERSION_MINOR, 7);
@@ -1869,13 +1869,6 @@ void field_input(P::Node* node, const std::string& value,
   ref->set_field(field);
 }
 
-P::Expression field_ref(const std::string& value, const std::string& field) {
-  P::Expression e;
-  e.mutable_ref()->set_value(value);
-  e.mutable_ref()->set_field(field);
-  return e;
-}
-
 std::unordered_map<std::string, Tensor> abc_inputs() {
   return {{"a", Tensor::from_doubles(2, 1, {1.0, 2.0})},
           {"b", Tensor::from_doubles(2, 1, {10.0, 20.0})},
@@ -1895,10 +1888,7 @@ TEST(FieldReference, DeriveReadsNamedColumnsOfAMatrix) {
   derive->add_outputs()->set_name("d");
   auto* expr = derive->add_attributes();
   expr->set_name("expr");
-  auto* apply = expr->mutable_expr()->mutable_apply();
-  apply->set_function("sub");
-  *apply->add_arguments() = field_ref("m", "c_i");
-  *apply->add_arguments() = field_ref("m", "b_i");
+  expr->set_expr("m.c_i - m.b_i");
 
   auto m = load_proto(proto);
   ASSERT_TRUE(m.ok()) << m.status().message();

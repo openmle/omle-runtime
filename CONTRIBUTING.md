@@ -17,10 +17,12 @@ registry, and the semantics of each operator. A change to what an operator
 
 | Repository | Owns |
 |---|---|
-| [omle](https://github.com/openmle/omle) | Format, registries, validation |
-| [omle-convert](https://github.com/openmle/omle-convert) | Converters that produce `.omle` files |
-| [omle-server](https://github.com/openmle/omle-server) | Inference server built on this runtime |
-| [omle.js](https://github.com/openmle/omle.js) | TypeScript engine — the other implementation of these semantics |
+| [omle](https://github.com/openmle/omle) | Format, registries, validation, Python SDK |
+| [omle-convert](https://github.com/openmle/omle-convert) | Converters from trained models to `.omle` |
+| [omle-spark](https://github.com/openmle/omle-spark) | Spark ML transformer built on this runtime's Java bindings |
+| [omle-server](https://github.com/openmle/omle-server) | REST and gRPC inference server built on this runtime |
+| [omle-viewer](https://github.com/openmle/omle-viewer) | Interactive DAG viewer, and [omle.js](https://github.com/openmle/omle-viewer/tree/main/omle.js), its TypeScript engine — the other implementation of these semantics |
+| [omle-models](https://github.com/openmle/omle-models) | Example models in the OMLE format, the notebooks that export them, and links to open each in the viewer |
 
 ## Getting started
 
@@ -115,7 +117,7 @@ source root stripped, matching the style guide — `include/omle/tensor.h` is
    optional must be handled when absent; `StandardScaler` skipping centering
    when `mean` is missing is the pattern.
 3. Add a GoogleTest case in `tests/`.
-4. The same operator in [omle.js](https://github.com/openmle/omle.js)
+4. The same operator in [omle.js](https://github.com/openmle/omle-viewer/tree/main/omle.js)
    should agree numerically. Note in your PR if it needs a matching change.
 
 ## Pre-commit hooks (optional)

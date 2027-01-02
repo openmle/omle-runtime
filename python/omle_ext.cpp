@@ -35,7 +35,13 @@ using F64Array = py::array_t<double, py::array::c_style | py::array::forcecast>;
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+// A row error (the omle spec's row errors), raised as omle_runtime.RowError.
+struct RowErrorExc : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 static inline void check(int rc) {
+  if (rc == OMLE_ERR_ROW_ERROR) throw RowErrorExc(omle_last_error());
   if (rc != OMLE_OK) throw std::runtime_error(omle_last_error());
 }
 
@@ -157,6 +163,7 @@ static int n_rows_from_col_data(const py::list& col_data_py) {
 // ---------------------------------------------------------------------------
 
 PYBIND11_MODULE(omle_ext, m) {
+  py::register_exception<RowErrorExc>(m, "RowError", PyExc_RuntimeError);
   m.doc() = "OMLE pybind11 extension";
 
   // ------------------------------------------------------------------
@@ -397,6 +404,54 @@ PYBIND11_MODULE(omle_ext, m) {
             n_filter > 0 ? fptrs.data() : nullptr, &n_out, &out_names,
             &out_tens));
         return collect_outputs(n_out, out_names, out_tens);
+      },
+      py::arg("model_ptr"), py::arg("col_names"), py::arg("col_data"),
+      py::arg("filter_names"));
+
+  // model_predict_columns with row errors reported, not raised: (outputs,
+  // [(row, output, node, reason)]), an output in error null for its row.
+  m.def(
+      "model_predict_columns_rows",
+      [](uintptr_t model_ptr, py::list col_names_py, py::list col_data_py,
+         py::list filter_names_py) -> py::tuple {
+        int n_cols = (int)col_names_py.size();
+        std::vector<std::string> cstrs(n_cols);
+        std::vector<const char*> cnames(n_cols);
+        for (int c = 0; c < n_cols; ++c) {
+          cstrs[c] = col_names_py[c].cast<std::string>();
+          cnames[c] = cstrs[c].c_str();
+        }
+        std::vector<int> col_types;
+        std::vector<const void*> col_data;
+        std::vector<std::vector<const char*>> str_bufs;
+        std::vector<F32Array> f32_arrs;
+        std::vector<F64Array> f64_arrs;
+        build_col_arrays(col_data_py, col_types, col_data, str_bufs, f32_arrs,
+                         f64_arrs);
+        int n_rows = n_rows_from_col_data(col_data_py);
+        int n_filter = (int)filter_names_py.size();
+        std::vector<std::string> fstrs(n_filter);
+        std::vector<const char*> fptrs(n_filter);
+        for (int i = 0; i < n_filter; ++i) {
+          fstrs[i] = filter_names_py[i].cast<std::string>();
+          fptrs[i] = fstrs[i].c_str();
+        }
+        int n_out = 0, n_err = 0;
+        char** out_names = nullptr;
+        omle_tensor_t** out_tens = nullptr;
+        omle_row_error_t* errs = nullptr;
+        check(omle_model_predict_columns_rows(
+            reinterpret_cast<const omle_model_t*>(model_ptr), n_rows, n_cols,
+            cnames.data(), col_types.data(), col_data.data(), n_filter,
+            n_filter > 0 ? fptrs.data() : nullptr, &n_out, &out_names,
+            &out_tens, &n_err, &errs));
+        py::list errors;
+        for (int k = 0; k < n_err; ++k)
+          errors.append(py::make_tuple(errs[k].row, errs[k].output,
+                                       errs[k].node, errs[k].reason));
+        omle_free_row_errors(errs, n_err);
+        return py::make_tuple(collect_outputs(n_out, out_names, out_tens),
+                              errors);
       },
       py::arg("model_ptr"), py::arg("col_names"), py::arg("col_data"),
       py::arg("filter_names"));

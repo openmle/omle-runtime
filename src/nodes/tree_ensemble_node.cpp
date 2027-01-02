@@ -1816,6 +1816,47 @@ struct TreeEnsembleImplT final : TreeEnsembleNode::Impl {
     T* output = static_cast<T*>(output_raw);
     predict_impl(model, features, n_rows, output, vs, n_features_stride, pool_);
   }
+
+  int n_trees() const noexcept override {
+    return static_cast<int>(model.trees.size());
+  }
+
+  bool leaves(const void* features_raw, int stride, int n_rows,
+              double* out) const override {
+    const T* features = static_cast<const T*>(features_raw);
+    const int nt = static_cast<int>(model.trees.size());
+    for (int t = 0; t < nt; ++t) {
+      const FlatTree<T>& tree = model.trees[t];
+      if (!tree.complex_preds.empty()) return false;
+      // The leaves' numbers: preorder from the root, child 0 before child 1.
+      const int n = static_cast<int>(tree.feature.size());
+      std::vector<int> number(n, -1);
+      std::vector<int> stack{0};
+      int next = 0;
+      while (!stack.empty()) {
+        const int node = stack.back();
+        stack.pop_back();
+        if (node < 0 || node >= n || number[node] >= 0) continue;
+        if (tree.feature[node] < 0) {
+          number[node] = next++;
+          continue;
+        }
+        stack.push_back(tree.right_child[node]);
+        stack.push_back(tree.left_child[node]);
+      }
+      // The walk the prediction takes: the split rules, a missing value by
+      // default_child.
+      for (int r = 0; r < n_rows; ++r) {
+        const int leaf = traverse_one_generic(
+            tree, features + static_cast<size_t>(r) * stride);
+        out[static_cast<size_t>(r) * nt + t] =
+            leaf >= 0 && leaf < n && number[leaf] >= 0
+                ? number[leaf]
+                : std::numeric_limits<double>::quiet_NaN();
+      }
+    }
+    return true;
+  }
 };
 
 // Explicit instantiations — linker finds these; no other TU instantiates them.
@@ -1902,6 +1943,10 @@ TreeEnsembleNode::TreeEnsembleNode(std::unique_ptr<Impl> impl)
 TreeEnsembleNode::~TreeEnsembleNode() = default;
 
 omle::rt::Status TreeEnsembleNode::execute(ValueStore& vs, int n_rows) const {
+  // The prediction outputs, the leaf output aside.
+  std::vector<std::string> out_names;
+  for (const auto& o : this->out_names)
+    if (o != leaf_output) out_names.push_back(o);
   const omle::rt::DataType dt = impl_->dtype();
   const SlotsRef features_ref(vs, in_names, n_rows, dt);
   const bool f64 = (dt == omle::rt::DataType::Float64);
@@ -1920,6 +1965,21 @@ omle::rt::Status TreeEnsembleNode::execute(ValueStore& vs, int n_rows) const {
       (f64 && round_features_f32_) ? rounded : features_ref.get();
   const int nf = features.n_cols;
   const int no = impl_->n_outputs();
+  if (!leaf_output.empty()) {
+    const int nt = impl_->n_trees();
+    Tensor leaves = Tensor::dense(omle::rt::DataType::Float64, n_rows, nt);
+    bool ok = true;
+    with_width(f64, [&](auto tag) {
+      using T = decltype(tag);
+      ok = impl_->leaves(static_cast<const void*>(data_w<T>(features)), nf,
+                         n_rows, leaves.f64_ptr());
+    });
+    if (!ok)
+      return {omle::rt::ErrorCode::InvalidArgument,
+              "omle.ml: the leaf output of a tree with complex predicates is "
+              "not supported"};
+    vs.put(leaf_output, std::move(leaves));
+  }
   omle::rt::Tensor scores = omle::rt::Tensor::dense(dt, n_rows, no);
   with_width(f64, [&](auto tag) {
     using T = decltype(tag);

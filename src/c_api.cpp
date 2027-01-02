@@ -46,6 +46,8 @@ static omle_status_t translate_status(const omle::rt::Status& s) noexcept {
       return OMLE_ERR_UNKNOWN_OPERATOR;
     case omle::rt::ErrorCode::InvalidArgument:
       return OMLE_ERR_INVALID_ARGUMENT;
+    case omle::rt::ErrorCode::RowError:
+      return OMLE_ERR_ROW_ERROR;
     default:
       return OMLE_ERR_UNKNOWN;
   }
@@ -261,14 +263,17 @@ extern "C" omle_task_type_t omle_model_task_type(
 // Stateless prediction
 // ---------------------------------------------------------------------------
 
-extern "C" omle_status_t omle_model_predict(
-    const omle_model_t* model, int n_inputs, const char* const* input_names,
-    omle_tensor_t* const* input_tensors, int n_req_outputs,
-    const char* const* req_output_names, int* n_out, char*** out_names,
-    omle_tensor_t*** out_tensors) {
-  if (!model || !n_out || !out_names || !out_tensors)
-    return set_error(OMLE_ERR_INVALID_ARGUMENT, "null argument");
+static char* c_string(const std::string& s) {
+  char* out = new char[s.size() + 1];
+  std::memcpy(out, s.c_str(), s.size() + 1);
+  return out;
+}
 
+// Named input tensors as the map Model::predict reads (dense numeric ones as
+// views, not copies).
+static std::unordered_map<std::string, omle::rt::Tensor> named_inputs(
+    int n_inputs, const char* const* input_names,
+    omle_tensor_t* const* input_tensors) {
   std::unordered_map<std::string, omle::rt::Tensor> inputs_map;
   inputs_map.reserve(n_inputs);
   for (int i = 0; i < n_inputs; ++i) {
@@ -280,33 +285,86 @@ extern "C" omle_status_t omle_model_predict(
     else
       inputs_map.emplace(input_names[i], t);
   }
+  return inputs_map;
+}
 
+// Results into the arrays the caller frees with omle_free_strings /
+// omle_free_tensors.
+static void pack_outputs(std::unordered_map<std::string, omle::rt::Tensor>& result,
+                         int* n_out, char*** out_names,
+                         omle_tensor_t*** out_tensors) {
+  const int count = static_cast<int>(result.size());
+  *n_out = count;
+  char** names_arr = new char*[count];
+  omle_tensor_t** tensors_arr = new omle_tensor_t*[count];
+  int idx = 0;
+  for (auto& [name, tensor] : result) {
+    names_arr[idx] = c_string(name);
+    tensors_arr[idx] = new omle_tensor_t;
+    tensors_arr[idx]->tensor = std::move(tensor);
+    ++idx;
+  }
+  *out_names = names_arr;
+  *out_tensors = tensors_arr;
+}
+
+// Row errors into the array the caller frees with omle_free_row_errors.
+static void pack_row_errors(const std::vector<omle::rt::Model::RowError>& errors,
+                            int* n_row_errors, omle_row_error_t** row_errors) {
+  *n_row_errors = 0;
+  *row_errors = nullptr;
+  if (errors.empty()) return;
+  auto* arr = new omle_row_error_t[errors.size()];
+  for (size_t k = 0; k < errors.size(); ++k)
+    arr[k] = {errors[k].row, c_string(errors[k].output),
+              c_string(errors[k].node), c_string(errors[k].reason)};
+  *n_row_errors = static_cast<int>(errors.size());
+  *row_errors = arr;
+}
+
+extern "C" omle_status_t omle_model_predict(
+    const omle_model_t* model, int n_inputs, const char* const* input_names,
+    omle_tensor_t* const* input_tensors, int n_req_outputs,
+    const char* const* req_output_names, int* n_out, char*** out_names,
+    omle_tensor_t*** out_tensors) {
+  if (!model || !n_out || !out_names || !out_tensors)
+    return set_error(OMLE_ERR_INVALID_ARGUMENT, "null argument");
+
+  auto inputs_map = named_inputs(n_inputs, input_names, input_tensors);
   std::vector<std::string> req;
   req.reserve(n_req_outputs);
   for (int i = 0; i < n_req_outputs; ++i) req.emplace_back(req_output_names[i]);
 
   auto result = model->model->predict(inputs_map, req);
   if (!result.ok()) return translate_status(result.status());
-
-  const int count = static_cast<int>(result->size());
-  *n_out = count;
-
-  char** names_arr = new char*[count];
-  omle_tensor_t** tensors_arr = new omle_tensor_t*[count];
-
-  int idx = 0;
-  for (auto& [name, tensor] : *result) {
-    names_arr[idx] = new char[name.size() + 1];
-    std::memcpy(names_arr[idx], name.c_str(), name.size() + 1);
-
-    tensors_arr[idx] = new omle_tensor_t;
-    tensors_arr[idx]->tensor = std::move(tensor);
-    ++idx;
-  }
-
-  *out_names = names_arr;
-  *out_tensors = tensors_arr;
+  pack_outputs(*result, n_out, out_names, out_tensors);
   return OMLE_OK;
+}
+
+extern "C" omle_status_t omle_model_predict_rows(
+    const omle_model_t* model, int n_inputs, const char* const* input_names,
+    omle_tensor_t* const* input_tensors, int n_req_outputs,
+    const char* const* req_output_names, int* n_out, char*** out_names,
+    omle_tensor_t*** out_tensors, int* n_row_errors,
+    omle_row_error_t** row_errors) {
+  if (!model || !n_out || !out_names || !out_tensors || !n_row_errors ||
+      !row_errors)
+    return set_error(OMLE_ERR_INVALID_ARGUMENT, "null argument");
+  try {
+    auto inputs_map = named_inputs(n_inputs, input_names, input_tensors);
+    std::vector<std::string> req;
+    req.reserve(n_req_outputs);
+    for (int i = 0; i < n_req_outputs; ++i)
+      req.emplace_back(req_output_names[i]);
+    std::vector<omle::rt::Model::RowError> errors;
+    auto result = model->model->predict_rows(inputs_map, errors, req);
+    if (!result.ok()) return translate_status(result.status());
+    pack_outputs(*result, n_out, out_names, out_tensors);
+    pack_row_errors(errors, n_row_errors, row_errors);
+    return OMLE_OK;
+  } catch (...) {
+    return translate_exception();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -880,6 +938,46 @@ extern "C" omle_status_t omle_model_predict_columns(
   } catch (...) {
     return translate_exception();
   }
+}
+
+extern "C" omle_status_t omle_model_predict_columns_rows(
+    const omle_model_t* model, int n_rows, int n_cols,
+    const char* const* col_names, const int* col_types,
+    const void* const* col_data, int n_filter, const char* const* filter_names,
+    int* n_out, char*** out_names, omle_tensor_t*** out_tensors,
+    int* n_row_errors, omle_row_error_t** row_errors) {
+  if (!model || !n_out || !out_names || !out_tensors || !n_row_errors ||
+      !row_errors)
+    return set_error(OMLE_ERR_INVALID_ARGUMENT, "null argument");
+  *n_row_errors = 0;
+  *row_errors = nullptr;
+  try {
+    auto inputs =
+        build_columns_map(n_rows, n_cols, col_names, col_types, col_data);
+    std::vector<std::string> req;
+    req.reserve(n_filter);
+    for (int i = 0; i < n_filter; ++i) req.emplace_back(filter_names[i]);
+
+    std::vector<omle::rt::Model::RowError> errors;
+    auto result = model->model->predict_rows(inputs, errors, req);
+    if (!result.ok()) return translate_status(result.status());
+
+    pack_outputs(*result, n_out, out_names, out_tensors);
+    pack_row_errors(errors, n_row_errors, row_errors);
+    return OMLE_OK;
+  } catch (...) {
+    return translate_exception();
+  }
+}
+
+extern "C" void omle_free_row_errors(omle_row_error_t* row_errors, int n) {
+  if (!row_errors) return;
+  for (int k = 0; k < n; ++k) {
+    delete[] row_errors[k].output;
+    delete[] row_errors[k].node;
+    delete[] row_errors[k].reason;
+  }
+  delete[] row_errors;
 }
 
 static void bind_columns_impl(omle_session_s* session, int n_rows, int n_cols,

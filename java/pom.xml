@@ -14,8 +14,8 @@
   <version>${revision}</version>
   <packaging>jar</packaging>
 
-  <name>OMLE Runtime Java Bindings</name>
-  <description>JNA bindings over the omle C API</description>
+  <name>OMLE Runtime</name>
+  <description>A fast classical ML inference runtime for OMLE (Open Machine Learning Exchange) models</description>
   <url>https://github.com/openmle/omle-runtime</url>
 
   <!-- url, licenses, developers and scm are not optional: Maven Central

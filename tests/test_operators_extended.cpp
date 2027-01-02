@@ -1775,3 +1775,87 @@ TEST_F(OpTest, MapValues_IntegerOutputDtypeGivesIntegers) {
   EXPECT_EQ(vs.get("y").get(0, 0), 7.0);
   EXPECT_EQ(vs.get("y").get(1, 0), 3.0);
 }
+
+TEST_F(OpTest, CharNGramAsScikitLearn) {
+  // analyzer="char" and "char_wb", the tokens scikit-learn's build_analyzer()
+  // gives. omle.js's tests/unit/engine/format.test.ts has the same cases.
+  auto run = [&](const std::string& text, int n_min, int n_max, bool words) {
+    auto vs = make_vs();
+    vs.put("x", Tstr(1, 1, {text}));
+    exec_n(vs, 1, "omle.text", "CharNGram", {"x"}, {"y"},
+           {{"n_min", ai(n_min)},
+            {"n_max", ai(n_max)},
+            {"within_words", abool(words)}});
+    std::vector<std::string> toks;
+    for (int c = 0; c < vs.get("y").n_cols; ++c)
+      if (!vs.get("y").str_at(0, c).empty())
+        toks.push_back(vs.get("y").str_at(0, c));
+    return toks;
+  };
+  using V = std::vector<std::string>;
+  EXPECT_EQ(run("ab  c\td", 1, 2, false),
+            (V{"a", "b", " ", "c", "\t", "d", "ab", "b ", " c", "c\t", "\td"}));
+  EXPECT_EQ(run("ab  c\xe3\x80\x80x", 2, 4, true),  // U+3000 is whitespace
+            (V{" a", "ab", "b ", " ab", "ab ", " ab ", " c", "c ", " c ", " x",
+               "x ", " x "}));
+  EXPECT_EQ(run(" hi  ", 1, 1, true), (V{" ", "h", "i", " "}));
+  EXPECT_EQ(run("ab", 3, 5, false), (V{}));
+}
+
+TEST_F(OpTest, StripAccentsAsScikitLearn) {
+  // strip_accents_unicode and strip_accents_ascii's outputs. omle.js's
+  // tests/unit/engine/format.test.ts has the same cases.
+  auto run = [&](const std::string& text, const char* mode) {
+    auto vs = make_vs();
+    vs.put("x", Tstr(1, 1, {text}));
+    exec_n(vs, 1, "omle.text", "StripAccents", {"x"}, {"y"},
+           {{"mode", astr(mode)}});
+    return vs.get("y").str_at(0, 0);
+  };
+  EXPECT_EQ(run("\xef\xac\x81 na\xc3\xafve Stra\xc3\x9f"
+                "e",
+                "unicode"),
+            "fi naive Stra\xc3\x9f"
+            "e");
+  EXPECT_EQ(run("\xef\xac\x81 na\xc3\xafve Stra\xc3\x9f"
+                "e",
+                "ascii"),
+            "fi naive Strae");
+  EXPECT_EQ(run("\xe6\x97\xa5\xe6\x9c\xac \xce\xa9 \xe2\x91\xa0", "unicode"),
+            "\xe6\x97\xa5\xe6\x9c\xac \xce\xa9 1");  // 日本 Ω ①
+  EXPECT_EQ(run("\xe6\x97\xa5\xe6\x9c\xac \xce\xa9 \xe2\x91\xa0", "ascii"),
+            "  1");
+  EXPECT_EQ(run("cafe\xcc\x81", "unicode"), "cafe");  // decomposed é
+  // 한국: Hangul syllables decompose to jamo, which stay (no combining class)
+  EXPECT_EQ(run("\xed\x95\x9c\xea\xb5\xad", "unicode"),
+            "\xe1\x84\x92\xe1\x85\xa1\xe1\x86\xab\xe1\x84\x80\xe1\x85\xae\xe1"
+            "\x86\xa8");
+  EXPECT_EQ(run("\xed\x95\x9c\xea\xb5\xad", "ascii"), "");
+  EXPECT_EQ(run("\xc7\x84 \xc2\xbd \xef\xac\x83", "ascii"),
+            "DZ 12 ffi");  // Ǆ ½ ﬃ
+}
+
+TEST_F(OpTest, RegexTokenizerGroupAsScikitLearn) {
+  // A token_pattern's one capturing group is the token. omle.js's
+  // format.test.ts has the same cases.
+  auto run = [&](const std::string& text, const char* pattern) {
+    auto vs = make_vs();
+    vs.put("x", Tstr(1, 1, {text}));
+    exec_n(
+        vs, 1, "omle.text", "RegexTokenizer", {"x"}, {"y"},
+        {{"pattern", astr(pattern)}, {"gaps", abool(false)}, {"group", ai(1)}});
+    std::vector<std::string> toks;
+    const auto& y = vs.get("y");
+    for (int j = 0; j < y.n_cols; ++j)
+      if (!y.str_at(0, j).empty()) toks.push_back(y.str_at(0, j));
+    return toks;
+  };
+  EXPECT_EQ(run("a@ b@c d", "(\\w+)@"), (std::vector<std::string>{"a", "b"}));
+  // around the whole word run: \w is Unicode, as on the word-run path
+  EXPECT_EQ(run("\xc3\x9c"
+                "ber caf\xc3\xa9 x",
+                "(?u)\\b(\\w\\w+)\\b"),
+            (std::vector<std::string>{"\xc3\xbc"
+                                      "ber",
+                                      "caf\xc3\xa9"}));
+}
