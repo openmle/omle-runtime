@@ -324,3 +324,106 @@ TYPED_TEST(TreeEnsembleTest, ForestLargerThanCacheTakesRowsInLargeBlocks) {
     ASSERT_NEAR(out[i], want, T(1e-4)) << "row " << i;
   }
 }
+
+TYPED_TEST(TreeEnsembleTest, BatchKernelsMatchAPlainWalkAtEveryBatchSize) {
+  // The block kernels take rows in groups of 32, 16 and 8 and the rest one at
+  // a time. Every batch size up to 70 covers each mix of those; the trees are
+  // uneven (a row may reach its leaf levels before its neighbours), include a
+  // bare leaf, and values land exactly on thresholds, where < and <= differ.
+  // Leaf values are multiples of 1/8, so their sums are exact in any order.
+  using T = TypeParam;
+  constexpr int kMaxRows = 70;
+  for (const int n_feat : {3, 800}) {  // 800: blocks are capped by row width
+    for (const bool le : {false, true}) {
+      unsigned seed = 7;
+      auto rnd = [&](int n) {
+        seed = seed * 1103515245u + 12345u;
+        return static_cast<int>((seed >> 16) % static_cast<unsigned>(n));
+      };
+      const SplitOp op = le ? SplitOp::LessOrEqual : SplitOp::LessThan;
+      std::vector<FlatTree<T>> trees;
+      for (int t = 0; t < 21; ++t) {
+        FlatTree<T> tr;
+        auto add_node = [&] {
+          tr.feature.push_back(-1);
+          tr.threshold.push_back(T(0));
+          tr.split_op.push_back(op);
+          tr.left_child.push_back(-1);
+          tr.right_child.push_back(-1);
+          tr.default_child.push_back(-1);
+          tr.leaf_value.push_back(static_cast<T>(rnd(2000) - 1000) / T(8));
+          tr.cat_offset.push_back(0);
+          tr.cat_count.push_back(0);
+          return tr.n_nodes++;
+        };
+        tr.leaf_width = 1;
+        add_node();
+        for (int s = 0; s < t; ++s) {  // tree 0 stays a bare leaf
+          int at = rnd(tr.n_nodes);
+          while (tr.feature[at] >= 0) at = (at + 1) % tr.n_nodes;
+          const int l = add_node();
+          const int r = add_node();
+          tr.feature[at] = rnd(n_feat);
+          tr.threshold[at] = static_cast<T>(rnd(5));
+          tr.left_child[at] = l;
+          tr.right_child[at] = r;
+          tr.default_child[at] = r;
+        }
+        tr.all_less_than = !le || t == 0;
+        tr.all_less_equal = le || t == 0;
+        tr.default_right = true;
+        trees.push_back(tr);
+      }
+
+      std::vector<T> x(static_cast<std::size_t>(kMaxRows) * n_feat);
+      for (T& v : x) v = static_cast<T>(rnd(5));
+
+      // Vector leaves (a random forest classifier): all outputs at each leaf.
+      std::vector<FlatTree<T>> vector_trees = trees;
+      for (FlatTree<T>& tr : vector_trees) {
+        tr.leaf_width = 3;
+        for (int n = 0; n < tr.n_nodes; ++n) {
+          tr.leaf_vector_index.push_back(3 * n);
+          for (int c = 0; c < 3; ++c)
+            tr.leaf_vector.push_back(tr.leaf_value[n] + static_cast<T>(c));
+        }
+      }
+
+      for (const int kind : {0, 1, 2}) {  // one output, grouped, vector leaves
+        const bool vector_leaf = kind == 2;
+        const int n_out = kind == 0 ? 1 : 3;
+        auto m =
+            this->make_model(vector_leaf ? vector_trees : trees, n_feat, n_out);
+        if (kind == 1)
+          for (int t = 0; t < m.n_trees; ++t) m.tree_group.push_back(t % n_out);
+        std::vector<T> want(static_cast<std::size_t>(kMaxRows) * n_out, T(0));
+        for (int i = 0; i < kMaxRows; ++i)
+          for (int t = 0; t < m.n_trees; ++t) {
+            const FlatTree<T>& tr = trees[t];
+            int n = 0;
+            while (tr.feature[n] >= 0) {
+              const T v =
+                  x[static_cast<std::size_t>(i) * n_feat + tr.feature[n]];
+              const bool left = le ? v <= tr.threshold[n] : v < tr.threshold[n];
+              n = left ? tr.left_child[n] : tr.right_child[n];
+            }
+            T* dst = &want[static_cast<std::size_t>(i) * n_out];
+            if (vector_leaf)
+              for (int c = 0; c < n_out; ++c)
+                dst[c] += tr.leaf_value[n] + static_cast<T>(c);
+            else
+              dst[t % n_out] += tr.leaf_value[n];
+          }
+        auto exec = this->make_executor(m);
+        for (int n = 1; n <= kMaxRows; ++n) {
+          std::vector<T> out(static_cast<std::size_t>(n) * n_out);
+          exec.predict(x.data(), n, out.data());
+          for (std::size_t i = 0; i < out.size(); ++i)
+            ASSERT_EQ(out[i], want[i])
+                << "n_feat " << n_feat << " le " << le << " kind " << kind
+                << " batch " << n << " value " << i;
+        }
+      }
+    }
+  }
+}

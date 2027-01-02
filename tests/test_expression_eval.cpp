@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 
 #include "expression_eval.h"
@@ -581,7 +583,12 @@ TEST(Functions, CastParsesDecimals) {
   };
   EXPECT_EQ(cast("1e400"), std::numeric_limits<double>::infinity());
   EXPECT_EQ(cast("-1e-400"), 0.0);
-  EXPECT_TRUE(std::signbit(cast("-1e-400")));
+  // The sign is read from the bits: these tests are built with -ffast-math,
+  // under which GCC takes std::signbit(x) to be x < 0, false for -0.
+  const double minus_zero = cast("-1e-400");
+  uint64_t bits = 0;
+  std::memcpy(&bits, &minus_zero, sizeof(bits));
+  EXPECT_EQ(bits, uint64_t{1} << 63);
   EXPECT_EQ(cast("1e-310"), 1e-310);
   EXPECT_EQ(cast("0.1"), 0.1);
   EXPECT_EQ(cast(" 5. "), 5.0);

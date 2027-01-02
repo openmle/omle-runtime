@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -107,7 +109,10 @@ static void build_aos_for_tree(FlatTree<T>& tree) {
   for (int i = 0; i < tree.n_nodes; ++i) {
     tree.aos_nodes[i] = {tree.feature[i],
                          (tree.feature[i] >= 0) ? tree.threshold[i] : T(0),
-                         tree.left_child[i], tree.right_child[i]};
+                         // A leaf is its own child, so a walk that steps past
+                         // it stays there.
+                         (tree.feature[i] >= 0) ? tree.left_child[i] : i,
+                         (tree.feature[i] >= 0) ? tree.right_child[i] : i};
   }
 }
 
@@ -513,29 +518,47 @@ template <typename T, bool UseLE>
   }
 }
 
+// The child of a split, without a jump. Which way a row goes is close to a coin
+// toss, so a jump per split costs more in mispredictions than the rest of the
+// walk. On x86 the child is picked by indexing {left, right} with the
+// comparison: GCC turns ?:, and masking too, back into a jump.
+template <typename T>
+inline int pick_child(const AoSNode<T>& nd, bool go_left) noexcept {
+#if defined(OMLE_AVX2)
+  using Node = AoSNode<T>;
+  static_assert(offsetof(Node, right) == offsetof(Node, left) + sizeof(int32_t),
+                "left and right are read as a pair");
+  const auto* child = reinterpret_cast<const int32_t*>(
+      reinterpret_cast<const char*>(&nd) + offsetof(Node, left));
+  return child[go_left ? 0 : 1];
+#else
+  return go_left ? nd.left : nd.right;
+#endif
+}
+
 // Eight rows walked through one tree together, each step branch-free: a row
-// already at its leaf stays there (its feature index is clamped to 0 for the
-// read and the select keeps its node). The eight dependent-load chains then
-// overlap instead of running one after another, and a deep, uneven tree (a
-// random forest's) costs a misprediction per loop exit rather than per node.
+// already at its leaf stays there, a leaf being its own child. The eight
+// dependent-load chains then overlap instead of running one after another, and
+// a deep, uneven tree (a random forest's) costs a misprediction per loop exit
+// rather than per node.
 template <typename T, bool UseLE, int N = 8>
 inline void traverse_aos_x8(const AoSNode<T>* OMLE_RESTRICT nodes,
                             const T* OMLE_RESTRICT rows, int n_feat,
-                            int* OMLE_RESTRICT out) noexcept {
-  int n[N] = {};
+                            int* OMLE_RESTRICT out, int root = 0) noexcept {
+  int n[N];
+  for (int k = 0; k < N; ++k) n[k] = root;
   for (;;) {
-    bool any = false;
+    int all_leaf = -1;
     for (int k = 0; k < N; ++k) {
       const AoSNode<T>& nd = nodes[n[k]];
-      const bool inner = nd.feature >= 0;
-      any |= inner;
-      const int f = inner ? nd.feature : 0;
-      const T v = rows[static_cast<std::size_t>(k) * n_feat + f];
+      const int is_leaf = nd.feature >> 31;  // all ones at a leaf, else 0
+      all_leaf &= is_leaf;
+      const T v = rows[static_cast<std::size_t>(k) * n_feat +
+                       static_cast<std::size_t>(nd.feature & ~is_leaf)];
       const bool go_left = UseLE ? (v <= nd.threshold) : (v < nd.threshold);
-      const int next = go_left ? nd.left : nd.right;
-      n[k] = inner ? next : n[k];
+      n[k] = pick_child(nd, go_left);
     }
-    if (!any) break;
+    if (all_leaf) break;
   }
   for (int k = 0; k < N; ++k) out[k] = n[k];
 }
@@ -550,17 +573,16 @@ inline void traverse_trees_x8(const AoSNode<T>* const* OMLE_RESTRICT trees,
                               int* OMLE_RESTRICT out) noexcept {
   int n[8] = {};
   for (;;) {
-    bool any = false;
+    int all_leaf = -1;
     for (int k = 0; k < 8; ++k) {
       const AoSNode<T>& nd = trees[k][n[k]];
-      const bool inner = nd.feature >= 0;
-      any |= inner;
-      const T v = row[inner ? nd.feature : 0];
+      const int is_leaf = nd.feature >> 31;  // all ones at a leaf, else 0
+      all_leaf &= is_leaf;
+      const T v = row[nd.feature & ~is_leaf];
       const bool go_left = UseLE ? (v <= nd.threshold) : (v < nd.threshold);
-      const int next = go_left ? nd.left : nd.right;
-      n[k] = inner ? next : n[k];
+      n[k] = pick_child(nd, go_left);
     }
-    if (!any) break;
+    if (all_leaf) break;
   }
   for (int k = 0; k < 8; ++k) out[k] = n[k];
 }
@@ -744,6 +766,101 @@ static void traverse_forest_n1(
     const typename TreeEnsembleModel<T>::FlatForestData& ff,
     const T* OMLE_RESTRICT features, T* OMLE_RESTRICT output) noexcept;
 
+// Fewest rows the flat block kernels are given at a time. Wide inputs would
+// otherwise get blocks of 4 or 8 rows from compute_block_size, too few to fill
+// the groups those kernels work in.
+#if defined(OMLE_AVX2)
+static constexpr int kFlatMinBlock = 32;
+#else
+static constexpr int kFlatMinBlock = 1;
+#endif
+
+#if defined(OMLE_AVX2)
+// 8 * W rows through one tree of the flat forest, leaf values to `leaf`.
+//
+// Branch-free: which way a row goes at a split is close to a coin toss, and
+// with a jump per split the mispredictions were about 80% of the time on
+// xgb/regression. W vectors are stepped together because a gather has a long
+// latency: one vector alone mostly waits for it, and is slower than scalar.
+//
+// An AoSNode<float> is 16 bytes and a gather scales by at most 8, so the
+// index is doubled.
+template <bool UseLE, int W>
+inline void walk_flat_avx2(const AoSNode<float>* OMLE_RESTRICT nodes, int root,
+                           const float* OMLE_RESTRICT rows, int n_features,
+                           float* OMLE_RESTRICT leaf) noexcept {
+  static_assert(sizeof(AoSNode<float>) == 16, "gathers assume 16-byte nodes");
+  const int* feat = &nodes->feature;
+  const float* thr = &nodes->threshold;
+  const int* left = &nodes->left;
+  const int* right = &nodes->right;
+  const __m256i zero = _mm256_setzero_si256();
+  const __m256i minus1 = _mm256_set1_epi32(-1);
+  const __m256i row_start = _mm256_mullo_epi32(
+      _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_set1_epi32(n_features));
+
+  __m256i cur[W];
+  for (int w = 0; w < W; ++w) cur[w] = _mm256_set1_epi32(root);
+  for (;;) {
+    __m256i any = zero;
+    for (int w = 0; w < W; ++w) {
+      const float* base = rows + static_cast<std::size_t>(8 * w) * n_features;
+      const __m256i at = _mm256_slli_epi32(cur[w], 1);
+      const __m256i f = _mm256_i32gather_epi32(feat, at, 8);
+      const __m256i inner = _mm256_cmpgt_epi32(f, minus1);
+      any = _mm256_or_si256(any, inner);
+      const __m256 t = _mm256_i32gather_ps(thr, at, 8);
+      // A row at its leaf reads feature 0 and keeps its node below.
+      const __m256i col =
+          _mm256_add_epi32(row_start, _mm256_max_epi32(f, zero));
+      const __m256 v = _mm256_i32gather_ps(base, col, 4);
+      const __m256 go_left = UseLE ? _mm256_cmp_ps(v, t, _CMP_LE_OS)
+                                   : _mm256_cmp_ps(v, t, _CMP_LT_OS);
+      const __m256i l = _mm256_i32gather_epi32(left, at, 8);
+      const __m256i r = _mm256_i32gather_epi32(right, at, 8);
+      const __m256i next =
+          _mm256_blendv_epi8(r, l, _mm256_castps_si256(go_left));
+      cur[w] = _mm256_blendv_epi8(cur[w], next, inner);
+    }
+    if (_mm256_testz_si256(any, any)) break;
+  }
+  for (int w = 0; w < W; ++w)
+    _mm256_storeu_ps(leaf + 8 * w,
+                     _mm256_i32gather_ps(thr, _mm256_slli_epi32(cur[w], 1), 8));
+}
+#endif  // OMLE_AVX2
+
+// Eight rows through one tree of the flat forest, leaf values to `leaf`. The
+// walk is a dependent-load chain, so the eight are stepped in lockstep to keep
+// eight loads in flight.
+template <typename T, bool UseLE>
+inline void walk_flat_x8(const AoSNode<T>* OMLE_RESTRICT nodes, int root,
+                         const T* OMLE_RESTRICT rows, int n_features,
+                         T* OMLE_RESTRICT leaf) noexcept {
+  int c[8];
+#if defined(OMLE_AVX2)
+  traverse_aos_x8<T, UseLE>(nodes, rows, n_features, c, root);
+#else
+  for (int k = 0; k < 8; ++k) c[k] = root;
+  bool active = true;
+  while (active) {
+    active = false;
+    for (int k = 0; k < 8; ++k) {
+      const AoSNode<T>& nd = nodes[c[k]];
+      if (nd.feature >= 0) {
+        const T fval =
+            rows[static_cast<std::size_t>(k) * n_features + nd.feature];
+        const bool go_left =
+            UseLE ? (fval <= nd.threshold) : (fval < nd.threshold);
+        c[k] = go_left ? nd.left : nd.right;
+        active = true;
+      }
+    }
+  }
+#endif
+  for (int k = 0; k < 8; ++k) leaf[k] = nodes[c[k]].threshold;
+}
+
 template <typename T, bool UseLE>
 static void traverse_block_flat(
     const typename TreeEnsembleModel<T>::FlatForestData& ff,
@@ -755,36 +872,31 @@ static void traverse_block_flat(
 
   for (int t = 0; t < n_trees; ++t) {
     const int root = roots[t];
-    // 4x unrolled: four independent traversals let the out-of-order engine
-    // keep several dependent loads in flight at once, which is what hides the
-    // load latency on a pointer-chasing walk.
-    // 8 chains, stepped in lockstep rather than run to completion one at a
-    // time: the walk is a dependent-load chain (~4-cycle L1 latency per node),
-    // so the only way to go faster is to have more of them in flight. Running
-    // them lockstep keeps all 8 loads of a level issued back to back.
+    // Groups of 32, then 16, then 8 rows; see walk_flat_avx2 for why.
     int i = 0;
+#if defined(OMLE_AVX2)
+    if constexpr (std::is_same<T, float>::value) {
+      float leaf[32];
+      for (; i + 32 <= block_n; i += 32) {
+        walk_flat_avx2<UseLE, 4>(
+            nodes, root, features + static_cast<std::size_t>(i) * n_features,
+            n_features, leaf);
+        for (int k = 0; k < 32; ++k) scores[i + k] += leaf[k];
+      }
+      for (; i + 16 <= block_n; i += 16) {
+        walk_flat_avx2<UseLE, 2>(
+            nodes, root, features + static_cast<std::size_t>(i) * n_features,
+            n_features, leaf);
+        for (int k = 0; k < 16; ++k) scores[i + k] += leaf[k];
+      }
+    }
+#endif
     for (; i + 8 <= block_n; i += 8) {
-      int c[8];
-      const T* r[8];
-      for (int k = 0; k < 8; ++k) {
-        c[k] = root;
-        r[k] = features + static_cast<std::size_t>(i + k) * n_features;
-      }
-      bool active = true;
-      while (active) {
-        active = false;
-        for (int k = 0; k < 8; ++k) {
-          const AoSNode<T>& nd = nodes[c[k]];
-          if (nd.feature >= 0) {
-            const T fval = r[k][nd.feature];
-            const bool go_left =
-                UseLE ? (fval <= nd.threshold) : (fval < nd.threshold);
-            c[k] = go_left ? nd.left : nd.right;
-            active = true;
-          }
-        }
-      }
-      for (int k = 0; k < 8; ++k) scores[i + k] += nodes[c[k]].threshold;
+      T leaf[8];
+      walk_flat_x8<T, UseLE>(
+          nodes, root, features + static_cast<std::size_t>(i) * n_features,
+          n_features, leaf);
+      for (int k = 0; k < 8; ++k) scores[i + k] += leaf[k];
     }
   }
   // Rows outside a full group of eight: one row through eight trees at a
@@ -814,30 +926,32 @@ static void traverse_block_flat_grouped(
     const int root = roots[t];
     const int ci = cls[t];
     int i = 0;
+#if defined(OMLE_AVX2)
+    if constexpr (std::is_same<T, float>::value) {
+      float leaf[32];
+      for (; i + 32 <= block_n; i += 32) {
+        walk_flat_avx2<UseLE, 4>(
+            nodes, root, features + static_cast<std::size_t>(i) * n_features,
+            n_features, leaf);
+        for (int k = 0; k < 32; ++k)
+          scores[static_cast<std::size_t>(i + k) * n_out + ci] += leaf[k];
+      }
+      for (; i + 16 <= block_n; i += 16) {
+        walk_flat_avx2<UseLE, 2>(
+            nodes, root, features + static_cast<std::size_t>(i) * n_features,
+            n_features, leaf);
+        for (int k = 0; k < 16; ++k)
+          scores[static_cast<std::size_t>(i + k) * n_out + ci] += leaf[k];
+      }
+    }
+#endif
     for (; i + 8 <= block_n; i += 8) {
-      int c[8];
-      const T* r[8];
-      for (int k = 0; k < 8; ++k) {
-        c[k] = root;
-        r[k] = features + static_cast<std::size_t>(i + k) * n_features;
-      }
-      bool active = true;
-      while (active) {
-        active = false;
-        for (int k = 0; k < 8; ++k) {
-          const AoSNode<T>& nd = nodes[c[k]];
-          if (nd.feature >= 0) {
-            const T fval = r[k][nd.feature];
-            const bool go_left =
-                UseLE ? (fval <= nd.threshold) : (fval < nd.threshold);
-            c[k] = go_left ? nd.left : nd.right;
-            active = true;
-          }
-        }
-      }
+      T leaf[8];
+      walk_flat_x8<T, UseLE>(
+          nodes, root, features + static_cast<std::size_t>(i) * n_features,
+          n_features, leaf);
       for (int k = 0; k < 8; ++k)
-        scores[static_cast<std::size_t>(i + k) * n_out + ci] +=
-            nodes[c[k]].threshold;
+        scores[static_cast<std::size_t>(i + k) * n_out + ci] += leaf[k];
     }
   }
   // Rows outside a full group of eight: one row through eight trees at a
@@ -1456,12 +1570,14 @@ static void predict_impl(const TreeEnsembleModel<T>& model,
     }
 
     if (all_lt || all_le) {
-      const int BLOCK = forest_block_size(
-          model.forest_bytes, n_feat, static_cast<int>(sizeof(T)), n_samples);
       // Prefer the AoS flat forest when it exists: same traversal as the SoA
       // block path but one cache line per node instead of up to four. NaN
       // inputs still need the SoA path, which carries the default-child logic.
       const bool use_flat = !has_nan && model.flat_forest.valid;
+      const int BLOCK =
+          std::max(use_flat ? kFlatMinBlock : 1,
+                   forest_block_size(model.forest_bytes, n_feat,
+                                     static_cast<int>(sizeof(T)), n_samples));
       for (int b = 0; b < n_samples; b += BLOCK) {
         const int bn = std::min(BLOCK, n_samples - b);
         const T* feat_b = features + static_cast<std::size_t>(b) * n_feat;
@@ -1553,12 +1669,15 @@ static void predict_impl(const TreeEnsembleModel<T>& model,
       if (!all_lt && !all_le) break;
     }
     if (all_lt || all_le) {
-      const int BLOCK = compute_block_size(n_feat, static_cast<int>(sizeof(T)));
+      const bool use_flat = !has_nan && model.flat_forest.valid;
+      const int BLOCK =
+          std::max(use_flat ? kFlatMinBlock : 1,
+                   compute_block_size(n_feat, static_cast<int>(sizeof(T))));
       for (int b = 0; b < n_samples; b += BLOCK) {
         const int bn = std::min(BLOCK, n_samples - b);
         const T* feat_b = features + static_cast<std::size_t>(b) * n_feat;
         T* out_b = output + static_cast<std::size_t>(b) * n_out;
-        if (!has_nan && model.flat_forest.valid) {
+        if (use_flat) {
           if (model.flat_forest.all_le)
             traverse_block_flat_grouped<T, true>(model.flat_forest, feat_b, bn,
                                                  n_feat, n_out, out_b);

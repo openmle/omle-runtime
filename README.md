@@ -170,6 +170,11 @@ regressor, 6.7x on linear regression, 1.3–2.9x on the classifiers, and 2.2x on
 adult pipeline. ORT is the contrast: at batch 10 000 it falls below native on most
 models, to 0.23x on `xgb/multiclass`, so it is a latency engine here.
 
+**Linux x86-64.** The table is from Apple silicon. On an Intel Core Ultra 9 185H
+with AVX2, OMLE is ahead of native in 194 of 195 cells and of ORT in 193. At batch
+10 000 it holds 1.13–1.83x over XGBoost and 1.16–8.38x over LightGBM. The tables
+are in [`benchmark/README.md`](benchmark/README.md#linux-x86-64).
+
 **Threads.** Both XGBoost and LightGBM predict on *every core* unless told
 otherwise — leave OMLE at its one-thread default against a stock XGBoost and you
 are measuring core count, not kernels. At matched threads the lead holds: on

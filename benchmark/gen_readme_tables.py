@@ -1,10 +1,14 @@
 """Regenerate the README result tables from a run_benchmark.py CSV.
 
-Rewrites, in place:
+Rewrites, in place, for the platform given by --platform:
 
-  benchmark/README.md  the speedup matrices (small models), the adult pipeline's
-                       engine-only table and the footprint table
-  README.md            the Performance table (small models, one row per model)
+  apple (default)
+    benchmark/README.md  the Apple results table (small models), the adult
+                         pipeline's engine-only table and the footprint table
+    README.md            the Performance table (the same table)
+  linux
+    benchmark/README.md  the Linux results table (small models) and the table
+                         of medium and large models
 
 Every cell where ORT is faster than OMLE is bolded on the ORT side and marked
 with a visible dagger (†), and a note under the table lists those cells. The
@@ -12,6 +16,7 @@ note is plain text, so it renders in any Markdown viewer. The prose around the
 tables quotes figures by hand: check it against the printed summary.
 
     python3 gen_readme_tables.py results/results_YYYYMMDD_HHMMSS.csv
+    python3 gen_readme_tables.py run.csv --platform linux
     python3 gen_readme_tables.py run.csv --no-runtime-readme
 """
 from __future__ import annotations
@@ -23,6 +28,28 @@ import pandas as pd
 
 _BENCH = Path(__file__).resolve().parent
 BATCHES = [1, 10, 100, 1000, 10000]
+
+# (framework, task, row label), in table order.
+MODELS = [
+    ("xgboost", "regression", "xgb/regression"),
+    ("xgboost", "binary", "xgb/binary"),
+    ("xgboost", "multiclass", "xgb/multiclass"),
+    ("xgboost", "mnist", "xgb/mnist"),
+    ("lgbm", "regression", "lgbm/regression"),
+    ("lgbm", "binary", "lgbm/binary"),
+    ("lgbm", "multiclass", "lgbm/multiclass"),
+    ("lgbm", "mnist", "lgbm/mnist"),
+    ("rf", "regression", "sklearn-rf/regression"),
+    ("rf", "binary", "sklearn-rf/binary"),
+    ("rf", "multiclass", "sklearn-rf/multiclass"),
+    ("linear", "regression", "sklearn-linear/regression"),
+    ("linear", "binary", "sklearn-linear/binary"),
+    ("linear", "multiclass", "sklearn-linear/multiclass"),
+    ("pipeline", "adult", "adult pipeline"),
+]
+
+# The heading each platform's table sits under in benchmark/README.md.
+PLATFORMS = {"apple": "### Apple M3 Pro\n", "linux": "### Linux x86-64\n"}
 
 
 def load(csv_path: Path) -> pd.DataFrame:
@@ -53,33 +80,8 @@ def row(d, fw, task, size, b):
              & (d.batch_size == b)].iloc[0]
 
 
-def matrix(d, fw, tasks, title, one=False) -> str:
-    out = [f"{title} — ORT / OMLE\n"]
-    if one:
-        out += ["| Batch | ORT / OMLE |", "|------:|-----------:|"]
-    else:
-        out += ["| Batch | " + " | ".join(tasks) + " |",
-                "|------:|" + "|".join("-----------:" for _ in tasks) + "|"]
-    flagged = []
-    for b in BATCHES:
-        cells = []
-        for t in tasks:
-            r = row(d, fw, t, "small", b)
-            text, ort_wins = cell(r)
-            cells.append(text)
-            if ort_wins:
-                flagged.append(f"{t} at batch {batch_label(b)} "
-                               f"({us(r.ort_min_us)} against {us(r.omle)})")
-        out.append(f"| {batch_label(b)} | " + " | ".join(cells) + " |")
-    if flagged:
-        out += ["", "† ORT faster: " + "; ".join(flagged) + "."]
-    return "\n".join(out)
-
-
 def engine_only(d) -> str:
-    out = ["**Adult pipeline, engine only** — both engines on inputs prepared "
-           "outside the timed call\n",
-           "| Batch | small: ORT / OMLE | medium: ORT / OMLE | large: ORT / OMLE |",
+    out = ["| Batch | small: ORT / OMLE | medium: ORT / OMLE | large: ORT / OMLE |",
            "|------:|---:|---:|---:|"]
     flagged = []
     for b in BATCHES:
@@ -143,21 +145,11 @@ def footprint(d) -> str:
 
 
 def performance_table(d) -> str:
-    """The top-level README's table: one row per small model."""
-    models = [("xgboost", "regression", "xgb/regression"), ("xgboost", "binary", "xgb/binary"),
-              ("xgboost", "multiclass", "xgb/multiclass"), ("xgboost", "mnist", "xgb/mnist"),
-              ("lgbm", "regression", "lgbm/regression"), ("lgbm", "binary", "lgbm/binary"),
-              ("lgbm", "multiclass", "lgbm/multiclass"), ("lgbm", "mnist", "lgbm/mnist"),
-              ("rf", "regression", "sklearn-rf/regression"), ("rf", "binary", "sklearn-rf/binary"),
-              ("rf", "multiclass", "sklearn-rf/multiclass"),
-              ("linear", "regression", "sklearn-linear/regression"),
-              ("linear", "binary", "sklearn-linear/binary"),
-              ("linear", "multiclass", "sklearn-linear/multiclass"),
-              ("pipeline", "adult", "adult pipeline")]
+    """One row per small model: the table of each platform."""
     out = ["| Model | " + " | ".join(f"batch {batch_label(b)}" for b in BATCHES) + " |",
            "|-------|" + "|".join("----------:" for _ in BATCHES) + "|"]
     flagged = []
-    for fw, task, label in models:
+    for fw, task, label in MODELS:
         cells = []
         for b in BATCHES:
             r = row(d, fw, task, "small", b)
@@ -165,6 +157,25 @@ def performance_table(d) -> str:
             cells.append(text)
             if ort_wins:
                 flagged.append(f"{label} at batch {batch_label(b)}")
+        out.append(f"| {label} | " + " | ".join(cells) + " |")
+    if flagged:
+        out += ["", "† ORT faster: " + "; ".join(flagged) + "."]
+    return "\n".join(out)
+
+
+def larger_models(d) -> str:
+    """Medium and large models at batch 10 000, one row per model."""
+    out = ["| Model | medium | large |", "|-------|-------:|------:|"]
+    flagged = []
+    for fw, task, label in MODELS:
+        if fw == "linear":  # small only
+            continue
+        cells = []
+        for size in ["medium", "large"]:
+            text, ort_wins = cell(row(d, fw, task, size, 10000))
+            cells.append(text)
+            if ort_wins:
+                flagged.append(f"{label} {size}")
         out.append(f"| {label} | " + " | ".join(cells) + " |")
     if flagged:
         out += ["", "† ORT faster: " + "; ".join(flagged) + "."]
@@ -182,6 +193,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("csv", type=Path, help="CSV written by run_benchmark.py")
+    p.add_argument("--platform", choices=sorted(PLATFORMS), default="apple",
+                   help="which platform's tables the CSV is for (default: apple)")
     p.add_argument("--readme", type=Path, default=_BENCH / "README.md",
                    help="benchmark README to update (default: benchmark/README.md)")
     p.add_argument("--runtime-readme", type=Path, default=_BENCH.parent / "README.md",
@@ -191,25 +204,22 @@ def main() -> None:
     args = p.parse_args()
     d = load(args.csv)
 
-    sections = [
-        matrix(d, "xgboost", ["regression", "binary", "multiclass", "mnist"], "**XGBoost**"),
-        matrix(d, "lgbm", ["regression", "binary", "multiclass", "mnist"], "**LightGBM**"),
-        matrix(d, "rf", ["regression", "binary", "multiclass"], "**scikit-learn random forest**"),
-        matrix(d, "linear", ["regression", "binary", "multiclass"],
-               "**scikit-learn linear** (StandardScaler + Ridge / LogisticRegression)"),
-        matrix(d, "pipeline", ["adult"],
-               "**Adult pipeline** (every engine from the same DataFrame)", one=True),
-        engine_only(d),
-    ]
     s = args.readme.read_text()
-    s = splice(s, "**XGBoost** — ORT / OMLE", "\nAt batch 10 000 the picture holds",
-               "\n\n".join(sections) + "\n")
-    s = splice(s, "| Model | native | `.onnx` | `.omle` | ORT RSS | OMLE RSS |",
-               "\n\n**On disk `.omle`", footprint(d))
+    i = s.index(PLATFORMS[args.platform])
+    s = s[:i] + splice(s[i:], "| Model | batch 1 | batch 10 |", "\n\n###",
+                       performance_table(d))
+    if args.platform == "apple":
+        s = splice(s, "| Batch | small: ORT / OMLE |",
+                   "\n\n## Footprint", engine_only(d))
+        s = splice(s, "| Model | native | `.onnx` | `.omle` | ORT RSS | OMLE RSS |",
+                   "\n\n**On disk `.omle`", footprint(d))
+    else:
+        s = splice(s, "| Model | medium | large |", "\n\nOMLE is ahead of the native",
+                   larger_models(d))
     args.readme.write_text(s)
     print(f"updated {args.readme}")
 
-    if not args.no_runtime_readme:
+    if args.platform == "apple" and not args.no_runtime_readme:
         s = args.runtime_readme.read_text()
         s = splice(s, "| Model | batch 1 | batch 10 |", "\n\n**OMLE is ahead of ONNX Runtime",
                    performance_table(d))

@@ -153,76 +153,63 @@ columns to float64 before scaling and had an error of the same size.
 ## Benchmark matrix results
 
 Speedup over the faster of the native paths, so `>1` means faster than the
-framework's own predictor. Apple M3 Pro, `min` latency, `small` models,
-**every engine pinned to one thread** (`--threads 1`; numpy's BLAS included,
-through `threadpoolctl`). Bold marks the faster of ORT and OMLE. Cells whose
-calls take well under 100 µs — the linear models at large batches — vary by
-up to 3x between runs; the boosted and forest figures repeat to within 10%.
+framework's own predictor. `min` latency, `small` models, **every engine pinned
+to one thread** (`--threads 1`; numpy's BLAS included, through `threadpoolctl`).
+Cells read *ORT / OMLE*; bold marks the faster of the two. The adult pipeline is
+timed from the same DataFrame for every engine. Cells whose calls take well
+under 100 µs — the linear models at large batches — vary by up to 3x between
+runs; the boosted and forest figures repeat to within 10%.
 
-**XGBoost** — ORT / OMLE
+### Apple M3 Pro
 
-| Batch | regression | binary | multiclass | mnist |
-|------:|-----------:|-----------:|-----------:|-----------:|
-| 1 | 12.16x / **24.67x** | 9.45x / **20.59x** | 6.59x / **16.41x** | 7.09x / **15.97x** |
-| 10 | 5.01x / **10.02x** | 3.94x / **10.20x** | 1.28x / **4.38x** | 1.86x / **4.48x** |
-| 100 | 1.01x / **2.61x** | 0.89x / **2.92x** | 0.31x / **1.75x** | 0.40x / **2.06x** |
-| 1 000 | 0.33x / **1.48x** | 0.53x / **1.65x** | 0.24x / **1.19x** | 0.29x / **1.78x** |
-| 10 000 | 0.28x / **1.36x** | 0.49x / **1.40x** | 0.23x / **1.09x** | 0.27x / **1.53x** |
+| Model | batch 1 | batch 10 | batch 100 | batch 1 000 | batch 10 000 |
+|-------|----------:|----------:|----------:|----------:|----------:|
+| xgb/regression | 12.16x / **24.67x** | 5.01x / **10.02x** | 1.01x / **2.61x** | 0.33x / **1.48x** | 0.28x / **1.36x** |
+| xgb/binary | 9.45x / **20.59x** | 3.94x / **10.20x** | 0.89x / **2.92x** | 0.53x / **1.65x** | 0.49x / **1.40x** |
+| xgb/multiclass | 6.59x / **16.41x** | 1.28x / **4.38x** | 0.31x / **1.75x** | 0.24x / **1.19x** | 0.23x / **1.09x** |
+| xgb/mnist | 7.09x / **15.97x** | 1.86x / **4.48x** | 0.40x / **2.06x** | 0.29x / **1.78x** | 0.27x / **1.53x** |
+| lgbm/regression | 3.94x / **7.28x** | 2.92x / **4.70x** | 2.21x / **3.57x** | 0.87x / **3.60x** | 0.74x / **3.52x** |
+| lgbm/binary | 3.03x / **6.48x** | 1.21x / **4.36x** | 1.36x / **3.52x** | 1.57x / **3.58x** | 1.55x / **3.40x** |
+| lgbm/multiclass | 1.97x / **3.95x** | 1.27x / **3.32x** | 0.77x / **3.64x** | 0.69x / **3.70x** | 0.69x / **3.72x** |
+| lgbm/mnist | 2.25x / **4.06x** | 1.38x / **2.89x** | 0.79x / **3.00x** | 0.70x / **3.07x** | 0.67x / **2.21x** |
+| sklearn-rf/regression | 655.28x / **1050.40x** | 176.76x / **179.61x** | 13.48x / **34.65x** | 2.02x / **9.41x** | 1.01x / **5.12x** |
+| sklearn-rf/binary | 603.44x / **930.56x** | 203.88x / **258.24x** | 25.54x / **36.57x** | 4.01x / **4.24x** | 1.22x / **1.34x** |
+| sklearn-rf/multiclass | 419.16x / **596.10x** | 90.09x / **128.89x** | 8.34x / **23.60x** | 1.36x / **4.56x** | 0.39x / **1.31x** |
+| sklearn-linear/regression | 40.01x / **66.99x** | 37.96x / **59.89x** | 28.70x / **43.97x** | 8.85x / **17.49x** | 2.25x / **6.68x** |
+| sklearn-linear/binary | 38.11x / **62.71x** | 33.71x / **57.23x** | 16.59x / **35.67x** | 3.18x / **9.98x** | 0.93x / **2.90x** |
+| sklearn-linear/multiclass | 35.06x / **59.12x** | 28.05x / **44.90x** | 9.53x / **14.89x** | 1.94x / **3.36x** | 1.00x / **1.99x** |
+| adult pipeline | 19.55x / **138.34x** | 18.68x / **101.25x** | 13.15x / **32.86x** | 3.16x / **6.11x** | 1.43x / **2.20x** |
 
-**LightGBM** — ORT / OMLE
+### Linux x86-64
 
-| Batch | regression | binary | multiclass | mnist |
-|------:|-----------:|-----------:|-----------:|-----------:|
-| 1 | 3.94x / **7.28x** | 3.03x / **6.48x** | 1.97x / **3.95x** | 2.25x / **4.06x** |
-| 10 | 2.92x / **4.70x** | 1.21x / **4.36x** | 1.27x / **3.32x** | 1.38x / **2.89x** |
-| 100 | 2.21x / **3.57x** | 1.36x / **3.52x** | 0.77x / **3.64x** | 0.79x / **3.00x** |
-| 1 000 | 0.87x / **3.60x** | 1.57x / **3.58x** | 0.69x / **3.70x** | 0.70x / **3.07x** |
-| 10 000 | 0.74x / **3.52x** | 1.55x / **3.40x** | 0.69x / **3.72x** | 0.67x / **2.21x** |
+Intel Core Ultra 9 185H (AVX2), Ubuntu 24.04 under WSL2, GCC 14.2. The library
+versions differ from the Apple run as well as the CPU, so compare engines within
+a table rather than cells across the two; see *Key findings (Linux x86-64)*.
 
-**scikit-learn random forest** — ORT / OMLE
+| Model | batch 1 | batch 10 | batch 100 | batch 1 000 | batch 10 000 |
+|-------|----------:|----------:|----------:|----------:|----------:|
+| xgb/regression | 13.14x / **24.76x** | 6.45x / **7.83x** | 0.62x / **2.59x** | 0.28x / **1.31x** | 0.26x / **1.18x** |
+| xgb/binary | 11.19x / **23.30x** | 4.99x / **7.58x** | 0.64x / **2.89x** | 0.30x / **1.48x** | 0.27x / **1.27x** |
+| xgb/multiclass | 7.14x / **15.92x** | 0.68x / **2.72x** | 0.29x / **1.56x** | 0.22x / **1.21x** | 0.20x / **1.16x** |
+| xgb/mnist | 6.68x / **16.47x** | 1.18x / **3.39x** | 0.38x / **2.10x** | 0.27x / **1.50x** | 0.26x / **1.13x** |
+| lgbm/regression | 4.11x / **7.45x** | 2.78x / **3.48x** | 1.51x / **4.69x** | 1.47x / **5.05x** | 1.50x / **5.21x** |
+| lgbm/binary | 3.13x / **7.06x** | 1.56x / **3.42x** | 1.02x / **3.98x** | 0.99x / **3.86x** | 0.99x / **3.79x** |
+| lgbm/multiclass | 1.53x / **4.73x** | 1.07x / **4.77x** | 1.08x / **5.13x** | 1.04x / **5.00x** | 1.07x / **5.03x** |
+| lgbm/mnist | 2.19x / **5.11x** | 1.14x / **3.29x** | 0.98x / **3.52x** | 0.96x / **2.96x** | 0.93x / **1.16x** |
+| sklearn-rf/regression | 673.98x / **1125.14x** | 242.19x / **251.80x** | 9.52x / **38.90x** | 2.00x / **8.48x** | 1.08x / **4.64x** |
+| sklearn-rf/binary | 494.89x / **752.25x** | 178.19x / **184.05x** | 13.23x / **29.20x** | 1.80x / **4.01x** | 0.55x / **1.12x** |
+| sklearn-rf/multiclass | 353.96x / **629.71x** | 53.53x / **143.56x** | 5.32x / **22.01x** | 1.06x / **4.11x** | 0.39x / **1.44x** |
+| sklearn-linear/regression | 37.60x / **65.55x** | 34.60x / **62.64x** | 23.72x / **46.16x** | 6.93x / **17.07x** | 1.96x / **5.95x** |
+| sklearn-linear/binary | 35.39x / **64.85x** | 30.21x / **53.65x** | 13.08x / **26.82x** | 2.97x / **6.41x** | 1.37x / **2.14x** |
+| sklearn-linear/multiclass | 32.98x / **61.94x** | 25.18x / **43.41x** | 7.48x / **9.50x** | 2.13x / **2.79x** | **1.65x** † / 1.58x |
+| adult pipeline | 24.09x / **242.62x** | 22.11x / **136.44x** | 11.85x / **32.33x** | 2.92x / **5.04x** | 1.78x / **2.02x** |
 
-| Batch | regression | binary | multiclass |
-|------:|-----------:|-----------:|-----------:|
-| 1 | 655.28x / **1050.40x** | 603.44x / **930.56x** | 419.16x / **596.10x** |
-| 10 | 176.76x / **179.61x** | 203.88x / **258.24x** | 90.09x / **128.89x** |
-| 100 | 13.48x / **34.65x** | 25.54x / **36.57x** | 8.34x / **23.60x** |
-| 1 000 | 2.02x / **9.41x** | 4.01x / **4.24x** | 1.36x / **4.56x** |
-| 10 000 | 1.01x / **5.12x** | 1.22x / **1.34x** | 0.39x / **1.31x** |
+† ORT faster: sklearn-linear/multiclass at batch 10 000.
 
-**scikit-learn linear** (StandardScaler + Ridge / LogisticRegression) — ORT / OMLE
+### Medium and large models (Apple M3 Pro)
 
-| Batch | regression | binary | multiclass |
-|------:|-----------:|-----------:|-----------:|
-| 1 | 40.01x / **66.99x** | 38.11x / **62.71x** | 35.06x / **59.12x** |
-| 10 | 37.96x / **59.89x** | 33.71x / **57.23x** | 28.05x / **44.90x** |
-| 100 | 28.70x / **43.97x** | 16.59x / **35.67x** | 9.53x / **14.89x** |
-| 1 000 | 8.85x / **17.49x** | 3.18x / **9.98x** | 1.94x / **3.36x** |
-| 10 000 | 2.25x / **6.68x** | 0.93x / **2.90x** | 1.00x / **1.99x** |
-
-**Adult pipeline** (every engine from the same DataFrame) — ORT / OMLE
-
-| Batch | ORT / OMLE |
-|------:|-----------:|
-| 1 | 19.55x / **138.34x** |
-| 10 | 18.68x / **101.25x** |
-| 100 | 13.15x / **32.86x** |
-| 1 000 | 3.16x / **6.11x** |
-| 10 000 | 1.43x / **2.20x** |
-
-**Adult pipeline, engine only** — both engines on inputs prepared outside the timed call
-
-| Batch | small: ORT / OMLE | medium: ORT / OMLE | large: ORT / OMLE |
-|------:|---:|---:|---:|
-| 1 | 14.8 µs / **9.1 µs** | 22.2 µs / **16.0 µs** | 34.1 µs / **25.2 µs** |
-| 10 | 23.6 µs / **18.1 µs** | **58.3 µs** † / 58.6 µs | 212.8 µs / **139.7 µs** |
-| 100 | 114.2 µs / **93.5 µs** | 875.3 µs / **364.0 µs** | 2.51 ms / **896.1 µs** |
-| 1 000 | 1.61 ms / **893.1 µs** | 10.22 ms / **3.73 ms** | 26.51 ms / **11.62 ms** |
-| 10 000 | 17.49 ms / **10.83 ms** | 101.71 ms / **38.96 ms** | 265.94 ms / **120.61 ms** |
-
-† ORT faster: medium at batch 10. A batch size that is not a multiple of eight leaves rows outside OMLE's eight-row groups, and those go through the forest one row at a time, at about twice the cost per row. Measured on its own the gap is about 2%; within a full run it reads larger, as cells this small vary by more than that between runs.
-
-At batch 10 000 the picture holds across sizes: OMLE is 1.09–1.59x ahead of
-XGBoost and 2.21–7.33x ahead of LightGBM at every size, and the LightGBM lead
+At batch 10 000 the picture holds across sizes on the M3 Pro: OMLE is 1.09–1.59x
+ahead of XGBoost and 2.21–7.33x ahead of LightGBM at every size, and the LightGBM lead
 grows with the forest (6.96x at medium and 7.33x at large on regression). On the
 scikit-learn random forest it is 5.00–5.52x ahead on regression at every size,
 0.97–1.34x on binary, and 1.31x, 0.85x and 0.92x on multiclass at small, medium
@@ -231,7 +218,8 @@ and large. On the adult pipeline it is 2.20–2.91x ahead at every size.
 ## ONNX Runtime
 
 ORT executes the `.onnx` export of the same trained model, so the comparison is
-engine-versus-engine on identical maths.
+engine-versus-engine on identical maths. The figures in this section are from
+the Apple M3 Pro.
 
 OMLE is ahead of ORT in all but one of the 195 cells of the full run (every
 model and size, five batch sizes each): the large binary random forest at batch
@@ -257,12 +245,26 @@ ahead at every batch size and model size: 2.5–7.1x at batch 1 to 100, 1.5–2.
 at 1 000 and 10 000. Building ORT's per-column arrays from the DataFrame,
 `astype(str)` on each string column included, costs ORT about 190 µs a call,
 more than the inference at batch 1. With both engines given their inputs
-already prepared (the engine-only table), OMLE is ahead at every batch size and
+already prepared (the engine-only table below), OMLE is ahead at every batch size and
 model size, by up to 2.8x, except the medium model at batch 10 (marked † in
 the table). An earlier
 revision of this file timed ORT on prepared arrays and OMLE from the DataFrame,
 which charged OMLE alone for the pandas conversion and showed ORT ahead up to
 batch 100.
+
+### Adult pipeline, engine only
+
+Both engines on inputs prepared outside the timed call.
+
+| Batch | small: ORT / OMLE | medium: ORT / OMLE | large: ORT / OMLE |
+|------:|---:|---:|---:|
+| 1 | 14.8 µs / **9.1 µs** | 22.2 µs / **16.0 µs** | 34.1 µs / **25.2 µs** |
+| 10 | 23.6 µs / **18.1 µs** | **58.3 µs** † / 58.6 µs | 212.8 µs / **139.7 µs** |
+| 100 | 114.2 µs / **93.5 µs** | 875.3 µs / **364.0 µs** | 2.51 ms / **896.1 µs** |
+| 1 000 | 1.61 ms / **893.1 µs** | 10.22 ms / **3.73 ms** | 26.51 ms / **11.62 ms** |
+| 10 000 | 17.49 ms / **10.83 ms** | 101.71 ms / **38.96 ms** | 265.94 ms / **120.61 ms** |
+
+† ORT faster: medium at batch 10. A batch size that is not a multiple of eight leaves rows outside OMLE's eight-row groups, and those go through the forest one row at a time, at about twice the cost per row. Measured on its own the gap is about 2%; within a full run it reads larger, as cells this small vary by more than that between runs.
 
 ## Footprint
 
@@ -446,6 +448,52 @@ Measured with Python 3.11.9, XGBoost 3.2.0, LightGBM 4.7.0, scikit-learn 1.9.1,
 ONNX Runtime 1.32.0, onnxmltools 1.17.0, skl2onnx 1.21.0, numpy 2.4.6 and
 pandas 3.1.2.
 
+## Key findings (Linux x86-64)
+
+Medium and large models at batch 10 000, ORT / OMLE (the small ones are in
+*Benchmark matrix results*):
+
+| Model | medium | large |
+|-------|-------:|------:|
+| xgb/regression | 0.33x / **1.39x** | 0.42x / **1.83x** |
+| xgb/binary | 0.22x / **1.20x** | 0.21x / **1.21x** |
+| xgb/multiclass | 0.24x / **1.30x** | 0.24x / **1.25x** |
+| xgb/mnist | 0.23x / **1.15x** | 0.23x / **1.21x** |
+| lgbm/regression | 1.99x / **5.92x** | 2.89x / **8.38x** |
+| lgbm/binary | 1.17x / **4.11x** | 1.19x / **3.81x** |
+| lgbm/multiclass | 1.48x / **7.01x** | 1.49x / **6.81x** |
+| lgbm/mnist | 0.92x / **1.89x** | 1.38x / **3.25x** |
+| sklearn-rf/regression | 0.76x / **5.07x** | 0.47x / **4.68x** |
+| sklearn-rf/binary | 0.55x / **1.22x** | 0.55x / **1.24x** |
+| sklearn-rf/multiclass | 0.37x / **1.11x** | 0.28x / **0.93x** |
+| adult pipeline | 1.13x / **2.46x** | 1.00x / **1.71x** |
+
+OMLE is ahead of the native framework in 194 of the 195 cells of the full run
+and of ORT in 193. At batch 10 000 it is 1.13–1.83x XGBoost, 1.16–8.38x LightGBM and
+1.71–2.46x scikit-learn on the adult pipeline. The one cell behind native is the
+large ten-class random forest at batch 10 000 (0.93x).
+
+**Tree walks are branch-free on x86.** GCC compiled the walk to a jump per
+split, and mispredicting it took about 80% of the time on `xgb/regression`; at
+batch 10 000 OMLE was 0.26–0.63x XGBoost. Float32 models now walk 32 rows at a
+time with AVX2 gathers, float64 ones (LightGBM, the random forests) eight rows
+at a time in scalar code without the jump. This needs GCC or Clang: MSVC builds
+leave the hand-written AVX2 code out (`src/simd_traits.h`).
+
+**Small test sets flatter code that branches.** A batch is timed on the same
+rows over and over, and Digits has 360 test rows, repeated 28 times to fill a
+batch of 10 000. The branch predictor learns such a pattern, which real traffic
+does not offer. It helps whichever engine branches, so read batches of 1 and 10
+and the ten-class random forests with that in mind.
+
+Every model passes the correctness check. On the adult pipeline OMLE differs
+from scikit-learn by up to 1.2e-2 here, not 0 as in *Correctness*; these models
+were converted with omle-convert 0.7.0.
+
+Measured with Python 3.13.5, XGBoost 3.5.0, LightGBM 4.7.0, scikit-learn 1.6.1,
+ONNX Runtime 1.32.0, onnxmltools 1.17.0, skl2onnx 1.21.0, numpy 2.1.3 and
+pandas 2.2.3.
+
 ## Model configs
 
 LightGBM is configured to match XGBoost tree complexity via `num_leaves ≈ 2^max_depth`:
@@ -514,13 +562,15 @@ python3 run_benchmark.py [--frameworks xgboost lgbm rf linear]
 ### gen_readme_tables.py
 
 ```
-python3 gen_readme_tables.py RESULTS.csv [--readme README.md]
+python3 gen_readme_tables.py RESULTS.csv [--platform apple|linux]
+                             [--readme README.md]
                              [--runtime-readme ../README.md] [--no-runtime-readme]
 ```
 
-Rewrites the result tables in this README (the speedup matrices, the adult
-pipeline's engine-only table and the footprint table) and the Performance table
-of the top-level README from a `run_benchmark.py` CSV. A cell where ORT is
+Rewrites one platform's result tables from a `run_benchmark.py` CSV. `apple`, the
+default, updates the Apple table, the adult pipeline's engine-only table and the
+footprint table here, and the Performance table of the top-level README; `linux`
+updates the Linux table and its table of medium and large models. A cell where ORT is
 faster is marked † and listed under its table. The prose around the tables
 quotes figures by hand; the script prints every ORT win in the run, all sizes
 included, to check it against.
